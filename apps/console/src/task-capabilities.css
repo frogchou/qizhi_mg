@@ -1,0 +1,12 @@
+.capability-scope {margin:12px 0;color:#344564;font-size:13px}
+.capability-scope summary {cursor:pointer;font-weight:600}
+.capability-scope label {display:flex;align-items:center;gap:7px;padding:5px 0}
+.capability-scope p,.capability-history small {color:#586681}
+.scope-options {display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:2px 12px}
+.scope-options small {display:block;font-size:11px}
+.capability-history ol {list-style:none;padding:0}
+.capability-history li {padding:8px 12px;margin:6px 0;border-left:3px solid #8ca1dc;background:#f6f8fd}
+.capability-history li div {display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.capability-history li p {margin:4px 0}
+.console-topbar nav button {font:inherit;border:0;cursor:pointer;background:transparent;color:inherit;padding:9px 14px}
+.console-topbar nav button.active {color:#fff;background:#3544ce;border-radius:5px}

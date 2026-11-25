@@ -2,16 +2,18 @@ import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Inject, 
 import type { FastifyReply } from 'fastify';
 import { AdminAuthGuard } from '../config/auth.guard.js';
 import { TaskService, type IntakeSource } from './tasks.service.js';
+import { parseAuthorization } from './capability-scope.js';
 @Controller('/v1/tasks') @UseGuards(AdminAuthGuard)
 export class TasksController {
   public constructor(@Inject(TaskService) private readonly tasks: TaskService) {}
-  @Post() public create(@Body() body: { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource }) {
+  @Post() public create(@Body() body: { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown }) {
     if (!body || typeof body.goal !== 'string' || !body.goal.trim()) throw new BadRequestException('goal is required.');
     if (body.acceptanceMode !== undefined && !['platform_auto','human_review'].includes(body.acceptanceMode)) throw new BadRequestException('Unknown acceptanceMode.');
     if (body.sourceSystem !== undefined && !['api','console','qizhi_desktop'].includes(body.sourceSystem)) throw new BadRequestException('Unsupported intake channel.');
     if (body.inputIds !== undefined && (!Array.isArray(body.inputIds) || body.inputIds.some((id) => typeof id !== 'string'))) throw new BadRequestException('inputIds must be an array of strings.');
-    return this.tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api');
+    return this.tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api', parseAuthorization(body));
   }
+  @Get('capability-options') public capabilityOptions() { return this.tasks.capabilityOptions(); }
   @Post(':taskId/stop') @HttpCode(200)
   public stop(@Param('taskId') taskId: string) { return this.tasks.stopTask(taskId); }
   @Get() public list() { return this.tasks.listTasks(); }

@@ -22,7 +22,7 @@ async function main(): Promise<void> {
   const dataSource = createControlPlaneDataSource(env.databaseUrl);
   await dataSource.initialize();
   await runMigrations(dataSource);
-  const app = await NestFactory.create(AppModule.register({ dataSource, adminTokenHash: env.adminTokenHash, nodeManager: new HttpNodeManagerClient(env.nodeManagerUrl, env.nodeManagerInternalToken), taskRuntime: { ragflowBaseUrl: env.ragflowBaseUrl, ragflowApiKey: process.env.RAGFLOW_API_KEY ?? '', datasetIds: env.ragflowDatasetIds, workspaceRoot: '/home/middleground/data/workspaces', codexPlannerTimeoutMs: env.codexPlannerTimeoutMs, callbackBaseUrl: `http://127.0.0.1:${env.port}`, instanceRuntimeRoot: '/home/middleground/data/runtime/instances', agentPackageRoot: env.agentPackageRoot, taskInputMaxFileBytes: env.taskInputMaxFileBytes, taskInputMaxCount: env.taskInputMaxCount, taskInputMaxTotalBytes: env.taskInputMaxTotalBytes } }), new FastifyAdapter());
+  const app = await NestFactory.create(AppModule.register({ dataSource, adminTokenHash: env.adminTokenHash, nodeManager: new HttpNodeManagerClient(env.nodeManagerUrl, env.nodeManagerInternalToken), taskRuntime: { ragflowBaseUrl: env.ragflowBaseUrl, ragflowApiKey: process.env.RAGFLOW_API_KEY ?? '', datasetIds: env.ragflowDatasetIds, workspaceRoot: process.env.MG_WORKSPACE_ROOT || '/home/middleground/data/workspaces', codexPlannerTimeoutMs: env.codexPlannerTimeoutMs, callbackBaseUrl: `http://127.0.0.1:${env.port}`, instanceRuntimeRoot: process.env.MG_INSTANCE_RUNTIME_ROOT || '/home/middleground/data/runtime/instances', agentPackageRoot: env.agentPackageRoot, taskInputMaxFileBytes: env.taskInputMaxFileBytes, taskInputMaxCount: env.taskInputMaxCount, taskInputMaxTotalBytes: env.taskInputMaxTotalBytes } }), new FastifyAdapter());
   await app.getHttpAdapter().getInstance().register(multipart, { limits: { files: 1, fileSize: env.taskInputMaxFileBytes ?? DEFAULT_MAX_TASK_INPUT_FILE_BYTES, fields: 4, parts: 5, fieldNameSize: 100, fieldSize: 4_096 } });
   const consoleRoot = join(process.cwd(), 'apps', 'console', 'dist');
   if (existsSync(consoleRoot)) {
@@ -39,6 +39,7 @@ async function main(): Promise<void> {
   const registry = app.get(RegistryService);
   await registry.recoverVersionChanges();
   await registry.synchronizeReadyCatalog();
+  await app.listen(env.port, process.env.MG_BIND_ADDRESS || '0.0.0.0');
   const stopping = await dataSource.query<Array<{ id: string }>>("SELECT id FROM tasks WHERE state='stopping'");
   for (const task of stopping) {
     try { await app.get(TaskService).stopTask(task.id); }
@@ -46,7 +47,6 @@ async function main(): Promise<void> {
   }
   await app.get(TaskRecoveryService).recoverInterrupted();
   app.get(TaskLivenessService).start();
-  await app.listen(env.port, '0.0.0.0');
 }
 
 void main();

@@ -10,6 +10,7 @@ import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-run
 import { assessDelivery, type Criterion, type DeliveryNode } from './delivery-acceptance.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
+import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
 
 export type NodeManagerLauncher = {
   startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
@@ -26,16 +27,17 @@ export type SchedulerConfig = {
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
 
-type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number };
+type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string> };
 type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string> } };
 type NodeRow = {
+  parentId:string|null; definition?:AgentNode; callFiles?:TaskEnvelope['artifactInputs'];
   id: string; nodeKey: string; state: string; input: Record<string, unknown>; output: Record<string, unknown> | null;
   nodeType: string; capability: string | null; agentId: string | null; agentVersion: string | null; dependsOn: string[]; workspacePath: string | null; rationale: string | null;
 };
 type AgentNode = Extract<CompiledTaskPlan['nodes'][number], { type: 'agent_call' }>;
 type HumanInteractionNode = Extract<CompiledTaskPlan['nodes'][number], { type: 'human_interaction' }>;
 type BoundTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; workspaceRelativePath: string };
-type MaterializedNodeInput = { input: Record<string, unknown>; taskInputs: NonNullable<TaskEnvelope['taskInputs']> };
+type MaterializedNodeInput = { input: Record<string, unknown>; taskInputs: NonNullable<TaskEnvelope['taskInputs']>; artifactInputs: NonNullable<TaskEnvelope['artifactInputs']> };
 
 /**
  * Durable scheduler. The database owns every transition; systemd is only the
@@ -43,6 +45,7 @@ type MaterializedNodeInput = { input: Record<string, unknown>; taskInputs: NonNu
  */
 export class TaskSchedulerService {
   private readonly advances = new Map<string, Set<Promise<void>>>();
+  private readonly starting = new Map<string,Promise<unknown>>();
   private readonly evaluating = new Map<string,{revisionNumber:number; controller:AbortController; done:Promise<void>}>();
   private readonly runtimeRoot: string;
   private readonly leaseSeconds: number;
@@ -73,6 +76,10 @@ export class TaskSchedulerService {
   }
 
   public abortAcceptance(taskId:string) { this.evaluating.get(taskId)?.controller.abort(); }
+  public async stopInstance(instanceId:string): Promise<void> {
+    await this.starting.get(instanceId)?.catch(()=>undefined);
+    await this.nodeManager.stopInstance(instanceId);
+  }
 
   public async stopActiveAttempts(taskId: string): Promise<void> {
     this.evaluating.get(taskId)?.controller.abort();
@@ -95,20 +102,28 @@ export class TaskSchedulerService {
     if (!['planned', 'running'].includes(task.state)) return;
     const plan = await this.currentPlan(taskId);
     await this.ensurePlanNodes(task, plan);
+    const returned = await settleCapabilityCalls(this.dataSource,plan.id);
+    for (const call of returned) {
+      const message = `${call.capability} ${call.child_state==='completed'?'已完成':'执行失败'}，中台将回执交回请求它的智能体。`;
+      const detail = {parentNodeId:call.parent_node_id,callId:call.id,requestKey:call.request_key,capability:call.capability};
+      await this.activities?.append({taskId,kind:'capability_returned',state:'running',source:'control_plane',message,detail});
+      await this.sessions.append(taskId,{kind:'capability_returned',message,detail});
+    }
     let nodes = await this.nodes(taskId);
     if (!nodes.length && plan.plan.nodes.every(n=>n.type==='end')) {
       await this.evaluate(task,nodes);
       return;
     }
 
-    if (await this.processQualityDecision(task, nodes)) {
+    const topLevel = nodes.filter(n=>!n.parentId);
+    if (await this.processQualityDecision(task, topLevel)) {
       await this.advance(taskId);
       return;
     }
-    const failed = nodes.filter(n=>n.state==='failed');
-    if (failed.length && nodes.every(n=>['completed','failed'].includes(n.state)) &&
-        failed.every(n=>n.capability==='research.web' || n.nodeKey.startsWith('supplement-')) && nodes.some(n=>n.output)) {
-      await this.evaluate(task,nodes);
+    const failed = topLevel.filter(n=>n.state==='failed');
+    if (failed.length && topLevel.every(n=>['completed','failed'].includes(n.state)) &&
+        failed.every(n=>n.capability==='research.web' || n.nodeKey.startsWith('supplement-')) && topLevel.some(n=>n.output)) {
+      await this.evaluate(task,topLevel);
       return;
     }
     if (failed.some(n=>n.capability!=='research.web' && !n.nodeKey.startsWith('supplement-')) || (failed.length && !plan.plan.nodes.some(n=>n.id.startsWith('supplement-')))) {
@@ -128,7 +143,7 @@ export class TaskSchedulerService {
       return;
     }
 
-    nodes = await this.nodes(taskId);
+    nodes = (await this.nodes(taskId)).filter(n=>!n.parentId);
     if (nodes.length > 0 && nodes.every((node) => node.state === 'completed') && endReached(plan.plan, nodes)) {
       await this.evaluate(task,nodes);
     }
@@ -167,6 +182,13 @@ export class TaskSchedulerService {
     if(previous && previous.decision!=='supplement') return;
     await this.activities?.append({taskId:task.id,kind:'acceptance_started',state:task.state,message:'中台正在按原始需求逐项核对交付证据。',source:'control_plane'});
     const material:DeliveryNode[]=[...nodes];
+    const calls = await this.dataSource.query<Array<{id:string;node:string;capability:string;reason:string;state:string;childState:string|null}>>(
+      `SELECT c.id,n.node_key AS node,c.capability,c.reason,c.state,child.state AS "childState"
+       FROM task_capability_calls c JOIN task_plans p ON p.id=c.plan_id JOIN task_nodes n ON n.id=c.parent_node_id
+       LEFT JOIN task_nodes child ON child.id=c.child_node_id WHERE p.task_id=$1
+       AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) ORDER BY c.created_at,c.id`,[task.id]);
+    const executionProofs=calls.map((c,i)=>({node:c.node,source:'control-plane:capability-call:'+c.id,
+      text:`第 ${i+1} 次动态调用，父节点 ${c.node} 请求 ${c.capability}。请求理由为 ${c.reason}。中台记录为 ${c.state}，子节点状态为 ${c.childState??'未执行'}。`}));
     if (task.directAnswer) material.unshift({nodeKey:'control-plane-answer',capability:'control_plane.answer',output:{output:{summary:task.directAnswer}}});
     signal.throwIfAborted();
     const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,task.goal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
@@ -176,7 +198,7 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    });
+    },executionProofs);
     const unresolved=criteria.some(c=>c.priority==='required' && assessment.items.find(i=>i.id===c.id)?.status!=='met');
     const state=assessment.review || unresolved || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
     const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
@@ -270,12 +292,15 @@ export class TaskSchedulerService {
 
   private async launch(task: TaskRow, plan: PlanRow, node: NodeRow, byKey: Map<string, NodeRow>): Promise<void> {
     if (!node.workspacePath || !node.capability || !node.agentId || !node.agentVersion) throw new Error(`Agent node ${node.nodeKey} has incomplete reviewed-agent binding.`);
-    const [, claimed] = await this.dataSource.query(`UPDATE task_nodes SET state='leasing', updated_at=now() WHERE id=$1 AND state='pending'`, [node.id]);
+    const [, claimed] = await this.dataSource.query(`UPDATE task_nodes n SET state='leasing', updated_at=now() WHERE id=$1 AND state='pending'
+      AND NOT EXISTS (SELECT 1 FROM task_attempts a WHERE a.task_node_id=n.id AND a.state IN ('leased','stopping'))`, [node.id]);
     if (!claimed) return;
     let attemptId: string | undefined;
     try {
-      const unavailable=await this.dataSource.query("SELECT status FROM agent_versions WHERE agent_id=$1 AND version=$2 AND status<>'ready'",[node.agentId,node.agentVersion]);
-      if(unavailable.length)throw new Error(`任务绑定的智能体版本不可用（${unavailable[0].status}）`);
+      if (task.authorized && !task.authorized.includes(node.capability)) throw new Error('节点能力超出本任务授权范围。');
+      if (task.pins[node.capability] && task.pins[node.capability]!==node.agentId+'@'+node.agentVersion) throw new Error('节点版本与本任务批准的版本不一致。');
+      const [version]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
+      if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey);
       const input = materialized.input;
       const instanceId = randomUUID();
@@ -284,15 +309,20 @@ export class TaskSchedulerService {
       const attemptNumber = Number(attempts[0].next);
       const deadlineAt = new Date(Date.now() + this.leaseSeconds * 1_000).toISOString();
       const resume = await this.interactions?.resumeContextForNode({ taskId: task.id, taskNodeId: node.id });
+      const supportsCalls = version?.features?.includes('capability_calls')===true;
+      const capabilityResume = supportsCalls ? await capabilityResumeForNode(this.dataSource,this.workspaces,task.id,node.id,node.workspacePath) : undefined;
+      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,task.grants,task.pins,task.authorized===null) : undefined;
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
         input, ...(materialized.taskInputs.length ? { taskInputs: materialized.taskInputs } : {}), callback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/events` },
         resultCallback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/result` }, deadlineAt,
-        ...(resume ? { resume } : {}),
+        ...(materialized.artifactInputs.length && version?.features?.includes('verified_files') ? {artifactInputs:materialized.artifactInputs} : {}),
+        ...(resume && !capabilityResume ? { resume } : {}), ...(delegation ? {delegation} : {}), ...(capabilityResume ? {capabilityResume}:{}),
       };
       const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope,task.revisionNumber);
-      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath);
+      const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
+      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,task.datasetIds);
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state) VALUES ($1,$2,$3,$4,$5,$6,'leased')`, [attemptId, node.id, instanceId, attemptNumber, leaseToken, deadlineAt]);
       await this.dataSource.query(`UPDATE task_nodes SET state='running', input=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify(input)]);
@@ -310,7 +340,14 @@ export class TaskSchedulerService {
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
       }
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_requested', state: 'leasing', message: `中台已请求启动智能体：${node.capability}。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      const started = await this.nodeManager.startInstance({ instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath });
+      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath };
+      const starting = (async () => {
+        const [live] = await this.dataSource.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' AND lease_expires_at>now()",[attemptId]);
+        if (live) return this.nodeManager.startInstance(launchRequest);
+      })();
+      this.starting.set(instanceId,starting);
+      const started = await starting.finally(()=>this.starting.delete(instanceId));
+      if (!started) return;
       await this.dataSource.query(`UPDATE task_attempts SET unit_name=$2, updated_at=now() WHERE id=$1`, [attemptId, started.unitName]);
       await this.sessions.append(task.id, { kind: 'node_launch_accepted', message: `节点管理服务已创建智能体运行单元：${node.capability}。`, detail: { nodeKey: node.nodeKey, attemptNumber, runtime: 'independent_service', unitName: started.unitName } });
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_accepted', state: 'running', message: `节点管理服务已创建运行单元，等待 ${node.capability} 的首次心跳。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion, unitName: started.unitName }, source: 'node_manager' });
@@ -320,15 +357,17 @@ export class TaskSchedulerService {
       await this.dataSource.query(`UPDATE task_nodes SET state='failed', output=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify({ error: message })]);
       await this.sessions.append(task.id, { kind: 'node_launch_failed', message: `无法启动 ${node.capability}：${message}`, detail: { nodeKey: node.nodeKey } });
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_failed', state: 'failed', message: `无法启动智能体 ${node.capability}：${message}`, detail: { nodeKey: node.nodeKey, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      await this.finishTask(task, 'failed', `智能体 ${node.capability} 未能启动，任务已停止。`);
+      if (node.parentId) await this.advance(task.id);
+      else await this.finishTask(task, 'failed', `智能体 ${node.capability} 未能启动，任务已停止。`);
     }
   }
 
   private async materializeBindings(task: TaskRow, plan: CompiledTaskPlan & { nodeReasons?: Record<string, string> }, node: NodeRow, byKey: Map<string, NodeRow>): Promise<MaterializedNodeInput> {
     if (!node.workspacePath) throw new Error(`Agent node ${node.nodeKey} has no workspace.`);
-    const agent = plan.nodes.find((item): item is AgentNode => item.type === 'agent_call' && item.id === node.nodeKey);
+    const agent = plan.nodes.find((item): item is AgentNode => item.type === 'agent_call' && item.id === node.nodeKey) ?? node.definition;
     if (!agent) throw new Error(`Node ${node.nodeKey} is missing from compiled plan.`);
     const input = structuredClone(node.input);
+    const artifactInputs:NonNullable<TaskEnvelope['artifactInputs']> = [...(node.callFiles??[])];
     for (const binding of agent.inputBindings ?? []) {
       const source = byKey.get(binding.fromNode);
       if (!source?.output) throw new Error(`Binding source ${binding.fromNode} has no durable result.`);
@@ -337,13 +376,16 @@ export class TaskSchedulerService {
       if (binding.source === 'evidence') {
         const evidence = array(source.output.evidence);
         const path = join(inputDirectory, `${safeFile(binding.target)}-from-${safeFile(source.nodeKey)}.md`);
-        await writeFile(path, evidenceMarkdown(evidence), 'utf8');
+        const content = evidenceMarkdown(evidence);
+        await writeFile(path, content, 'utf8');
+        artifactInputs.push({target:binding.target,path:relative(node.workspacePath,path),sha256:createHash('sha256').update(content).digest('hex')});
         appendInput(input, binding.target, relative(node.workspacePath, path));
       } else {
         const artifacts = array(source.output.artifacts).filter((item) => typeof object(item).path === 'string');
-        const artifact = binding.artifactPath
-          ? artifacts.find((item) => object(item).path === binding.artifactPath)
-          : artifacts.length === 1 ? artifacts[0] : undefined;
+        const exact = artifacts.find(item => object(item).path === binding.artifactPath);
+        const named = binding.artifactPath && basename(binding.artifactPath)===binding.artifactPath
+          ? artifacts.filter(item => basename(String(object(item).path))===binding.artifactPath) : [];
+        const artifact = binding.artifactPath ? exact ?? (named.length===1?named[0]:undefined) : artifacts.length===1 ? artifacts[0] : undefined;
         if (!artifact || typeof object(artifact).path !== 'string') {
           const expected = binding.artifactPath
             ? `artifact ${binding.artifactPath}`
@@ -353,7 +395,11 @@ export class TaskSchedulerService {
         if (!source.workspacePath) throw new Error(`Binding source ${binding.fromNode} has no workspace.`);
         const sourcePath = containedPath(source.workspacePath, object(artifact).path as string);
         const destination = join(inputDirectory, `${safeFile(binding.target)}-from-${safeFile(source.nodeKey)}-${safeFile(basename(sourcePath))}`);
-        await copyFile(sourcePath, destination);
+        const bytes = await readFile(sourcePath);
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        if (sha256!==object(artifact).sha256) throw new Error('上游制品已改变，校验不通过。');
+        await writeFile(destination,bytes);
+        artifactInputs.push({target:binding.target,path:relative(node.workspacePath,destination),sha256});
         appendInput(input, binding.target, relative(node.workspacePath, destination));
       }
     }
@@ -387,16 +433,13 @@ export class TaskSchedulerService {
         path: nodeRelativePath,
       });
     }
-    return { input, taskInputs: [...taskInputs.values()] };
+    return { input, taskInputs: [...taskInputs.values()], artifactInputs };
   }
 
   private async processQualityDecision(task: TaskRow, nodes: NodeRow[]): Promise<boolean> {
     const quality = nodes.find((node) => node.capability === 'quality.define_and_verify' && node.state === 'completed' && qualityFailed(node.output));
     if (!quality) return false;
-    const sourceKey = quality.dependsOn.find((dependency) => nodes.find((node) => node.nodeKey === dependency)?.capability === 'presentation.create');
-    await this.finishTask(task, 'awaiting_review', sourceKey
-      ? '质量验收未通过，已保留当前交付与质检意见，等待管理员确认当前交付或发起返工。'
-      : '质量验收未通过，等待管理员确认当前交付。');
+    await this.finishTask(task, 'awaiting_review', '质量验收未通过，已保留当前交付与质检意见，等待管理员确认当前交付或发起返工。');
     return true;
   }
 
@@ -410,6 +453,7 @@ export class TaskSchedulerService {
 
   private async loadTask(taskId: string): Promise<TaskRow> {
     const rows = await this.dataSource.query<TaskRow[]>(`SELECT id, coalesce(effective_goal,goal) AS goal, revision_number AS "revisionNumber",
+      delegated_capabilities AS grants,authorized_capabilities AS authorized,authorized_dataset_ids AS "datasetIds",capability_versions AS pins,
       CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
     if (!rows[0]) throw new Error('Task not found.');
     return rows[0];
@@ -425,16 +469,19 @@ export class TaskSchedulerService {
 
   private async nodes(taskId: string): Promise<NodeRow[]> {
     const rows = await this.dataSource.query<NodeRow[]>(`
-      SELECT n.id, n.node_key AS "nodeKey", n.state, n.input, n.output, n.node_type AS "nodeType", n.capability AS "capability", n.agent_id AS "agentId", n.agent_version AS "agentVersion", n.depends_on AS "dependsOn", n.workspace_path AS "workspacePath", n.rationale
-      FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) ORDER BY n.created_at
+      SELECT n.id, n.node_key AS "nodeKey", n.definition,c.parent_node_id AS "parentId",c.input_grants AS "callFiles", n.state, n.input, n.output, n.node_type AS "nodeType", n.capability AS "capability", n.agent_id AS "agentId", n.agent_version AS "agentVersion", n.depends_on AS "dependsOn", n.workspace_path AS "workspacePath", n.rationale
+      FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id LEFT JOIN task_capability_calls c ON c.child_node_id=n.id WHERE p.task_id=$1 AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) ORDER BY n.created_at
     `, [taskId]);
     return rows.map((row) => ({ ...row, input: json(row.input) as Record<string, unknown>, output: row.output ? json(row.output) as Record<string, unknown> : null, dependsOn: json(row.dependsOn) as string[] }));
   }
 
-  private async writeEnvironmentFile(instanceId: string, envelopePath: string): Promise<string> {
+  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
-    const values = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
+    const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
+    if (usesRagflow) {
+      if (datasetScope) values.RAGFLOW_DATASET_IDS = (values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
+    } else for (const key of Object.keys(values)) if (key.startsWith('RAGFLOW_')) delete values[key];
     const body = Object.entries(values).map(([key, value]) => `${key}=${quoteEnvironment(value)}`).join('\n');
     await writeFile(path, `${body}\n`, { encoding: 'utf8', mode: 0o600 });
     return path;
@@ -452,7 +499,7 @@ function qualityFailed(output: Record<string, unknown> | null): boolean { return
 function json(value: unknown): unknown { return typeof value === 'string' ? JSON.parse(value) : value; }
 function object(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function array(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
-function appendInput(input: Record<string, unknown>, target: string, value: string): void { input[target] = Array.isArray(input[target]) ? [...input[target] as unknown[], value] : [value]; }
+function appendInput(input: Record<string, unknown>, target: string, value: string): void { input[target] = [...new Set([...(Array.isArray(input[target]) ? input[target] as unknown[] : []),value])]; }
 function safeFile(value: string): string { return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'value'; }
 function containedPath(root: string, child: string): string { if (!child || isAbsolute(child)) throw new Error('Agent artifact path must be relative.'); const resolved = resolve(root, child); if (relative(root, resolved).startsWith('..') || isAbsolute(relative(root, resolved))) throw new Error('Agent artifact path escapes its workspace.'); return resolved; }
 function evidenceMarkdown(evidence: unknown[]): string { return evidence.map((item, index) => { const value = object(item); return `## 证据 ${index + 1}\n来源：${String(value.source ?? 'unknown')}\n\n${String(value.excerpt ?? '')}\n`; }).join('\n') || '# 未检索到可用证据\n'; }

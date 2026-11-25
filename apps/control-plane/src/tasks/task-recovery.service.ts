@@ -1,25 +1,34 @@
 import type { DataSource } from 'typeorm';
 
+import { OperationalLogger } from '../observability/operational-logger.js';
+import type { TaskActivityService } from '../observability/task-activity.service.js';
+import { reconcileLostAttempts } from './task-liveness.service.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskOrchestrationService } from './task-orchestration.service.js';
 import { TaskSchedulerService } from './task-scheduler.service.js';
 
 /** Restarts only work whose lease was never confirmed by a result callback. */
 export class TaskRecoveryService {
-  public constructor(private readonly dataSource: DataSource, private readonly scheduler: TaskSchedulerService, private readonly sessions: TaskSessionService, private readonly orchestration?: TaskOrchestrationService) {}
+  /** New requests can be accepted while the previous control-plane process is being reconciled. */
+  private readonly startupCutoff = new Date();
+
+  public constructor(
+    private readonly dataSource: DataSource, private readonly scheduler: TaskSchedulerService,
+    private readonly sessions: TaskSessionService, private readonly orchestration?: TaskOrchestrationService,
+    private readonly activities?: Pick<TaskActivityService, 'append'>,
+  ) {}
 
   public async recoverInterrupted(): Promise<void> {
-    const interrupted = await this.dataSource.query<{ attemptId: string; nodeId: string; taskId: string }[]>(`
-      SELECT a.id AS "attemptId", n.id AS "nodeId", p.task_id AS "taskId"
-      FROM task_attempts a JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id
-      JOIN tasks t ON t.id=p.task_id
-      WHERE a.state='leased' AND a.lease_expires_at <= now() AND t.state NOT IN ('stopping','cancelled')
-    `);
-    for (const item of interrupted) {
-      await this.dataSource.query(`UPDATE task_attempts SET state='interrupted', updated_at=now() WHERE id=$1 AND state='leased'`, [item.attemptId]);
-      await this.dataSource.query(`UPDATE task_nodes SET state='pending', updated_at=now() WHERE id=$1 AND state IN ('running','leasing')`, [item.nodeId]);
-      await this.sessions.append(item.taskId, { kind: 'attempt_interrupted', message: '检测到过期租约，已将节点恢复为待重新调度。' });
-    }
+    await reconcileLostAttempts({ db: this.dataSource, sessions: this.sessions, activities: this.activities, logger: new OperationalLogger(),
+      stopInstance: id => this.scheduler.stopInstance(id) }, Date.now());
+    // A crash may happen after claiming a node but before its lease is inserted.
+    await this.dataSource.query(`
+      UPDATE task_nodes n SET state='pending', updated_at=now() FROM task_plans p JOIN tasks t ON p.task_id=t.id
+      WHERE n.plan_id=p.id AND n.state='leasing' AND date_trunc('milliseconds',n.updated_at) <= $1::timestamptz
+      AND t.state IN ('planned','running','awaiting_user_input')
+      AND p.version=coalesce(t.current_plan_version,(SELECT max(version) FROM task_plans WHERE task_id=t.id))
+      AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_node_id=n.id AND a.state IN ('leased','stopping'))
+    `, [this.startupCutoff]);
     const tasks = await this.dataSource.query<{ id: string }[]>(`SELECT id FROM tasks WHERE state IN ('planned','running') ORDER BY created_at`);
     for (const task of tasks) await this.scheduler.advance(task.id);
     const planning = await this.dataSource.query<{ id: string }[]>(`SELECT id FROM tasks WHERE state IN ('received','planning') ORDER BY created_at`);

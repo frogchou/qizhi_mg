@@ -44,11 +44,11 @@ function stage(key: string, label: string, state: MonitorStageState, startedAt: 
   return { key, label, state, startedAt, endedAt, durationMs, details };
 }
 function aggregateExecutionState(nodes: RecordRow[], attempts: RecordRow[], task: string): MonitorStageState {
-  if (task === 'failed' || task === 'planning_failed' || nodes.some((node) => text(node.state) === 'failed') || attempts.some((attempt) => text(attempt.state) === 'failed')) return 'failed';
-  if (task === 'awaiting_user_input' || nodes.some((node) => text(node.state) === 'awaiting_user_input') || attempts.some((attempt) => text(attempt.state) === 'yielded')) return 'awaiting_user_input';
+  if (task === 'failed' || task === 'planning_failed' || nodes.some((node) => !node.parent_node_id && text(node.state) === 'failed')) return 'failed';
+  if (task === 'awaiting_user_input' || nodes.some((node) => text(node.state) === 'awaiting_user_input')) return 'awaiting_user_input';
   if (!nodes.length) return task === 'planning' || task === 'received' ? 'pending' : 'running';
-  if (nodes.some((node) => ['running', 'leased', 'leasing'].includes(text(node.state))) || attempts.some((attempt) => ['leased', 'running'].includes(text(attempt.state)))) return 'running';
-  if (nodes.every((node) => ['completed', 'succeeded'].includes(text(node.state)))) return 'succeeded';
+  if (nodes.some((node) => ['awaiting_capability','running', 'leased', 'leasing'].includes(text(node.state))) || attempts.some((attempt) => ['leased', 'running'].includes(text(attempt.state)))) return 'running';
+  if (nodes.filter(n=>!n.parent_node_id).every((node) => ['completed', 'succeeded'].includes(text(node.state)))) return 'succeeded';
   return 'pending';
 }
 function timestamp(value: unknown): string | undefined { return value instanceof Date ? value.toISOString() : typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : undefined; }

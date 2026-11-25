@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["query"],
+  "properties": {
+    "query": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "企业知识库检索问题。" },
+    "datasetIds": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 160, "pattern": "\\S" },
+      "description": "从 knowledge.datasets.list 返回的 id 中选择。省略时查询工单授权的全部数据集；提交任意未授权 ID 会使整次请求失败。"
+    }
+  }
+}

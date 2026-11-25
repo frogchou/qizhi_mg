@@ -44,8 +44,90 @@
           "description": {
             "maxLength": 2000,
             "type": "string"
+          },
+          "effect": {
+            "anyOf": [
+              {
+                "const": "read",
+                "type": "string"
+              },
+              {
+                "const": "compose",
+                "type": "string"
+              },
+              {
+                "const": "simulate",
+                "type": "string"
+              },
+              {
+                "const": "external_write",
+                "type": "string"
+              }
+            ]
           }
         }
+      }
+    },
+    "resources": {
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "connections": {
+          "uniqueItems": true,
+          "maxItems": 1,
+          "type": "array",
+          "items": {
+            "const": "ragflow",
+            "type": "string"
+          }
+        },
+        "skills": {
+          "uniqueItems": true,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "maxLength": 160,
+            "type": "string"
+          }
+        },
+        "mcpTools": {
+          "uniqueItems": true,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "maxLength": 160,
+            "type": "string"
+          }
+        },
+        "preferredCapabilities": {
+          "uniqueItems": true,
+          "maxItems": 128,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "maxLength": 160,
+            "type": "string"
+          }
+        }
+      }
+    },
+    "protocolFeatures": {
+      "uniqueItems": true,
+      "maxItems": 2,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "capability_calls",
+            "type": "string"
+          },
+          {
+            "const": "verified_files",
+            "type": "string"
+          }
+        ]
       }
     },
     "runtime": {

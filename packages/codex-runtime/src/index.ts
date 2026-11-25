@@ -1,6 +1,43 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { delimiter, isAbsolute, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { resolveCodexResources, type CodexResources } from './writing-resources.js';
+import { exposedToolName } from './writing-mcp.js';
+
+export type { CodexResources } from './writing-resources.js';
+
+/** npm's Windows command shim needs a shell. Invoke its installed JS entry directly instead. */
+export function codexCommand() {
+  if (process.platform === 'win32') {
+    for (const directory of (process.env.PATH ?? '').split(delimiter).filter(dir => isAbsolute(dir))) {
+      const binary = join(directory, 'codex.exe');
+      if (existsSync(binary)) return { command: binary, args: [] as string[] };
+      const entry = join(directory, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+      if (existsSync(entry)) return { command: process.execPath, args: [entry] };
+    }
+  }
+  return { command: 'codex', args: [] as string[] };
+}
+
+function gatewayArguments(bindings: Array<{id:string;sha256:string}>): string[] {
+  return [require.resolve('tsx/cli'), join(__dirname, 'writing-mcp.ts'), JSON.stringify(bindings)];
+}
+export async function validateCodexResources(resources: CodexResources): Promise<void> {
+  const { bindings } = await resolveCodexResources(resources);
+  if (!bindings.length) return;
+  // Empty stdin exits immediately after the real provider handshake and approved-name lookup.
+  await new Promise<void>((done, fail) => {
+    const env = codexEnvironment();
+    if (process.env.MG_WRITING_RESOURCE_CATALOG) env.MG_WRITING_RESOURCE_CATALOG = process.env.MG_WRITING_RESOURCE_CATALOG;
+    const child = spawn(process.execPath, gatewayArguments(bindings), { env, stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+    const unavailable = () => fail(new Error('所选 MCP 工具未通过可用性检查。'));
+    child.once('error', unavailable);
+    child.once('close', code => code === 0 ? done() : unavailable());
+  });
+}
 
 /** Narrow, injectable boundary around the locally authenticated Codex CLI. */
 export type CodexRuntimeStatus = {
@@ -18,6 +55,8 @@ export type CodexRunInput = {
   onSearch?: (query: string) => void;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** A writing package's reviewed selection. Supplying an empty selection also isolates the invocation. */
+  resources?: CodexResources;
   onOutput?: (entry: { stream: 'stdout' | 'stderr'; chunk: string }) => void | Promise<void>;
   onStatus?: (status: CodexRuntimeStatus) => void | Promise<void>;
 };
@@ -34,23 +73,29 @@ export interface CodexRunner {
  * expose the host filesystem as an additional writable directory.
  */
 export class CodexCliRunner implements CodexRunner {
-  public constructor(private readonly options: { command?: string; defaultTimeoutMs?: number; statusIntervalMs?: number } = {}) {}
+  public constructor(private readonly options: { command?: string; commandArgs?: string[]; defaultTimeoutMs?: number; statusIntervalMs?: number } = {}) {}
 
   public async run(input: CodexRunInput): Promise<{ lastMessage: string }> {
     await mkdir(input.workspacePath, { recursive: true });
+    const executable = this.options.command ? {command: this.options.command, args: [] as string[]} : codexCommand();
+    const command = executable.command;
+    const prefix = [...executable.args, ...(this.options.commandArgs ?? [])];
+    const scoped = input.resources ? await writingInvocation(input, command, prefix) : undefined;
     const lastMessagePath = join(input.workspacePath, '.mg-codex-last-message.txt');
     // The sentinel belongs to one Codex invocation only. Keeping a previous
     // final message here would make the completion poll terminate new work.
     await rm(lastMessagePath, { force: true });
     const args = [
-      ...(input.researchMode === 'discovery' ? ['--search'] : []),
-      ...(input.researchMode ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
+      ...prefix,
+      ...(input.researchMode === 'discovery' && !scoped ? ['--search'] : []),
+      ...(input.researchMode || scoped ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
       'exec',
+      ...(scoped?.args ?? []),
       ...(input.researchMode ? ['--json'] : []),
       ...(input.researchMode === 'synthesis' ? ['-c', 'web_search="disabled"'] : []),
       '--cd', input.workspacePath,
       '--skip-git-repo-check',
-      '--sandbox', input.researchMode ? 'read-only' : 'danger-full-access',
+      '--sandbox', input.researchMode || scoped ? 'read-only' : 'danger-full-access',
       '--output-last-message', lastMessagePath,
     ];
     if (input.outputSchemaPath) args.push('--output-schema', input.outputSchemaPath);
@@ -59,9 +104,9 @@ export class CodexCliRunner implements CodexRunner {
     let output: ProcessOutput;
     try {
       output = await runProcess(
-        this.options.command ?? 'codex',
+        command,
         args,
-        input.prompt,
+        scoped?.prompt ?? input.prompt,
         input.workspacePath,
         input.timeoutMs ?? this.options.defaultTimeoutMs,
         lastMessagePath,
@@ -74,11 +119,51 @@ export class CodexCliRunner implements CodexRunner {
     } catch (error) {
       const processError = error instanceof CodexProcessError ? error : new CodexProcessError(asMessage(error), { stdout: '', stderr: '' });
       await writeLogs(input.workspacePath, processError.output);
+      if (scoped && !input.signal?.aborted) throw new Error('写作运行未完成，请检查 Codex 登录、版本和所选工具的可用性。');
       throw processError;
     }
     await writeLogs(input.workspacePath, output);
     return { lastMessage: await readFile(lastMessagePath, 'utf8') };
   }
+}
+
+async function writingInvocation(input: CodexRunInput, command: string, prefix: string[]) {
+  const { instructions, bindings } = await resolveCodexResources(input.resources!);
+  const cwd = input.workspacePath;
+  // Codex merges [mcp_servers] across configuration layers. An empty -c table does not clear inherited servers.
+  // Listing only reads configuration; never forward that output (it may contain private server settings).
+  let inherited: Array<{ name: string; transport: string }>;
+  try {
+    const { stdout } = await promisify(execFile)(command, [...prefix, 'mcp', 'list', '--json'], {
+      cwd, env: codexEnvironment(), timeout: 10_000, maxBuffer: 2 * 1024 * 1024, signal: input.signal, windowsHide: true,
+    });
+    const servers: unknown = JSON.parse(stdout);
+    if (!Array.isArray(servers) || servers.some(s => !s || typeof s.name !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(s.name)
+      || !['stdio', 'streamable_http'].includes(s.transport?.type))) throw new Error();
+    inherited = servers.map(s => ({ name: s.name, transport: s.transport.type }));
+  } catch { throw new Error('无法确认 Codex 的 MCP 工具范围。'); }
+  const args = ['--ignore-user-config', '--ignore-rules', '--ephemeral',
+    '-c', 'web_search="disabled"', '-c', 'skills.include_instructions=false', '-c', 'skills.bundled.enabled=false',
+    '-c', 'project_doc_max_bytes=0', '-c', 'projects={' + JSON.stringify(cwd) + '={trust_level="untrusted"}}',
+    ...['apps', 'plugins', 'remote_plugin', 'hooks', 'skill_mcp_dependency_install', 'multi_agent', 'browser_use', 'computer_use', 'code_mode', 'code_mode_host', 'tool_suggest', 'memories', 'image_generation'].flatMap(name => ['-c', 'features.' + name + '=false']),
+    // --ignore-user-config can remove a server entirely; a disabled entry still requires a valid transport.
+    ...inherited.flatMap(server => ['-c', 'mcp_servers.' + server.name + '={enabled=false,'
+      + (server.transport === 'stdio' ? 'command=' + JSON.stringify(process.execPath) : 'url="http://127.0.0.1"') + '}']),
+  ];
+  if (bindings.length) {
+    const server = 'mg_writing_' + randomUUID().replaceAll('-', '').slice(0, 12);
+    if (inherited.some(item => item.name === server)) throw new Error('写作工具会话名称冲突。');
+    const gatewayArgs = gatewayArguments(bindings);
+    const names = bindings.map((binding, index) => exposedToolName(binding.id, index));
+    const credentialFreeEnv = process.env.MG_WRITING_RESOURCE_CATALOG
+      ? ',env={MG_WRITING_RESOURCE_CATALOG=' + JSON.stringify(process.env.MG_WRITING_RESOURCE_CATALOG) + '}' : '';
+    args.push('-c', 'mcp_servers.' + server + '={command=' + JSON.stringify(process.execPath)
+      + ',args=' + JSON.stringify(gatewayArgs) + ',required=true,enabled_tools=' + JSON.stringify(names)
+      + ',startup_timeout_sec=30,default_tools_approval_mode="approve"' + credentialFreeEnv + '}');
+  }
+  const parts = instructions.map(skill => '本版本编审技能 ' + skill.id + '\n' + skill.content);
+  if (bindings.length) parts.push('本次可用的写作 MCP 工具：' + bindings.map((b, i) => b.id + ' (' + exposedToolName(b.id, i) + ')').join('、'));
+  return { args, prompt: [...parts, input.prompt].join('\n\n') };
 }
 
 type ProcessOutput = { stdout: string; stderr: string };
@@ -232,6 +317,7 @@ function codexEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.Proce
     'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TERM',
     'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'CODEX_HOME',
     'SSL_CERT_FILE', 'SSL_CERT_DIR',
+    ...(process.platform === 'win32' ? ['SystemRoot', 'WINDIR', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA'] : []),
   ];
   return Object.fromEntries(allowed.flatMap((name) => source[name] === undefined ? [] : [[name, source[name]]]));
 }

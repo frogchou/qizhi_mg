@@ -5,6 +5,13 @@ import type { CodexRunner } from '../../packages/codex-runtime/src';
 const criteria:Criterion[]=[{id:'R1',requirement:'纽约实测气温',basis:'气温',priority:'required'}];
 const nodes=[{nodeKey:'research',capability:'research.web',output:{output:{coverage:'complete',summary:'中央公园小雨'},evidence:[{source:'https://weather.gov/',excerpt:'light rain'}]}}];
 describe('原始需求验收',()=>{
+  it('makes recorded child calls citable for process requirements without treating them as document deliveries',()=>{
+    const calls=[1,2].map(i=>({node:'writer',source:'control-plane:capability-call:lookup-'+i,text:'第 '+i+' 次检索，已交回。'}));
+    const material=deliveryMaterial(nodes,calls);
+    expect(material.evidence.slice(0,2)).toEqual(calls.map((call,i)=>({...call,id:'E'+(i+1)})));
+    expect(material.evidence[2].source).toBe('https://weather.gov/');
+    expect(material.deliveries).toHaveLength(1);
+  });
   it('assesses the complete document explanation instead of a short completion summary', () => {
     const answer = '第一份说明智能工厂的使用方式。'.repeat(400) + '第二份说明任务中台的实现机制。';
     const content = deliveryMaterial([{ nodeKey:'analysis', capability:'document.analyze', output:{status:'succeeded', output:{summary:'两份文件已处理',answer}} }]);

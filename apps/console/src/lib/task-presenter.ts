@@ -80,7 +80,7 @@ export function presentTask(detail: DeliveryDetail & { attempts?: Row[]; events?
     } : undefined;
     return {
       id, key, capability, title: text(node.display_title) || titleFor(capability, key), reason: text(node.rationale) || text(reasons[key]) || '中台已选择该能力处理此节点。',
-      research, runtime: runtimeFor(capability, text(node.agent_version)), state: text(node.state) || 'pending', stateLabel: stateName(text(node.state) || 'pending'),
+      research, runtime: text(node.runtime)==='codex'?'Codex 运行时':text(node.runtime)==='native'?'本地运行时':runtimeFor(capability, text(node.agent_version)), state: text(node.state) || 'pending', stateLabel: stateName(text(node.state) || 'pending'),
       duration: duration(attempt?.created_at ?? node.created_at, node.updated_at, text(node.state), now),
       health: health(attempt, text(node.state), now, nodeEvents), startedAt: text(attempt?.created_at ?? node.created_at) || undefined,
       summary: nodeSummary(capability, output, nodeEvents), artifacts, evidence,
@@ -105,13 +105,13 @@ export function presentTask(detail: DeliveryDetail & { attempts?: Row[]; events?
 }
 
 export function stateName(state: string): string {
-  return ({ received: '已接收', planning: '分析中', planned: '已编排', running: '执行中', leased: '执行中', completed: '已完成', succeeded: '已完成', accepted: '已验收', pending: '等待中', leasing: '启动中', failed: '失败', planning_failed: '规划失败', awaiting_review: '待人工验收', awaiting_user_input: '等待你的输入', pending_review: '待审批', ready: '就绪', interrupted: '已中断', yielded: '等待恢复', stopping: '正在停止', cancelled: '已停止' } as Record<string, string>)[state] ?? state;
+  return ({ received: '已接收', planning: '分析中', planned: '已编排', running: '执行中', leased: '执行中', completed: '已完成', succeeded: '已完成', accepted: '已验收', pending: '等待中', leasing: '启动中', failed: '失败', planning_failed: '规划失败', awaiting_capability: '等待子调用', denied:'未获执行', returned:'已交回', awaiting_review: '待人工验收', awaiting_user_input: '等待你的输入', pending_review: '待审批', ready: '就绪', interrupted: '已中断', yielded: '等待恢复', stopping: '正在停止', cancelled: '已停止' } as Record<string, string>)[state] ?? state;
 }
 
 export function stateTone(state: string): 'success' | 'active' | 'warning' | 'danger' | 'neutral' {
   if (['accepted', 'completed', 'succeeded', 'ready'].includes(state)) return 'success';
   if (['running', 'leased', 'planning', 'leasing'].includes(state)) return 'active';
-  if (['awaiting_review', 'awaiting_user_input', 'pending_review', 'pending', 'interrupted', 'yielded'].includes(state)) return 'warning';
+  if (['awaiting_capability', 'awaiting_review', 'awaiting_user_input', 'pending_review', 'pending', 'interrupted', 'yielded'].includes(state)) return 'warning';
   if (['failed', 'planning_failed'].includes(state)) return 'danger';
   return 'neutral';
 }

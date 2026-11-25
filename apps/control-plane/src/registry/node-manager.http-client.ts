@@ -30,7 +30,7 @@ export class HttpNodeManagerClient implements NodeManagerClient {
 
   public async stopInstance(instanceId: string): Promise<void> {
     const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/instances/${encodeURIComponent(instanceId)}/stop`, {
-      method: 'POST', headers: { 'X-MG-Internal-Token': this.token },
+      method: 'POST', headers: { 'X-MG-Internal-Token': this.token }, signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw new Error(`Node manager instance stop failed with HTTP ${response.status}.`);
   }

@@ -9,6 +9,8 @@ export interface ReadyCapability {
   capability: string;
   displayName?: string;
   description?: string;
+  effect?: 'read' | 'compose' | 'simulate' | 'external_write';
+  preferredCapabilities?: string[];
   runtime?: 'codex' | 'pi' | 'native';
   entryCommand?: string[];
   inputSchema: TSchema;

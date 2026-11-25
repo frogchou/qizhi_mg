@@ -1,0 +1,15 @@
+protocolVersion: v1
+agentId: knowledge-datasets
+displayName: 授权知识库目录
+version: 1.0.0
+runtime: native
+resources:
+  connections: [ragflow]
+entryCommand:
+  - ../../node_modules/.bin/tsx
+  - src/main.ts
+selfCheckCommand: ../../node_modules/.bin/tsx src/self-check.ts
+capabilities:
+  - name: knowledge.datasets.list
+    effect: read
+    description: 逐个读取当前工单在 RAGFlow 中获准访问的数据集名称及简介，返回 output.datasets 供选择知识来源。

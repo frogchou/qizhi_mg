@@ -20,17 +20,19 @@ export class InstanceEventsService {
     if (!Value.Check(AgentEventSchema, input)) throw new BadRequestException('Event does not match Agent Protocol v1.');
     const event = input as AgentEvent;
     if (event.instanceId !== instanceId) throw new BadRequestException('Event instanceId does not match request path.');
-    const attempts = await this.dataSource.query<{ id: string; taskId: string; nodeId: string }[]>(`SELECT a.id, p.task_id AS "taskId", n.id AS "nodeId" FROM task_attempts a JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.instance_id = $1 AND a.lease_token = $2 AND a.state = 'leased' AND a.lease_expires_at > now()`, [instanceId, event.leaseToken]);
-    if (!attempts[0]) throw new ForbiddenException('Instance does not hold the active lease.');
-    try {
-      await this.dataSource.query(`INSERT INTO task_events (instance_id, sequence, event_type, payload) VALUES ($1, $2, $3, $4::jsonb)`, [instanceId, event.sequence, event.type, JSON.stringify(event.payload)]);
-    } catch (error: unknown) {
-      if (isUniqueViolation(error)) throw new ConflictException('Duplicate event sequence for instance.');
-      throw error;
-    }
-    if (event.type === 'checkpoint') await this.dataSource.query(`INSERT INTO task_checkpoints (id, task_attempt_id, checkpoint) VALUES ($1, $2, $3::jsonb)`, [randomUUID(), attempts[0].id, JSON.stringify(event.payload)]);
-    await this.dataSource.query(`UPDATE task_attempts SET last_heartbeat_at=now(), lease_expires_at=now() + interval '10 minutes', updated_at=now() WHERE id=$1`, [attempts[0].id]);
-    await this.dataSource.query(`INSERT INTO audit_events (actor, action, payload) VALUES ('agent', 'instance.event_accepted', $1::jsonb)`, [JSON.stringify({ instanceId, sequence: event.sequence, type: event.type })]);
+    const attempts = await this.dataSource.transaction(async manager=>{
+      const rows = await manager.query<{id:string;taskId:string;nodeId:string}[]>(`SELECT a.id,p.task_id AS "taskId",n.id AS "nodeId" FROM task_attempts a
+        JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.instance_id=$1 AND a.lease_token=$2
+        AND a.state='leased' AND a.lease_expires_at>now() FOR UPDATE OF a`,[instanceId,event.leaseToken]);
+      if (!rows[0]) throw new ForbiddenException('Instance does not hold the active lease.');
+      try {
+        await manager.query('INSERT INTO task_events (instance_id,sequence,event_type,payload) VALUES ($1,$2,$3,$4::jsonb)',[instanceId,event.sequence,event.type,JSON.stringify(event.payload)]);
+      } catch(error) { if(isUniqueViolation(error)) throw new ConflictException('Duplicate event sequence for instance.'); throw error; }
+      if(event.type==='checkpoint') await manager.query('INSERT INTO task_checkpoints (id,task_attempt_id,checkpoint) VALUES ($1,$2,$3::jsonb)',[randomUUID(),rows[0].id,JSON.stringify(event.payload)]);
+      await manager.query("UPDATE task_attempts SET last_heartbeat_at=now(),lease_expires_at=now()+interval '10 minutes',updated_at=now() WHERE id=$1",[rows[0].id]);
+      await manager.query("INSERT INTO audit_events (actor,action,payload) VALUES ('agent','instance.event_accepted',$1::jsonb)",[JSON.stringify({instanceId,sequence:event.sequence,type:event.type})]);
+      return rows;
+    });
     await this.activities.append({
       taskId: attempts[0].taskId,
       kind: `agent_${event.type}`,

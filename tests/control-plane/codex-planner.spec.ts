@@ -74,7 +74,7 @@ describe('CodexPlannerService', () => {
     expect('timeoutMs' in invocation).toBe(false);
     expect(prompt).not.toContain('document.write');
     expect(prompt).toContain('绑定目标必须同时出现在 input 中并以 [] 初始化');
-    expect(prompt).toContain('产品、项目等多维事实介绍至少建立两个');
+    expect(prompt).toContain('由它在写作中按需多轮检索');
     expect(prompt).toContain('taskInputBindings');
   });
 

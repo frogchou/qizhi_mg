@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind","question","agentId","version","displayName","description","instructions","skills","mcpTools","preferredCapabilities"],
+  "properties": {
+    "kind": {"type":"string","enum":["draft","clarification"]},
+    "question": {"type":"string"},
+    "agentId": {"type":"string"},
+    "version": {"type":"string"},
+    "displayName": {"type":"string"},
+    "description": {"type":"string"},
+    "instructions": {"type":"string"},
+    "skills": {"type":"array","items":{"type":"string"}},
+    "mcpTools": {"type":"array","items":{"type":"string"}},
+    "preferredCapabilities": {"type":"array","items":{"type":"string"}}
+  }
+}

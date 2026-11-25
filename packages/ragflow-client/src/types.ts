@@ -3,6 +3,7 @@ import type { Evidence } from '../../agent-protocol/src/index.js';
 export type RagflowDataset = {
   id: string;
   name: string;
+  description?: string;
 };
 
 export type RagflowChunk = {

@@ -4,6 +4,8 @@ import './task-activity.css';
 import './task-inputs.css';
 import './task-delivery.css';
 import { DeliveryBody } from './DeliveryBody';
+import { AgentAssembly } from './AgentAssembly';
+import { CapabilityHistory, TaskScope, DatasetScope, type CapabilityCall, type CapabilityOption } from './TaskCapabilities';
 import type { TaskDelivery } from './lib/delivery-presenter';
 import { createTaskEventStream, type TaskStreamStatus } from './lib/task-event-stream';
 import { presentTask, stateName, stateTone, type TaskPresentation } from './lib/task-presenter';
@@ -17,6 +19,7 @@ type ReviewRound = {
   assessment:{items:Array<{id:string;status:string;reason:string;evidenceIds:string[]}>;reportedGaps:string[];error?:string;evidence:Array<{id:string;source:string;text:string}>};
 };
 type TaskDetail = {
+  capabilityCalls?:CapabilityCall[];
   acceptanceRounds?:ReviewRound[];
   task: Task & Record<string, unknown>;
   planSummary?: unknown;
@@ -38,6 +41,10 @@ export function App() {
   const [draftToken, setDraftToken] = useState(token);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [page,setPage] = useState<'tasks'|'assembly'>('tasks');
+  const [options,setOptions] = useState<CapabilityOption[]>([]);
+  const [scope,setScope] = useState<string[]|undefined>();
+  const [datasetScope,setDatasetScope] = useState<string[]|undefined>();
   const [selectedId, setSelectedId] = useState<string>('');
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [goal, setGoal] = useState('');
@@ -80,7 +87,8 @@ export function App() {
   const refresh = useCallback(async (preferredTaskId?: string) => {
     if (!token) return;
     try {
-      const [nextTasks, nextAgents] = await Promise.all([api<Task[]>('/v1/tasks'), api<Agent[]>('/v1/agents')]);
+      const [nextTasks, nextAgents, nextOptions] = await Promise.all([api<Task[]>('/v1/tasks'), api<Agent[]>('/v1/agents'), api<CapabilityOption[]>('/v1/tasks/capability-options')]);
+      setOptions(nextOptions);
       setTasks(nextTasks);
       setAgents(nextAgents);
       const nextId = preferredTaskId || selectedId || nextTasks[0]?.id;
@@ -159,7 +167,9 @@ export function App() {
         inputIds.push(uploaded.upload.id);
       }
       setUploadStatus(inputIds.length ? '正在冻结任务资料…' : '');
-      const task = await api<{ taskId: string }>('/v1/tasks', { method: 'POST', body: JSON.stringify({ goal: goal.trim(), acceptanceMode, inputIds, sourceSystem:'console' }) });
+      const task = await api<{ taskId: string }>('/v1/tasks', { method: 'POST', body: JSON.stringify({ goal: goal.trim(), acceptanceMode, inputIds, authorizedCapabilities:scope, authorizedDatasetIds:datasetScope, sourceSystem:'console' }) });
+      setScope(undefined);
+      setDatasetScope(undefined);
       setGoal('');
       setInputFiles([]);
       setUploadStatus('');
@@ -261,31 +271,35 @@ export function App() {
   return <main className="console-shell">
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
-      <nav aria-label="主导航"><a className="active">任务执行</a><a>智能体管理</a><a>工作流编排</a><a>知识与工具</a><a>运行监控</a></nav>
+      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button></nav>
       <div className="top-actions"><span className="online"><i />控制面在线</span><button className="text-button" onClick={() => { sessionStorage.removeItem('mg-admin-token'); setToken(''); }}>退出</button></div>
     </header>
 
     <aside className="task-sidebar">
-      <div className="sidebar-heading"><h1>任务列表</h1><button className="primary-button compact" onClick={() => document.getElementById('goal')?.focus()}>＋ 新建任务</button></div>
+      <div className="sidebar-heading"><h1>任务列表</h1><button className="primary-button compact" onClick={() => {setPage('tasks');requestAnimationFrame(()=>document.getElementById('goal')?.focus());}}>＋ 新建任务</button></div>
       <label className="search-placeholder"><span>⌕</span><input aria-label="筛选任务" placeholder="搜索任务（名称/编号/关键词）" /></label>
       <div className="task-filter"><span>全部任务</span><span>最近更新</span></div>
       {notice && <p className="notice" role="status">{notice}</p>}
-      <div className="task-list">{tasks.map((task) => <button key={task.id} className={`task-card ${selectedId === task.id ? 'selected' : ''}`} onClick={() => void loadDetail(task.id)}>
+      <div className="task-list">{tasks.map((task) => <button key={task.id} className={`task-card ${selectedId === task.id ? 'selected' : ''}`} onClick={() => {setPage('tasks');void loadDetail(task.id);}}>
         <strong>{task.goal}</strong><small><Status state={task.state} />{stateName(task.state)} · {formatTime(task.updatedAt)}</small>
       </button>)}{!tasks.length && <p className="empty-copy">尚无任务。提交第一条需求信号后将在此显示。</p>}</div>
       <section className="agent-review"><div className="list-label">待审批智能体</div>{pendingAgents.map((agent) => <div className="agent-card" key={`${agent.agentId}-${agent.version}`}><div><strong>{agent.displayName}</strong><small>{agent.agentId} · {agent.version}</small></div><button className="outline-button" onClick={() => void approveAgent(agent)}>批准</button></div>)}{!pendingAgents.length && <p className="empty-copy">没有待审批的智能体版本。</p>}</section>
     </aside>
 
     <section className="execution-main">
+      {page==='assembly' ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
       <form className="new-task-form" onSubmit={submit}>
         <label htmlFor="goal">输入需求信号</label>
         <textarea id="goal" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="例如：基于知识库中的 438c 项目资料，生成一份项目介绍 PPT" />
         <div className="task-input-picker"><label htmlFor="task-input-files" className="outline-button">＋ 附加本任务资料</label><input id="task-input-files" type="file" multiple onChange={addInputFiles} /><span>仅当前任务可见；提交后将冻结为任务快照。</span></div>
         {inputFiles.length > 0 && <ul className="pending-input-list">{inputFiles.map((file) => <li key={`${file.name}-${file.size}-${file.lastModified}`}><span>▣</span><div><strong>{file.name}</strong><small>{formatBytes(file.size)}</small></div><button type="button" className="text-button" disabled={loading} onClick={() => setInputFiles((current) => current.filter((item) => item !== file))}>移除</button></li>)}</ul>}
         {uploadStatus && <p className="upload-status" role="status">{uploadStatus}</p>}
+        <TaskScope options={options} selected={scope} change={setScope}/>
+        <DatasetScope api={api} selection={datasetScope} change={setDatasetScope}/>
         <div className="form-footer"><label className="review-choice"><input type="checkbox" checked={acceptanceMode === 'human_review'} onChange={(event) => setAcceptanceMode(event.target.checked ? 'human_review' : 'platform_auto')} />完成后由人工确认验收</label><button className="primary-button" disabled={loading}>{loading ? '中台正在接收…' : '提交需求'}</button></div>
       </form>
       {detail ? <ExecutionPanel detail={detail} stopping={stoppingId === detail.task.id} onStop={() => void stopTask(detail.task.id)} streamStatus={streamStatus} currentTime={now} onApprove={() => void reviewTask('accept')} onSupplement={() => void reviewTask('supplement')} onRework={() => void reviewTask('rework')} onRespondInteraction={(id, response, message) => void respondInteraction(id, response, message)} onDownload={(artifact) => void downloadArtifact(artifact)} onPreview={(artifact) => void previewArtifact(artifact)} onDownloadInput={(input) => void downloadInput(input)} /> : <EmptyExecution />}
+      </>}
     </section>
     {preview && <ArtifactPreview preview={preview} onClose={() => setPreview(null)} />}
   </main>;
@@ -330,6 +344,7 @@ export function ExecutionPanel({ detail, onSupplement, onStop, stopping, streamS
       {review.decision && <p>{review.decision==='accept'?'管理员已接受本轮交付。':'管理员已要求带着本轮证据继续补查。'}</p>}
     </section>}
 
+    <CapabilityHistory calls={(detail.capabilityCalls??[]).filter(call=>!detail.plans?.length || detail.plans.some(plan=>plan.id===call.planId && Number(plan.version)===Number(detail.task.current_plan_version??plan.version)))}/>
     {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} onRespond={onRespondInteraction} />)}
 
     <section className="flow-section"><div className="section-title"><span>⌘</span><h3>编排执行流程</h3><span className="task-runtime">{presentation.nodes.filter((node) => node.runtime === 'Codex 运行时').length ? '包含 Codex 运行时节点' : '原生运行时'}</span></div><div className="phase-flow">{presentation.stages.map((stage, index) => <PhaseStage key={stage.key} stage={stage} terminal={index === presentation.stages.length - 1} currentTime={currentTime} />)}</div></section>

@@ -12,8 +12,9 @@ import { CapabilityCatalogService } from './capability-catalog.service.js';
 import { CodexPlannerService, type PlannerOutput, type PlanningTask } from './codex-planner.service.js';
 import type { CodexRuntimeStatus } from '../../../../packages/codex-runtime/src/index.js';
 import { TaskActivityService } from '../observability/task-activity.service.js';
+import { planningCatalog } from '../tasks/capability-scope.js';
 
-type StoredTask = PlanningTask & { workspacePath: string; currentPlanVersion: number | null; revisionNumber:number };
+type StoredTask = PlanningTask & { workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
 
 /** Compiles the untrusted planner output before anything is scheduled or launched. */
 @Injectable()
@@ -29,7 +30,16 @@ export class PlanningService {
 
   public async createAndCompile(taskId: string, signal?: AbortSignal): Promise<CompiledTaskPlan> {
     const task = await this.loadTask(taskId);
-    let capabilities = await this.catalog.listReady();
+    const pinned=task.capabilityVersions??{};
+    const available=async()=>{
+      const versionIds=Object.values(pinned);
+      if (!versionIds.length) return planningCatalog(await this.catalog.listReady(), task.authorizedCapabilities);
+      const frozen=(await this.catalog.listReady(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
+      if (task.authorizedCapabilities) return planningCatalog(frozen,task.authorizedCapabilities);
+      const others=(await this.catalog.listReady()).filter(c=>!Object.hasOwn(pinned,c.capability));
+      return planningCatalog([...frozen,...others]);
+    };
+    let capabilities = await available();
     signal?.throwIfAborted();
     if (!task.revisionNumber && !task.inputs?.length && isCapabilityQuestion(task.goal)) {
       const lines = capabilities.map((item) => `• ${item.displayName ?? item.capability}${item.description ? '：' + item.description : ''}`);
@@ -65,7 +75,7 @@ export class PlanningService {
         signal?.throwIfAborted();
         failure = asError(error);
         if (attempt === 0) {
-          capabilities = await this.catalog.listReady();
+          capabilities = await available();
           await this.sessions.append(taskId, {
             kind: 'planning_repair_requested',
             message: `规划初稿未通过校验，正在请求 Codex 修复一次：${publicError(failure)}`,
@@ -108,6 +118,7 @@ export class PlanningService {
   private async loadTask(taskId: string): Promise<StoredTask> {
     const rows = await this.dataSource.query<StoredTask[]>(`
       SELECT id, coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
+        authorized_capabilities AS "authorizedCapabilities",delegated_capabilities AS "delegatedCapabilities",capability_versions AS "capabilityVersions",
         coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber"
       FROM tasks WHERE id=$1
     `, [taskId]);

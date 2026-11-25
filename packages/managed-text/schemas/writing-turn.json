@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action", "text", "capability", "reason", "inputJson"],
+  "properties": {
+    "action": { "type": "string", "enum": ["finish", "request"] },
+    "text": { "type": "string" },
+    "capability": { "type": "string" },
+    "reason": { "type": "string" },
+    "inputJson": { "type": "string" }
+  }
+}

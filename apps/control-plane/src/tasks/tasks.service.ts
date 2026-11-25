@@ -14,6 +14,8 @@ import { TaskInputService } from './task-input.service.js';
 import { TaskInteractionService } from './task-interaction.service.js';
 import { requestRevision, type RevisionRequest } from './task-revision.js';
 import { buildTaskDelivery } from './delivery-content.js';
+import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
+import { authorizeIntake, type TaskAuthorization } from './capability-scope.js';
 
 export const TASK_RUNTIME_CONFIG = Symbol('TASK_RUNTIME_CONFIG');
 export type IntakeSource = 'api' | 'console' | 'qizhi_desktop';
@@ -46,13 +48,21 @@ export class TaskService {
     private readonly interactions: TaskInteractionService,
   ) {}
 
-  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api'): Promise<{ taskId: string; state: string }> {
+  public async capabilityOptions() {
+    return (await new CapabilityCatalogService(this.dataSource).listReady()).map(c => ({
+      capability:c.capability, agentId:c.agentId,version:c.version,effect:c.effect,displayName:c.displayName,description:c.description,defaultDelegation:c.effect==='read',
+    }));
+  }
+
+  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}): Promise<{ taskId: string; state: string }> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
+    const {grants,versions} = await authorizeIntake(this.dataSource, scope);
     const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode });
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>> = [];
     try {
-      await this.dataSource.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system) VALUES ($1,$2,$3,'received',$4,$5)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem]);
+      await this.dataSource.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions)
+        VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions)]);
       frozenInputs = await this.inputs.freezeForTask(taskId, inputIds);
     } catch (error) {
       await this.dataSource.query(`DELETE FROM tasks WHERE id=$1`, [taskId]);
@@ -103,7 +113,9 @@ export class TaskService {
       throw new ConflictException({ code: 'task_stop_pending', message });
     }
     await this.dataSource.transaction(async (manager) => {
-      await manager.query("UPDATE task_nodes SET state='cancelled', updated_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state IN ('pending','leasing','running','awaiting_user_input','interrupted')", [taskId]);
+      await manager.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      await manager.query("UPDATE task_nodes SET state='cancelled', updated_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state IN ('pending','leasing','running','awaiting_user_input','awaiting_capability','interrupted')", [taskId]);
+      await manager.query("UPDATE task_capability_calls SET state='cancelled',settled_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state='waiting'",[taskId]);
       await manager.query("UPDATE task_interactions SET state='cancelled' WHERE task_id=$1 AND state IN ('pending','answered')", [taskId]);
       await manager.query("UPDATE tasks SET state='cancelled', updated_at=now() WHERE id=$1 AND state='stopping'", [taskId]);
     });
@@ -122,7 +134,14 @@ export class TaskService {
     const task = (await this.dataSource.query<Record<string, unknown>[]>(`SELECT * FROM tasks WHERE id = $1`, [taskId]))[0];
     if (!task) throw new NotFoundException('Task not found.');
     const plans = await this.dataSource.query<Record<string, unknown>[]>(`SELECT * FROM task_plans WHERE task_id=$1 ORDER BY version DESC`, [taskId]);
-    const nodes = await this.dataSource.query<Record<string, unknown>[]>(`SELECT n.* FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 ORDER BY n.created_at`, [taskId]);
+    const nodes = await this.dataSource.query<Record<string, unknown>[]>(`SELECT n.*,c.parent_node_id,parent.node_key AS parent_node_key,
+      v.manifest->>'runtime' AS runtime FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
+      LEFT JOIN task_capability_calls c ON c.child_node_id=n.id LEFT JOIN task_nodes parent ON parent.id=c.parent_node_id
+      LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version WHERE p.task_id=$1 ORDER BY n.created_at`, [taskId]);
+    const capabilityCalls = await this.dataSource.query(`SELECT c.id,c.plan_id AS "planId",parent.node_key AS "parentKey",child.node_key AS "childKey",
+      c.capability,c.request_key AS "requestKey",c.reason,c.state,c.explanation,c.created_at AS "createdAt",c.settled_at AS "settledAt",child.state AS "childState"
+      FROM task_capability_calls c JOIN task_plans p ON p.id=c.plan_id JOIN task_nodes parent ON parent.id=c.parent_node_id
+      LEFT JOIN task_nodes child ON child.id=c.child_node_id WHERE p.task_id=$1 ORDER BY c.created_at`,[taskId]);
     // A lease token is an instance credential, never an operator-facing
     // diagnostic field. Explicit columns keep future table changes from
     // accidentally exposing it in the browser response.
@@ -138,8 +157,8 @@ export class TaskService {
       FROM task_revisions WHERE task_id=$1 ORDER BY revision_number`,[taskId]);
     const latest=acceptanceRounds.filter((r:{revision_number:number})=>r.revision_number===task.revision_number).at(-1);
     const currentReviewId=task.state==='awaiting_review' && latest && !latest.decision ? latest.id : null;
-    const delivery = buildTaskDelivery({task,plans,nodes,artifacts,revisions,acceptanceRounds});
-    return { delivery, acceptanceRounds, revisions, currentReviewId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: interactions.map((interaction) => ({ id: interaction.id, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
+    const delivery = buildTaskDelivery({task,plans,nodes:nodes.filter(n=>!n.parent_node_id),artifacts,revisions,acceptanceRounds});
+    return { delivery, capabilityCalls, acceptanceRounds, revisions, currentReviewId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: interactions.map((interaction) => ({ id: interaction.id, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
   }
 
   public async listInteractions(taskId: string) {
@@ -159,6 +178,7 @@ export class TaskService {
 
   public async cancelInteraction(taskId: string, interactionId: string): Promise<{ interactionId: string; state: 'cancelled' }> {
     const cancelled = await this.interactions.cancel({ taskId, interactionId, actorSubject: 'administrator' });
+    await this.stopTask(taskId);
     return { interactionId: cancelled.id, state: 'cancelled' };
   }
 
@@ -178,9 +198,9 @@ export class TaskService {
     return this.reviewTask(taskId, 'accept') as Promise<{ state: 'accepted'; decision: 'accept' }>;
   }
 
-  public async reviewTask(taskId: string, decision: 'accept' | 'rework' | 'supplement', reviewId?:string): Promise<{ state: 'accepted' | 'running'; decision: 'accept' | 'rework' | 'supplement' }> {
+  public async reviewTask(taskId: string, decision: 'accept' | 'rework' | 'supplement', reviewId?:string): Promise<{ state: 'accepted' | 'running' | 'planning'; decision: 'accept' | 'rework' | 'supplement' }> {
     if(decision==='supplement') return this.supplementTask(taskId,reviewId);
-    if (decision === 'rework') return this.reworkTask(taskId);
+    if (decision === 'rework') return this.reworkTask(taskId,reviewId);
     await this.dataSource.transaction(async manager=>{
       const [,changed]=await manager.query("UPDATE tasks SET state='accepted',updated_at=now() WHERE id=$1 AND state='awaiting_review'",[taskId]);
       if(!changed) throw new ConflictException('任务不在待验收状态。');
@@ -206,10 +226,12 @@ export class TaskService {
         EXISTS(SELECT 1 FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND n.capability IS NOT NULL AND n.capability <> 'research.web')
         AS internal`,[taskId]);
       const capability = scope.internal ? 'knowledge.retrieve' : 'research.web';
+      const [grant] = await manager.query('SELECT authorized_capabilities,capability_versions FROM tasks WHERE id=$1',[taskId]);
+      if(grant.authorized_capabilities && !grant.authorized_capabilities.includes(capability)) throw new ConflictException('补查能力超出本任务授权范围。');
       const [agent]=await manager.query(`SELECT agent_id,version FROM agent_versions
         WHERE status='ready' AND manifest->'capabilities' @> $1::jsonb
-        AND ($2::boolean OR manifest->'inputSchema'->'properties' ? 'requirements')
-        ORDER BY approved_at DESC NULLS LAST,created_at DESC LIMIT 1 FOR SHARE`,[JSON.stringify([{name:capability}]),scope.internal]);
+        AND ($2::boolean OR manifest->'inputSchema'->'properties' ? 'requirements') AND ($3::text IS NULL OR id=$3)
+        ORDER BY approved_at DESC NULLS LAST,created_at DESC LIMIT 1 FOR SHARE`,[JSON.stringify([{name:capability}]),scope.internal,grant.capability_versions[capability]??null]);
       if(!agent) throw new ConflictException('本任务所需资料范围内没有可用的补查能力。');
       const assessment=latest.assessment;
       const criteria=latest.criteria as Array<{id:string;requirement:string;priority:string}>;
@@ -239,16 +261,20 @@ export class TaskService {
     return {state:'running',decision:'supplement'};
   }
 
-  private async reworkTask(taskId: string): Promise<{ state: 'running'; decision: 'rework' }> {
+  private async reworkTask(taskId: string,reviewId?:string): Promise<{ state: 'running'|'planning'; decision: 'rework' }> {
     const task = (await this.dataSource.query<Array<{ id: string; state: string; revision_number:number }>>(`SELECT id, state,revision_number FROM tasks WHERE id=$1`, [taskId]))[0];
     if (!task) throw new NotFoundException('Task not found.');
     if (task.state !== 'awaiting_review') throw new ConflictException('Task is not awaiting a human review decision.');
-    const nodes = await this.dataSource.query<Array<Record<string, unknown>>>(`SELECT n.id, n.node_key, n.state, n.input, n.output, n.capability, n.depends_on FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) ORDER BY n.created_at`, [taskId]);
+    const nodes = await this.dataSource.query<Array<Record<string, unknown>>>(`SELECT n.id, n.node_key, n.state, n.input, n.output, n.capability, n.depends_on FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) AND NOT EXISTS (SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) ORDER BY n.created_at`, [taskId]);
     const quality = nodes.find((node) => text(node.capability) === 'quality.define_and_verify' && qualityFailed(record(node.output)));
     if (!quality) throw new ConflictException('Only a failed quality result may be reworked.');
     const pptKey = strings(quality.depends_on).find((dependency) => nodes.find((node) => text(node.node_key) === dependency && text(node.capability) === 'presentation.create'));
     const ppt = pptKey ? nodes.find((node) => text(node.node_key) === pptKey) : undefined;
-    if (!ppt) throw new ConflictException('No reworkable presentation node is linked to the failed quality result.');
+    if (!ppt) {
+      const feedback = text(record(record(quality.output).output).summary) || '请根据上一版质检意见修订对应的交付文档。';
+      await this.requestRevision(taskId,{decision:'revise',message:feedback.slice(0,4000),reviewId},'quality-revision-'+task.revision_number);
+      return {state:'planning',decision:'rework'};
+    }
     const [pptAttempt, qualityAttempt] = await Promise.all([this.latestAttempt(text(ppt.id)), this.latestAttempt(text(quality.id))]);
     if (!pptAttempt || !qualityAttempt) throw new ConflictException('The failed delivery does not have a retained execution record.');
     const [pptArtifacts, qualityArtifacts] = await Promise.all([this.artifacts.listForAttempt(taskId, pptAttempt.id), this.artifacts.listForAttempt(taskId, qualityAttempt.id)]);

@@ -107,6 +107,33 @@
             "^(.*)$": {}
           }
         },
+        "artifactInputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "sha256",
+              "target"
+            ],
+            "properties": {
+              "path": {
+                "minLength": 1,
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "sha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "target": {
+                "minLength": 1,
+                "maxLength": 160,
+                "type": "string"
+              }
+            }
+          }
+        },
         "taskInputs": {
           "type": "array",
           "items": {
@@ -260,6 +287,205 @@
                     "type": "object",
                     "patternProperties": {
                       "^(.*)$": {}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delegation": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "capabilities",
+            "remainingCalls"
+          ],
+          "properties": {
+            "capabilities": {
+              "uniqueItems": true,
+              "maxItems": 128,
+              "type": "array",
+              "items": {
+                "minLength": 1,
+                "maxLength": 160,
+                "type": "string"
+              }
+            },
+            "remainingCalls": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "catalog": {
+              "type": "array",
+              "items": {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "capability",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "capability": {
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "inputSchema": {}
+                }
+              }
+            }
+          }
+        },
+        "capabilityResume": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "requestKey",
+            "capability",
+            "checkpoint",
+            "result"
+          ],
+          "properties": {
+            "requestKey": {
+              "minLength": 1,
+              "maxLength": 160,
+              "type": "string"
+            },
+            "capability": {
+              "minLength": 1,
+              "maxLength": 160,
+              "type": "string"
+            },
+            "checkpoint": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "schemaVersion",
+                "resumeKey",
+                "workspaceRelativePath",
+                "sha256"
+              ],
+              "properties": {
+                "schemaVersion": {
+                  "const": 1,
+                  "type": "number"
+                },
+                "resumeKey": {
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                "workspaceRelativePath": {
+                  "minLength": 1,
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                "sha256": {
+                  "pattern": "^[a-f0-9]{64}$",
+                  "type": "string"
+                }
+              }
+            },
+            "result": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "status",
+                "output",
+                "evidence",
+                "risks",
+                "artifacts"
+              ],
+              "properties": {
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "succeeded",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "denied",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "output": {
+                  "type": "object",
+                  "patternProperties": {
+                    "^(.*)$": {}
+                  }
+                },
+                "evidence": {
+                  "type": "array",
+                  "items": {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "source",
+                      "excerpt"
+                    ],
+                    "properties": {
+                      "source": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "datasetId": {
+                        "minLength": 1,
+                        "maxLength": 160,
+                        "type": "string"
+                      },
+                      "documentId": {
+                        "minLength": 1,
+                        "maxLength": 160,
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "excerpt": {
+                        "type": "string"
+                      },
+                      "similarity": {
+                        "minimum": 0,
+                        "maximum": 1,
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "risks": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "artifacts": {
+                  "type": "array",
+                  "items": {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "path",
+                      "sha256"
+                    ],
+                    "properties": {
+                      "path": {
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "type": "string"
+                      },
+                      "sha256": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      }
                     }
                   }
                 }

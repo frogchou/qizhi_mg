@@ -6,7 +6,16 @@ const JsonValue = Type.Unknown();
 export const CapabilityDeclarationSchema = Type.Object({
   name: Identifier,
   description: Type.Optional(Type.String({ maxLength: 2_000 })),
+  effect: Type.Optional(Type.Union([Type.Literal('read'), Type.Literal('compose'), Type.Literal('simulate'), Type.Literal('external_write')])),
 });
+
+const ResourceIds = Type.Array(Identifier, { uniqueItems: true, maxItems: 128 });
+export const AgentResourcesSchema = Type.Object({
+  connections: Type.Optional(Type.Array(Type.Literal('ragflow'), {uniqueItems:true,maxItems:1})),
+  skills: Type.Optional(ResourceIds),
+  mcpTools: Type.Optional(ResourceIds),
+  preferredCapabilities: Type.Optional(ResourceIds),
+}, { additionalProperties: false });
 
 export const AgentManifestSchema = Type.Object({
   protocolVersion: Type.Literal('v1'),
@@ -14,6 +23,8 @@ export const AgentManifestSchema = Type.Object({
   displayName: Type.String({ minLength: 1, maxLength: 200 }),
   version: Type.String({ pattern: '^\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?$' }),
   capabilities: Type.Array(CapabilityDeclarationSchema, { minItems: 1 }),
+  resources: Type.Optional(AgentResourcesSchema),
+  protocolFeatures: Type.Optional(Type.Array(Type.Union([Type.Literal('capability_calls'),Type.Literal('verified_files')]),{uniqueItems:true,maxItems:2})),
   runtime: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('pi'), Type.Literal('native')])),
   entryCommand: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { minItems: 1 })),
   selfCheckCommand: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
@@ -142,6 +153,37 @@ export const TaskResumeSchema = Type.Object({
   }, { additionalProperties: false }), { maxItems: 50 }),
 }, { additionalProperties: false });
 
+export const EvidenceSchema = Type.Object({
+  source: Type.String({ minLength: 1 }),
+  datasetId: Type.Optional(Identifier),
+  documentId: Type.Optional(Identifier),
+  title: Type.Optional(Type.String()),
+  excerpt: Type.String(),
+  similarity: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+}, { additionalProperties: false });
+
+export const ReturnedArtifactSchema = Type.Object({
+  path: Type.String({ minLength: 1, maxLength: 1024 }),
+  sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+}, { additionalProperties: false });
+
+export const CapabilityRequestSchema = Type.Object({
+  requestKey: Type.String({ pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$' }),
+  capability: Identifier,
+  reason: Type.String({ minLength: 1, maxLength: 1000 }),
+  input: Type.Record(Type.String(), JsonValue),
+  files: Type.Optional(Type.Array(Type.Composite([ReturnedArtifactSchema,Type.Object({target:InteractionTarget})]),{minItems:1,maxItems:8})),
+}, { additionalProperties: false });
+
+export const CapabilityResumeSchema = Type.Object({
+  requestKey: Identifier, capability: Identifier, checkpoint: InteractionCheckpointSchema,
+  result: Type.Object({
+    status: Type.Union([Type.Literal('succeeded'), Type.Literal('failed'), Type.Literal('denied')]),
+    output: Type.Record(Type.String(), JsonValue), evidence: Type.Array(EvidenceSchema),
+    risks: Type.Array(Type.String()), artifacts: Type.Array(ReturnedArtifactSchema),
+  }, { additionalProperties: false }),
+}, { additionalProperties: false });
+
 export const TaskEnvelopeSchema = Type.Object({
   protocolVersion: Type.Literal('v1'),
   taskId: Identifier,
@@ -155,6 +197,7 @@ export const TaskEnvelopeSchema = Type.Object({
   sharingGroup: Type.Optional(Identifier),
   input: Type.Record(Type.String(), JsonValue),
   /** Task-private materials explicitly granted to this node, with node-relative paths only. */
+  artifactInputs: Type.Optional(Type.Array(Type.Composite([ReturnedArtifactSchema, Type.Object({target: Identifier})]))),
   taskInputs: Type.Optional(Type.Array(Type.Object({
     id: Identifier,
     displayName: Type.String({ minLength: 1, maxLength: 255 }),
@@ -176,15 +219,11 @@ export const TaskEnvelopeSchema = Type.Object({
   deadlineAt: Type.Optional(Type.String({ minLength: 20, maxLength: 64 })),
   checkpointRef: Type.Optional(Identifier),
   resume: Type.Optional(TaskResumeSchema),
-}, { additionalProperties: false });
-
-export const EvidenceSchema = Type.Object({
-  source: Type.String({ minLength: 1 }),
-  datasetId: Type.Optional(Identifier),
-  documentId: Type.Optional(Identifier),
-  title: Type.Optional(Type.String()),
-  excerpt: Type.String(),
-  similarity: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+  delegation: Type.Optional(Type.Object({
+    capabilities: ResourceIds, remainingCalls: Type.Integer({ minimum: 0 }),
+    catalog: Type.Optional(Type.Array(Type.Object({capability: Identifier, description: Type.Optional(Type.String()), inputSchema: JsonValue}, {additionalProperties: false}))),
+  }, { additionalProperties: false })),
+  capabilityResume: Type.Optional(CapabilityResumeSchema),
 }, { additionalProperties: false });
 
 const AgentResultIdentitySchema = Type.Object({
@@ -209,7 +248,11 @@ export const AgentNeedsUserInputResultSchema = Type.Composite([AgentResultIdenti
   checkpoint: InteractionCheckpointSchema,
 }, { additionalProperties: false })], { additionalProperties: false });
 
-export const AgentResultSchema = Type.Union([AgentTerminalResultSchema, AgentNeedsUserInputResultSchema]);
+const AgentNeedsCapabilityResultSchema = Type.Composite([AgentResultIdentitySchema, Type.Object({
+  status: Type.Literal('needs_capability'), request: CapabilityRequestSchema, checkpoint: InteractionCheckpointSchema,
+}, { additionalProperties: false })], { additionalProperties: false });
+
+export const AgentResultSchema = Type.Union([AgentTerminalResultSchema, AgentNeedsUserInputResultSchema, AgentNeedsCapabilityResultSchema]);
 
 export const AgentEventSchema = Type.Object({
   protocolVersion: Type.Literal('v1'),

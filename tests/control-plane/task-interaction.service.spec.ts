@@ -65,4 +65,25 @@ describe('TaskInteractionService', () => {
     await expect(interactions.respond({ taskId: 'task-interaction', interactionId: created.id, response: { allowedDomains: ['openai.com'], unexpected: true }, idempotencyKey: 'invalid-answer-1' })).rejects.toThrow(/internetAccess|unexpected/i);
     expect(await interactions.pendingForTask('task-interaction')).toEqual([expect.objectContaining({ id: created.id, state: 'pending' })]);
   });
+
+  it('atomically cancels the question and starts task shutdown, including repeat cancellation after shutdown completes', async () => {
+    const { interactions } = await environment();
+    const input = { taskId: 'task-interaction', planNodeKey: 'confirm-network', request };
+    const question = await interactions.requestPlanInteraction(input);
+    const cancel = () => interactions.cancel({ taskId: input.taskId, interactionId: question.id });
+    const cancelled = await Promise.all([cancel(), cancel()]);
+    expect(cancelled.map(item => item.state)).toEqual(['cancelled','cancelled']);
+    expect(await dataSource.query('SELECT state FROM tasks WHERE id=$1', [input.taskId])).toEqual([{ state: 'stopping' }]);
+    await expect(interactions.respond({ taskId: input.taskId, interactionId: question.id, response: {internetAccess:false}, idempotencyKey:'late-answer' })).rejects.toThrow();
+    await dataSource.query("UPDATE tasks SET state='cancelled' WHERE id=$1", [input.taskId]);
+    await expect(cancel()).resolves.toMatchObject({ state: 'cancelled', id: question.id });
+    expect(await dataSource.query('SELECT state FROM tasks WHERE id=$1', [input.taskId])).toEqual([{state:'cancelled'}]);
+
+    // Historical interaction cancellations can have left a child unit behind.
+    await dataSource.query("INSERT INTO task_plans(id,task_id,version,plan,state) VALUES('old-plan',$1,1,'{}','compiled')", [input.taskId]);
+    await dataSource.query("INSERT INTO task_nodes(id,plan_id,node_key,state) VALUES('old-node','old-plan','child','running')");
+    await dataSource.query("INSERT INTO task_attempts(id,task_node_id,instance_id,attempt_number,lease_token,lease_expires_at,state) VALUES('old-lease','old-node','old-unit',1,'historical',now(),'leased')");
+    await expect(cancel()).resolves.toMatchObject({ state: 'cancelled', id: question.id });
+    expect(await dataSource.query('SELECT state FROM tasks WHERE id=$1', [input.taskId])).toEqual([{state:'stopping'}]);
+  });
 });

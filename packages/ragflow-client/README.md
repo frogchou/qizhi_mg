@@ -19,6 +19,21 @@ and optional `similarity`. `toEvidence` converts chunks into Agent Protocol v1
 evidence with a stable `ragflow:<documentId>:<chunkId>` source, preserving
 dataset/document identifiers, excerpt and similarity for later audit.
 
+## Leased, dataset-scoped reads
+
+`readScopedRagflowConfig` reads the protected runtime URL, service key and
+comma-separated allowed dataset IDs. An omitted list yields zero grants.
+The scoped catalog provider calls `getDataset(id)` once per grant, using the
+server's exact ID filter. It returns the matching ID, name and optional
+description. The existing parameterless `listDatasets()` remains available
+for its original callers.
+
+`retrieveFromDataset(question, id)` sends a one-dataset retrieval request.
+It returns only nonempty chunks with a real chunk ID and the requested
+dataset ID. Both scoped methods reject redirects, set a 30-second request
+timeout and require the documented response shape. The new agents convert
+service failures into public diagnostics before reporting them.
+
 ## Success criterion
 
 An HTTP success alone is insufficient. Both endpoints must return a JSON

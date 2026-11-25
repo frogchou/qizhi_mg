@@ -1,5 +1,5 @@
-import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve, join } from 'node:path';
 
 export type TaskWorkspace = {
@@ -97,7 +97,9 @@ export class TaskWorkspaceService {
     const directory = join(nodeWorkspace, 'checkpoints');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, `${safeSegment(resumeKey)}.checkpoint`);
-    await writeFile(path, checkpoint, { mode: 0o600 });
+    const temporary = path+'.'+randomUUID()+'.tmp';
+    await writeFile(temporary, checkpoint, { mode: 0o600,flag:'wx' });
+    await rename(temporary,path);
     return { workspaceRelativePath: relative(nodeWorkspace, path), sha256: createHash('sha256').update(checkpoint).digest('hex') };
   }
 

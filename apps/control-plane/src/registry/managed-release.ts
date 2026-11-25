@@ -3,7 +3,9 @@ import { Value } from '@sinclair/typebox/value';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
-import { AgentManifestSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
+import { AgentManifestSchema, AgentResourcesSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
+import { digest, freezeWritingResources, loadWritingCatalog, selected, type WritingCatalog } from '../../../../packages/codex-runtime/src/writing-resources.js';
+import { readManagedProfile } from '../../../../packages/managed-text/src/profile.js';
 
 export const packageKey = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/;
 export type ReleaseRequest = {
@@ -15,6 +17,7 @@ export type ReleaseRequest = {
   displayName?: string;
   description?: string;
   instructions?: string;
+  resources?: AgentManifest['resources'];
 };
 export function versionParts(version: string): number[] {
   if (!/^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.test(version))
@@ -62,32 +65,53 @@ export function templateDeclaration(request: ReleaseRequest) {
   if (!/^[a-z][a-z0-9-]{1,62}$/.test(id)) throw new BadRequestException('标识仅支持小写字母、数字与连字符');
   const version = bounded(request.version, 24, 'version');
   versionParts(version);
+  if (request.resources !== undefined && !Value.Check(AgentResourcesSchema, request.resources))
+    throw new BadRequestException('写作资源只接受已登记的标识列表。');
   return {
     agentId: id,
     version,
     displayName: bounded(request.displayName, 100, 'displayName'),
     description: bounded(request.description, 500, 'description'),
     instructions: bounded(request.instructions, 8000, 'instructions'),
+    resources: request.resources,
   };
 }
-export async function publishTextPackage(root: string, draft: ReturnType<typeof templateDeclaration>) {
-  // The operator supplies text only. Both executable entry points reference installed, versioned platform code.
+const runner = resolve(__dirname, '../../../../packages/managed-text/src/main.ts');
+const selfCheck = resolve(__dirname, '../../../../packages/managed-text/src/self-check.ts');
+export async function publishedTextProfile(root: string, agentId: string, version: string) {
+  const { dir, manifest } = await declaredPackage(root, 'qizhi-' + agentId + '-v' + version);
+  const command = manifest.entryCommand;
+  const path = join(dir, 'profile.json');
+  if (manifest.agentId !== agentId || manifest.version !== version || !command || command[1] !== runner || command[2] !== path)
+    throw new BadRequestException('该版本不属于写作模板。');
+  const { profile } = await readManagedProfile(path, command[3]);
+  return { agentId, version, displayName: manifest.displayName, description: manifest.capabilities[0].description ?? '',
+    instructions: profile.instructions, resources: profile.resources ?? {} };
+}
+export async function publishTextPackage(root: string, draft: ReturnType<typeof templateDeclaration>, installed?: WritingCatalog) {
+  const catalog = installed ?? await loadWritingCatalog();
+  try {
+    selected(draft.resources?.skills, catalog.skills, '技能');
+    selected(draft.resources?.mcpTools, catalog.mcpTools, '工具');
+  } catch (error) { throw new BadRequestException((error as Error).message); }
+  // The operator supplies text and named resources. Platform code owns both executable entry points.
   const base = await realpath(root),
     packageName = `qizhi-${draft.agentId}-v${draft.version}`;
   const destination = join(base, packageName);
   const staging = await mkdtemp(join(base, '.release-'));
-  const runner = resolve(process.cwd(), 'packages/managed-text/src/main.ts');
-  const tsx = resolve(process.cwd(), 'node_modules/.bin/tsx');
+  const tsx = resolve(__dirname, '../../../../node_modules/.bin/tsx');
   const manifest: AgentManifest = {
     protocolVersion: 'v1',
+    protocolFeatures: ['capability_calls', 'verified_files'],
     agentId: draft.agentId,
     version: draft.version,
     displayName: draft.displayName,
     runtime: 'codex',
     entryCommand: [tsx, runner, join(destination, 'profile.json')],
-    selfCheckCommand: `${tsx} ${resolve(process.cwd(), 'packages/managed-text/src/self-check.ts')}`,
+    selfCheckCommand: tsx + ' ' + selfCheck,
+    ...(draft.resources ? { resources: draft.resources } : {}),
     capabilities: [
-      { name: `enterprise.${draft.agentId.replaceAll('-', '_')}.write`, description: draft.description },
+      { name: `enterprise.${draft.agentId.replaceAll('-', '_')}.write`, description: draft.description, effect: 'compose' },
     ],
   };
   const schema = (name: string) => ({
@@ -99,10 +123,15 @@ export async function publishTextPackage(root: string, draft: ReturnType<typeof 
     }:{}) },
   });
   try {
+    const locks = await freezeWritingResources(staging, draft.resources ?? {}, catalog);
+    const profile = JSON.stringify({ instructions: draft.instructions, resources: draft.resources ?? {}, locks });
+    const hash = digest(profile);
+    manifest.entryCommand!.push(hash);
+    manifest.selfCheckCommand += ' ' + hash;
     await mkdir(join(staging, 'schemas'));
     await Promise.all([
       writeFile(join(staging, 'agent.yaml'), stringify(manifest)),
-      writeFile(join(staging, 'profile.json'), JSON.stringify({ instructions: draft.instructions })),
+      writeFile(join(staging, 'profile.json'), profile),
       writeFile(join(staging, 'schemas/input.schema.json'), JSON.stringify(schema('brief'))),
       writeFile(join(staging, 'schemas/result.schema.json'), JSON.stringify(schema('text'))),
     ]);

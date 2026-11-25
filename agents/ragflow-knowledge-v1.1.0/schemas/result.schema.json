@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["query", "datasetIds", "evidenceCount", "matchedCount", "omittedCount", "truncatedEvidenceIndexes", "gap", "answer", "summary"],
+  "properties": {
+    "query": { "type": "string", "minLength": 1 },
+    "datasetIds": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "evidenceCount": { "type": "integer", "minimum": 0, "description": "Agent Protocol 顶层 evidence 中经来源校验的片段数量。" },
+    "matchedCount": { "type": "integer", "minimum": 0, "description": "各数据集返回的第一页中通过来源校验的片段总数。" },
+    "omittedCount": { "type": "integer", "minimum": 0, "description": "因回执大小限制而整条省略的命中数。等于 matchedCount 减 evidenceCount。" },
+    "truncatedEvidenceIndexes": { "type": "array", "uniqueItems": true, "items": { "type": "integer", "minimum": 1 }, "description": "已截短的摘录在 evidence 和正文中的序号，从 1 起算。" },
+    "gap": { "type": "boolean", "description": "成功查询后没有可核验的相关片段时为 true。" },
+    "answer": { "type": "string", "minLength": 1, "description": "带可追溯出处的检索正文或证据缺口说明。" },
+    "summary": { "type": "string", "minLength": 1 }
+  }
+}

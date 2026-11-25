@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "summary", "mode", "published", "receiptId", "documentSha256", "destination", "deliveryArtifactPaths"],
+  "properties": {
+    "answer": { "type": "string", "minLength": 1, "description": "模拟回执和已排版文章的完整文本。" },
+    "summary": { "type": "string", "minLength": 1 },
+    "mode": { "type": "string", "enum": ["SIMULATED"] },
+    "published": { "type": "boolean", "enum": [false] },
+    "receiptId": { "type": "string", "pattern": "^sim-[a-f0-9]{64}$" },
+    "documentSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "destination": { "type": "string", "minLength": 1 },
+    "deliveryArtifactPaths": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+  }
+}

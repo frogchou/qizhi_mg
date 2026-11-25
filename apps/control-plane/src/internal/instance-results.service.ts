@@ -1,7 +1,8 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { DataSource } from 'typeorm';
 
@@ -13,8 +14,9 @@ import { TaskSessionService } from '../tasks/task-session.service.js';
 import { TaskArtifactService } from '../tasks/task-artifact.service.js';
 import { TaskInteractionService } from '../tasks/task-interaction.service.js';
 import { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
+import { recordCapabilityCall } from '../tasks/task-capability-calls.js';
 
-type AttemptRow = { revisionNumber:number; attemptId: string; attemptState: string; leaseToken: string; taskId: string; planId: string; nodeId: string; nodeKey: string; nodeWorkspace: string; attemptNumber: number; leaseExpiresAt: Date | string };
+type AttemptRow = { revisionNumber:number; attemptId: string; attemptState: string; previousResult?:AgentResult; leaseToken: string; taskId: string; planId: string; nodeId: string; nodeKey: string; nodeWorkspace: string; attemptNumber: number; leaseExpiresAt: Date | string };
 type YieldedAgentResult = Extract<AgentResult, { status: 'needs_user_input' }>;
 
 @Injectable()
@@ -36,9 +38,25 @@ export class InstanceResultsService {
     if (result.instanceId !== instanceId) throw new BadRequestException('Result instanceId does not match request path.');
     const row = await this.attempt(instanceId);
     if (!row || row.leaseToken !== body.leaseToken || new Date(row.leaseExpiresAt).getTime() <= Date.now()) throw new ForbiddenException('Instance does not hold the active lease.');
-    if (row.attemptState !== 'leased') throw new ConflictException('Result was already accepted or the attempt is no longer active.');
     if (result.taskId !== row.taskId || result.taskNodeId !== row.nodeId) throw new BadRequestException('Result task identity does not match the active attempt.');
+    if (row.attemptState==='yielded' && result.status==='needs_capability' && row.previousResult?.status==='needs_capability'
+      && isDeepStrictEqual(row.previousResult.request,result.request) && row.previousResult.checkpoint.sha256===result.checkpoint.sha256) return {accepted:true,taskId:row.taskId};
+    if (row.attemptState !== 'leased') throw new ConflictException('Result was already accepted or the attempt is no longer active.');
     if (result.status === 'needs_user_input') return this.acceptYielded(row, result);
+    if (result.status === 'needs_capability') {
+      const content = await this.verifyCheckpoint(row.nodeWorkspace,result.checkpoint);
+      const sealed = await this.workspaces.writeNodeCheckpoint(row.taskId,row.nodeKey,'call-'+row.attemptId+'-'+result.checkpoint.sha256,content,row.revisionNumber);
+      const decision = await recordCapabilityCall(this.dataSource,this.workspaces,row,result,{...result.checkpoint,...sealed});
+      if (decision.state==='duplicate') return {accepted:true,taskId:row.taskId};
+      const message = decision.state==='waiting'
+        ? `${row.nodeKey} 请求 ${result.request.capability}，${result.request.reason}`
+        : `${row.nodeKey} 请求 ${result.request.capability} 未获执行。\u0020${decision.explanation}`;
+      const detail = {parentNodeKey:row.nodeKey,nodeKey:decision.childKey??row.nodeKey,requestKey:result.request.requestKey,capability:result.request.capability};
+      await this.activities.append({taskId:row.taskId,kind:'capability_'+decision.state,state:decision.state==='waiting'?'awaiting_capability':decision.state,message,detail,source:'control_plane'});
+      await this.sessions.append(row.taskId,{kind:'capability_'+decision.state,message,detail});
+      this.logger.info('capability_call',decision.state,{taskId:row.taskId,nodeId:row.nodeId,instanceId,detail});
+      return {accepted:true,taskId:row.taskId};
+    }
     await this.verifyArtifacts(row.nodeWorkspace, result);
     await this.artifacts.archiveVerifiedArtifacts({ taskId: row.taskId, taskNodeId: row.nodeId, taskAttemptId: row.attemptId, nodeWorkspace: row.nodeWorkspace, artifacts: result.artifacts });
     await mkdir(row.nodeWorkspace, { recursive: true });
@@ -57,7 +75,7 @@ export class InstanceResultsService {
 
   private async attempt(instanceId: string): Promise<AttemptRow | undefined> {
     const rows = await this.dataSource.query<AttemptRow[]>(`
-      SELECT coalesce((p.plan->>'revisionNumber')::integer,0) AS "revisionNumber",a.id AS "attemptId", a.state AS "attemptState", a.lease_token AS "leaseToken", a.lease_expires_at AS "leaseExpiresAt", a.attempt_number AS "attemptNumber", p.id AS "planId", p.task_id AS "taskId", n.id AS "nodeId", n.node_key AS "nodeKey", n.workspace_path AS "nodeWorkspace"
+      SELECT coalesce((p.plan->>'revisionNumber')::integer,0) AS "revisionNumber",a.id AS "attemptId", a.state AS "attemptState", a.result AS "previousResult", a.lease_token AS "leaseToken", a.lease_expires_at AS "leaseExpiresAt", a.attempt_number AS "attemptNumber", p.id AS "planId", p.task_id AS "taskId", n.id AS "nodeId", n.node_key AS "nodeKey", n.workspace_path AS "nodeWorkspace"
       FROM task_attempts a JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.instance_id=$1
     `, [instanceId]);
     return rows[0];
@@ -115,7 +133,8 @@ export class InstanceResultsService {
     let content: Buffer;
     try {
       const file = await lstat(resolved);
-      if (file.isSymbolicLink() || !file.isFile()) throw new Error('not a regular file');
+      const canonical = relative(await realpath(workspace),await realpath(resolved));
+      if (canonical.startsWith('..') || isAbsolute(canonical) || file.isSymbolicLink() || !file.isFile() || file.size>8*1024*1024) throw new Error('not a regular bounded checkpoint');
       content = await readFile(resolved);
     } catch { throw new BadRequestException(`Checkpoint ${checkpoint.workspaceRelativePath} is missing from the node workspace.`); }
     if (createHash('sha256').update(content).digest('hex') !== checkpoint.sha256) throw new BadRequestException(`Checkpoint ${checkpoint.workspaceRelativePath} SHA-256 does not match.`);

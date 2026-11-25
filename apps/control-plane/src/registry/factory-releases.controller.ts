@@ -7,6 +7,7 @@ import {
   HttpCode,
   Inject,
   NotFoundException,
+  Optional,
   Param,
   Post,
   UseGuards,
@@ -14,12 +15,17 @@ import {
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AdminAuthGuard } from '../config/auth.guard.js';
+import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
+import { loadWritingCatalog, publicOption } from '../../../../packages/codex-runtime/src/writing-resources.js';
+import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
+import { ASSEMBLY_DRAFT_RUNNER, suggestAssembly, type DraftInput } from './assembly-draft.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import {
   declaredPackage,
   newer,
   packageKey,
   publishTextPackage,
+  publishedTextProfile,
   templateDeclaration,
   type ReleaseRequest,
 } from './managed-release.js';
@@ -33,8 +39,38 @@ export class FactoryReleaseController {
   constructor(
     @Inject(RegistryService) private readonly registry: RegistryService,
     @Inject(TASK_RUNTIME_CONFIG) config: TaskRuntimeConfig,
+    @Inject(CapabilityCatalogService) private readonly capabilities: CapabilityCatalogService,
+    @Optional() @Inject(ASSEMBLY_DRAFT_RUNNER) private readonly draftRunner: CodexRunner = new CodexCliRunner(),
   ) {
     this.root = resolve(config.agentPackageRoot ?? join(process.cwd(), 'agents'));
+  }
+
+  @Post('assembly-drafts') @HttpCode(200)
+  async draft(@Body() input: DraftInput) {
+    return suggestAssembly(input, await this.assemblyOptions(), this.draftRunner);
+  }
+
+  @Get('assembly-options')
+  async assemblyOptions() {
+    const [catalog, capabilities, versions] = await Promise.all([loadWritingCatalog(), this.capabilities.listReady(), this.registry.list()]);
+    const latest = new Map<string, (typeof versions)[number]>();
+    for (const row of versions) {
+      if (['deleted', 'deleting'].includes(row.status)) continue;
+      const prior = latest.get(row.agentId);
+      if (!prior || newer(row.version, prior.version)) latest.set(row.agentId, row);
+    }
+    const profiles = await Promise.all([...latest.values()].map(async row => {
+      try { return { ...(await publishedTextProfile(this.root, row.agentId, row.version)), status: row.status }; }
+      catch { return null; } // Native packages do not have a managed writing profile.
+    }));
+    return {
+      skills: [...catalog.skills.values()].map(publicOption),
+      mcpTools: [...catalog.mcpTools.values()].map(publicOption),
+      preferredCapabilities: [...new Map(capabilities.map(c => [c.capability, {
+        id: c.capability, label: c.displayName || c.capability, description: c.description ?? c.capability,
+      }])).values()],
+      agents: profiles.filter(row => row !== null),
+    };
   }
   @Get('packages')
   async catalog() {
@@ -84,8 +120,16 @@ export class FactoryReleaseController {
     const draft = body.template === 'codex-text' ? templateDeclaration(body) : undefined;
     if (draft) {
       if (packageName) throw new BadRequestException('请选择模板或已部署的包');
+      if (['entryCommand', 'selfCheckCommand', 'command', 'env', 'credentials', 'packageRoot', 'locks'].some(key => Object.hasOwn(body, key)))
+        throw new BadRequestException('写作模板只接受职责与已登记的资源标识。');
+      const preferences = draft.resources?.preferredCapabilities ?? [];
+      if (preferences.length) {
+        const ready = new Set((await this.capabilities.listReady()).map(c => c.capability));
+        if (preferences.some(name => !ready.has(name))) throw new BadRequestException('能力偏好中含有未就绪的能力。');
+      }
       ({ agentId: id, version } = draft);
     } else {
+      if (body.resources !== undefined) throw new BadRequestException('已部署包的资源由版本声明确定。');
       if (body.template !== undefined || typeof packageName !== 'string' || !packageKey.test(packageName))
         throw new BadRequestException('请选择有效的包目录');
       let pkg;

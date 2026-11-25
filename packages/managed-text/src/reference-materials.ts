@@ -21,12 +21,15 @@ export async function readReferences(envelope:TaskEnvelope):Promise<Array<{name:
       await realpath(absolute)!==absolute) throw new Error('仅可读取此节点被授权的 input 目录中的普通文件。');
     const meta=envelope.taskInputs?.find(item=>resolve(root,item.path)===absolute);
     if(inside.startsWith('task-inputs'+sep) && !meta) throw new Error('参考资料缺少本节点的任务授权。');
+    const binding=envelope.artifactInputs?.find(item=>item.target==='referenceMaterials'&&resolve(root,item.path)===absolute);
+    if(envelope.artifactInputs && !meta && !binding) throw new Error('参考资料缺少本节点的制品绑定。');
     const stat=await lstat(absolute);
     if(!stat.isFile()||!utf8Text.test(file)) throw new Error('该文本智能体只能读取 UTF-8 文本资料，当前文件需要支持相应格式的能力。');
     if(size+stat.size>maxPromptBytes) throw new Error('文本资料超过本节点 192 KiB 的上下文限制，请缩小资料范围或分步处理。');
     const bytes=await readFile(absolute);
     size+=bytes.length;
-    if(size>maxPromptBytes || (meta && (meta.sizeBytes!==bytes.length||createHash('sha256').update(bytes).digest('hex')!==meta.sha256)))
+    const expected=meta?.sha256??binding?.sha256;
+    if(size>maxPromptBytes || (meta && meta.sizeBytes!==bytes.length) || (expected && createHash('sha256').update(bytes).digest('hex')!==expected))
       throw new Error('文本资料大小或内容摘要校验失败。');
     let text:string;
     try { text=new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { throw new Error('参考资料并非有效的 UTF-8 文本。'); }
@@ -34,4 +37,14 @@ export async function readReferences(envelope:TaskEnvelope):Promise<Array<{name:
     result.push({name:meta?.displayName??inside,text});
   }
   return result;
+}
+
+export async function readReturnedText(envelope:TaskEnvelope) {
+  const files = envelope.capabilityResume?.result.artifacts.filter(item => utf8Text.test(item.path)) ?? [];
+  if (!files.length) return [];
+  const prefix = 'input' + sep + 'capabilities' + sep;
+  if (files.some(item => !relative(envelope.workspacePath,resolve(envelope.workspacePath,item.path)).startsWith(prefix)))
+    throw new Error('子调用制品缺少本节点的绑定。');
+  return readReferences({ ...envelope, input: {referenceMaterials: files.map(item => item.path)}, taskInputs: [],
+    artifactInputs: files.map(item => ({...item,target:'referenceMaterials'})) });
 }

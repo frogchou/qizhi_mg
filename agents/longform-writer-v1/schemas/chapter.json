@@ -1,0 +1,85 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "catalog",
+        "retrieve",
+        "write"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "query": {
+      "type": "string"
+    },
+    "datasetIds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "paragraphs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "analysis",
+              "proposal",
+              "conflict"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sourceId",
+                "quote"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "citations"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "action",
+    "reason",
+    "query",
+    "datasetIds",
+    "paragraphs",
+    "gaps"
+  ],
+  "additionalProperties": false
+}

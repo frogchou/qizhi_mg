@@ -372,6 +372,134 @@
           }
         }
       }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "protocolVersion",
+        "taskId",
+        "taskNodeId",
+        "instanceId",
+        "status",
+        "request",
+        "checkpoint"
+      ],
+      "properties": {
+        "protocolVersion": {
+          "const": "v1",
+          "type": "string"
+        },
+        "taskId": {
+          "minLength": 1,
+          "maxLength": 160,
+          "type": "string"
+        },
+        "taskNodeId": {
+          "minLength": 1,
+          "maxLength": 160,
+          "type": "string"
+        },
+        "instanceId": {
+          "minLength": 1,
+          "maxLength": 160,
+          "type": "string"
+        },
+        "status": {
+          "const": "needs_capability",
+          "type": "string"
+        },
+        "request": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "requestKey",
+            "capability",
+            "reason",
+            "input"
+          ],
+          "properties": {
+            "requestKey": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$",
+              "type": "string"
+            },
+            "capability": {
+              "minLength": 1,
+              "maxLength": 160,
+              "type": "string"
+            },
+            "reason": {
+              "minLength": 1,
+              "maxLength": 1000,
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
+            },
+            "files": {
+              "minItems": 1,
+              "maxItems": 8,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "sha256",
+                  "target"
+                ],
+                "properties": {
+                  "path": {
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "target": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,159}$",
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "checkpoint": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "schemaVersion",
+            "resumeKey",
+            "workspaceRelativePath",
+            "sha256"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "const": 1,
+              "type": "number"
+            },
+            "resumeKey": {
+              "minLength": 1,
+              "maxLength": 160,
+              "type": "string"
+            },
+            "workspaceRelativePath": {
+              "minLength": 1,
+              "maxLength": 2000,
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            }
+          }
+        }
+      }
     }
   ]
 }

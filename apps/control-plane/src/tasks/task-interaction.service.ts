@@ -120,14 +120,35 @@ export class TaskInteractionService {
   }
 
   public async cancel(input: { taskId: string; interactionId: string; actorSubject?: string }): Promise<TaskInteraction> {
-    const interaction = await this.get(input.taskId, input.interactionId);
-    if (interaction.state !== 'pending') throw new ConflictException('Task interaction is no longer awaiting an answer.');
-    const rows = rowsOf(await this.dataSource.query(`UPDATE task_interactions SET state='cancelled' WHERE id=$1 AND task_id=$2 AND state='pending' AND idempotency_key IS NULL RETURNING *`, [input.interactionId, input.taskId]));
-    if (!rows[0]) throw new ConflictException('Task interaction was changed by another request.');
-    await this.dataSource.query(`UPDATE tasks SET state='cancelled', updated_at=now() WHERE id=$1 AND state='awaiting_user_input'`, [input.taskId]);
-    const cancelled = mapInteraction(rows[0]);
+    const { cancelled, replay } = await this.dataSource.transaction(async manager => {
+      const [task] = await manager.query<Array<{state:string}>>('SELECT state FROM tasks WHERE id=$1 FOR UPDATE', [input.taskId]);
+      const [row] = await manager.query<Row[]>('SELECT * FROM task_interactions WHERE id=$1 AND task_id=$2 FOR UPDATE', [input.interactionId, input.taskId]);
+      if (!task || !row) throw new NotFoundException('Task interaction not found.');
+      const interaction = mapInteraction(row);
+      if (interaction.state === 'cancelled' && task.state === 'stopping') return { cancelled: interaction, replay: true };
+      if (interaction.state === 'cancelled' && task.state === 'cancelled') {
+        // Earlier releases could acknowledge cancellation while a parallel node still had a live unit.
+        await manager.query(`UPDATE tasks SET state='stopping',updated_at=now() WHERE id=$1 AND EXISTS(
+          SELECT 1 FROM task_plans p JOIN task_nodes n ON n.plan_id=p.id LEFT JOIN task_attempts a ON a.task_node_id=n.id
+          WHERE p.task_id=$1 AND (a.state IN ('leased','stopping') OR n.state IN ('pending','leasing','running','awaiting_user_input','awaiting_capability','interrupted'))
+        )`, [input.taskId]);
+        return { cancelled: interaction, replay: true };
+      }
+      if (!['pending', 'cancelled'].includes(interaction.state) || (interaction.state === 'pending' && interaction.idempotencyKey)) {
+        throw new ConflictException('Task interaction is no longer available for cancellation.');
+      }
+      if (!['received','planning','planned','running','awaiting_user_input','awaiting_review','stopping'].includes(task.state)) {
+        throw new ConflictException('Task is already finished.');
+      }
+      if (interaction.state === 'pending') {
+        await manager.query("UPDATE task_interactions SET state='cancelled' WHERE id=$1", [interaction.id]);
+      }
+      await manager.query("UPDATE tasks SET state='stopping', updated_at=now() WHERE id=$1", [input.taskId]);
+      return { cancelled: { ...interaction, state: 'cancelled' as const }, replay: interaction.state === 'cancelled' };
+    });
+    if (replay) return cancelled;
     await this.sessions.append(input.taskId, { kind: 'human_interaction_cancelled', message: `管理员已取消交互问题：${cancelled.title}。`, detail: { interactionId: cancelled.id, planNodeKey: cancelled.planNodeKey, source: cancelled.source, actorSubject: input.actorSubject ?? 'administrator' } });
-    await this.activities.append({ taskId: input.taskId, kind: 'human_interaction_cancelled', state: 'cancelled', message: `管理员已取消任务等待：${cancelled.title}。`, detail: { interactionId: cancelled.id, planNodeKey: cancelled.planNodeKey, source: cancelled.source }, source: 'control_plane' });
+    await this.activities.append({ taskId: input.taskId, kind: 'human_interaction_cancelled', state: 'stopping', message: `管理员已取消任务等待，中台正在停止本工单的实例。`, detail: { interactionId: cancelled.id, planNodeKey: cancelled.planNodeKey, source: cancelled.source }, source: 'control_plane' });
     return cancelled;
   }
 

@@ -45,6 +45,23 @@ PostgreSQL 是第一期任务状态、审计与恢复信息的唯一持久化真
 
 ## 关键约束
 
+### 动态能力调用（迁移 0012）
+
+| 表与字段 | 类型与用途 |
+| --- | --- |
+| `tasks.authorized_capabilities` | 可空 text[]。用户指定的顶层和委托能力。NULL 表示采用兼容的顶层规划及只读委托默认值，空数组表示没有获准能力。 |
+| `tasks.delegated_capabilities` | text[]。创建工单时冻结的委托范围。历史工单默认为空。 |
+| `tasks.capability_versions` | jsonb。能力标识映射到当时批准的确切 agentId@version。默认空对象。 |
+| `tasks.authorized_dataset_ids` | 可空 text[]。NULL 沿用服务端知识库范围，空数组表示零个数据集。执行时与服务端范围取交集。 |
+| `task_capability_calls.id, plan_id` | text。调用主键及所属计划外键。 |
+| `parent_node_id, parent_attempt_id, child_node_id` | text 外键。标记发起节点、本次尝试和实际子节点。被拒绝的请求没有子节点。 |
+| `request_key, capability, reason` | text。父节点内的逻辑请求标识、所请求能力及业务理由。 |
+| `checkpoint, input_grants` | jsonb。冻结的恢复点含文件摘要。显式传给子节点的每个文件含目标字段、节点内相对路径和摘要。 |
+| `state, explanation` | text。waiting、returned、denied 或 cancelled。explanation 可空，记录拒绝或限制原因。子节点执行失败也会交回父节点，可联查子节点状态。 |
+| `created_at, settled_at` | timestamptz。创建和结算时刻，可计算等待时长。未结算时后者为空。 |
+
+父节点与 request_key 组合唯一。每次父尝试及每个非空子节点最多对应一次调用。索引 `idx_task_capability_calls_plan_state` 支持计划恢复与待结算查询。旧工单保留原授权和流程语义，升级时不会自动获得新的委托能力。
+
 - `agent_versions` 对 `(agent_id, version)` 唯一，避免同一包版本被重复审核。
 - `task_events` 对 `(instance_id, sequence)` 唯一，过期或重复回调不能覆盖当前状态。
 - `task_attempts.lease_token` 与 `lease_expires_at` 决定某个实例是否仍有资格写入事件。

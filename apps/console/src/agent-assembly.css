@@ -1,0 +1,34 @@
+.agent-assembly { max-width: 850px; padding: clamp(18px, 3vw, 38px); background: #fff; border: 1px solid #dde4ef; border-radius: 10px; }
+.agent-assembly h1 { margin: 0; color: #17223b; font-size: 24px; }
+.agent-assembly header p, .assembly-resources > p, .agent-assembly footer small { color: #52617a; line-height: 1.6; }
+.assembly-main-fields { display: grid; gap: 16px; min-width: 0; margin: 24px 0 0; padding: 0; border: 0; }
+.assembly-main-fields label:not(.assembly-choice) { display: grid; align-content: start; gap: 6px; font-size: 14px; font-weight: 650; }
+.assembly-main-fields input:not([type=checkbox]), .assembly-main-fields textarea, .assembly-main-fields select { width: 100%; padding: 9px 10px; border: 1px solid #bdc8d9; border-radius: 5px; background: #fff; color: #17223b; font: inherit; font-weight: 400; }
+.assembly-main-fields input[readonly] { background: #f5f7fa; }
+.assembly-main-fields textarea { resize: vertical; line-height: 1.6; }
+.assembly-main-fields :is(input, textarea, select, button):focus-visible, .assembly-error button:focus-visible { outline: 2px solid #3546cf; outline-offset: 2px; }
+.assembly-basics { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
+.assembly-mode { display: flex; flex-wrap: wrap; gap: 4px; }
+.assembly-mode button { border: 1px solid #ccd5e3; padding: 7px 12px; background: #fff; color: #42516a; border-radius: 4px; }
+.assembly-mode button[aria-pressed=true] { color: #2233b8; background: #edf0ff; border-color: #8e9be9; font-weight: 650; }
+.assembly-mode button:disabled { opacity: .5; cursor: default; }
+.assembly-intake { padding: 12px 14px; border-radius: 5px; background: #f4f6ff; }
+.assembly-intake summary { cursor: pointer; font-weight: 650; color: #29399c; }
+.assembly-intake label { margin: 12px 0 8px; }
+.assembly-conversation p { margin: 8px 0; padding: 8px 10px; background: #fff; color: #293650; font-size: 14px; line-height: 1.6; }
+.assembly-conversation strong { display: block; margin-bottom: 2px; font-size: 12px; color: #52617a; }
+.assembly-declaration { margin: -8px 0 0; color: #586984; font-size: 12px; overflow-wrap: anywhere; }
+.assembly-resources { min-width: 0; margin: 0; padding: 10px 14px; border: 1px solid #dbe3f0; border-radius: 5px; }
+.assembly-resources legend { padding: 0 4px; font-size: 15px; font-weight: 700; }
+.assembly-resources > p { margin: 0 0 8px; font-size: 13px; }
+.assembly-choice { display: flex; align-items: flex-start; gap: 8px; padding: 8px 0; border-top: 1px solid #edf0f6; cursor: pointer; }
+.assembly-choice input { margin: 3px 0 0; accent-color: #2b36d1; }
+.assembly-choice span { min-width: 0; }
+.assembly-choice strong { font-size: 14px; }
+.assembly-choice code { margin-left: 8px; color: #586984; font-size: 12px; overflow-wrap: anywhere; }
+.assembly-choice small { display: block; margin-top: 3px; color: #52617a; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-assembly footer { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.assembly-notice, .assembly-error { padding: 10px 12px; border-radius: 5px; font-size: 14px; line-height: 1.5; }
+.assembly-notice { background: #eef7ef; color: #255932; }
+.assembly-error { background: #fff0ed; color: #8d361f; }
+@media (max-width: 680px) { .assembly-basics { grid-template-columns: 1fr; } .assembly-choice code { display: block; margin: 2px 0 0; } }

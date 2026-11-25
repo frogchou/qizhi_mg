@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["articleFiles"],
+  "properties": {
+    "articleFiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 30,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 },
+      "description": "按展示顺序绑定的 UTF-8 Markdown 或纯文本。规划时填 [] 并设置 inputBindings（artifact_paths，例如 article.md）或 taskInputBindings（task_input_paths）；执行时由调度器提供 input/ 中的副本和摘要授权。正文合计最大 256 KiB。"
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S", "description": "可选的单行标题。默认采用第一份文章的一级标题。" },
+    "destination": { "type": "string", "minLength": 1, "maxLength": 160, "pattern": "\\S", "description": "在模拟回执中显示的目的地名称。默认 local-preview，仅作本地标注。" }
+  }
+}

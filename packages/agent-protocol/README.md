@@ -22,6 +22,10 @@ configuration.
 
 ## Compiler boundary
 
+### Negotiated capability calls
+
+An approved manifest can opt in to `protocolFeatures`. A `capability_calls` client receives a task-scoped `delegation` catalog with input schemas and a remaining call count. It returns `needs_capability` with a logical request key, capability, reason, structured input and a checkpoint with a SHA-256 digest. A resumed invocation receives `capabilityResume` with the verified checkpoint and a succeeded, failed or denied result. A `verified_files` client can receive SHA-256 file bindings in `artifactInputs`. The platform sends these optional envelope fields only to versions that declared support. [Payload examples and recovery](../../docs/runbooks/task-capability-calls.md)
+
 `validateTaskPlan` receives untrusted planner JSON and the control plane's
 reviewed ready-capability catalog. It rejects malformed graphs, unknown
 capabilities, invalid agent-call input, duplicate or cyclic dependencies, and

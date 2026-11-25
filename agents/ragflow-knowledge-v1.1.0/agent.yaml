@@ -1,0 +1,15 @@
+protocolVersion: v1
+agentId: ragflow-knowledge
+displayName: RAGFlow 授权知识查询
+version: 1.1.0
+runtime: native
+resources:
+  connections: [ragflow]
+entryCommand:
+  - ../../node_modules/.bin/tsx
+  - src/main.ts
+selfCheckCommand: ../../node_modules/.bin/tsx src/self-check.ts
+capabilities:
+  - name: knowledge.retrieve
+    effect: read
+    description: 按 query 与可选 datasetIds 逐库检索工单已授权的真实文本片段，返回带 RAGFlow 出处的 evidence、各条截短摘录的序号和省略数量，并标记证据缺口。

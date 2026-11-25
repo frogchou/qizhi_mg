@@ -46,11 +46,13 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
     const title = body.decision==='amend'?'补充需求':'退回重制';
     const previousNodes: DeliveryResultNode[] = await manager.query(`SELECT n.node_key AS "nodeKey", n.capability,n.output,n.depends_on AS "dependsOn"
       FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1
+      AND NOT EXISTS(SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id)
       AND p.version=coalesce($2,(SELECT max(version) FROM task_plans WHERE task_id=$1)) AND n.output IS NOT NULL ORDER BY n.created_at,n.id`,
       [taskId,task.current_plan_version]);
     const previousAnswer = selectDeliveryNodes(previousNodes).map(n=>({node:n.nodeKey,capability:n.capability,answer:nodeAnswer(n)}));
     const artifacts = await manager.query(`SELECT DISTINCT ON (a.task_node_id,a.original_path) a.id,a.file_name AS "fileName",a.sha256,a.revision,n.node_key AS node FROM task_artifacts a
       JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.task_id=$1 AND
+      NOT EXISTS(SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) AND
       p.version=coalesce($2,(SELECT max(version) FROM task_plans WHERE task_id=$1))
       ORDER BY a.task_node_id,a.original_path,a.revision DESC,a.id`,[taskId,task.current_plan_version]);
     for(const artifact of artifacts) {

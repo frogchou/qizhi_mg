@@ -11,7 +11,8 @@ type PersistedManifest = {
   displayName?: string;
   runtime?: ReadyCapability['runtime'];
   entryCommand?: string[];
-  capabilities?: Array<{ name?: string; description?: string }>;
+  capabilities?: Array<{ name?: string; description?: string; effect?: ReadyCapability['effect'] }>;
+  resources?: {preferredCapabilities?: string[]};
   inputSchema?: unknown;
   resultSchema?: unknown;
 };
@@ -31,17 +32,24 @@ type ReadyVersionRow = {
 export class CapabilityCatalogService {
   public constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly dataSource: DataSource) {}
 
-  public async listReady(): Promise<ReadyCapability[]> {
+  public async listReady(versionIds?:string[]): Promise<ReadyCapability[]> {
     const rows = await this.dataSource.query<ReadyVersionRow[]>(`
       SELECT DISTINCT ON (v.agent_id)
         v.agent_id AS "agentId", v.version, a.display_name AS "displayName", v.manifest
       FROM agent_versions v
       JOIN agents a ON a.id = v.agent_id
-      WHERE v.status = 'ready'
-      ORDER BY v.agent_id, v.approved_at DESC NULLS LAST, v.created_at DESC
-    `);
+      WHERE v.status = 'ready' AND ($1::text[] IS NULL OR v.id=ANY($1))
+      ORDER BY v.agent_id, v.approved_at DESC NULLS LAST, v.created_at DESC,v.id
+    `,[versionIds??null]);
 
-    return rows.flatMap((row) => this.capabilitiesFromRow(row));
+    // A business capability has one visible provider. Keep registration, task authorization,
+    // the model's catalog, and the binding chosen for this run in the same deterministic order.
+    const names=new Set<string>();
+    return rows.flatMap(row=>this.capabilitiesFromRow(row)).filter(candidate=>{
+      if(names.has(candidate.capability)) return false;
+      names.add(candidate.capability);
+      return true;
+    });
   }
 
   private capabilitiesFromRow(row: ReadyVersionRow): ReadyCapability[] {
@@ -71,6 +79,8 @@ export class CapabilityCatalogService {
         entryCommand: Array.isArray(manifest.entryCommand) ? manifest.entryCommand : undefined,
         capability: declaration.name,
         description: declaration.description,
+        effect: declaration.effect,
+        preferredCapabilities: manifest.resources?.preferredCapabilities,
         inputSchema,
         resultSchema,
       } satisfies ReadyCapability;

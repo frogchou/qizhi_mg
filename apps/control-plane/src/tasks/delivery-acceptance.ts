@@ -12,7 +12,8 @@ const asObject=(v:unknown):Record<string,unknown> => v && typeof v==='object' &&
 const list=(v:unknown):unknown[]=>Array.isArray(v)?v:[];
 const str=(v:unknown,max=1500)=>typeof v==='string'?v.trim().slice(0,max):'';
 
-export function deliveryMaterial(nodes: DeliveryNode[]) {
+export type ExecutionProof = {node:string; source:string; text:string};
+export function deliveryMaterial(nodes: DeliveryNode[], executionProofs:ExecutionProof[] = []) {
   const evidence:Proof[]=[];
   const gaps:string[]=[];
   const deliveries = selectDeliveryNodes(nodes).map(n => ({node:n.nodeKey,answer:nodeAnswer(n),files:primaryArtifactPaths(n)}));
@@ -20,6 +21,7 @@ export function deliveryMaterial(nodes: DeliveryNode[]) {
   const add=(node:string,source:string,description:string)=>{
     if(description && evidence.length<110) evidence.push({id:'E'+(evidence.length+1),node,source,text:description.slice(0,700)});
   };
+  for (const proof of executionProofs) add(proof.node,proof.source,proof.text);
   for(const n of nodes) {
     const result=n.output??{};
     const data=asObject(result.output);
@@ -42,8 +44,8 @@ export function deliveryMaterial(nodes: DeliveryNode[]) {
 }
 
 export async function assessDelivery(runner:CodexRunner, root:string, goal:string, at:string, nodes:DeliveryNode[], frozen:Criterion[], signal?:AbortSignal,
-  onProgress?:(stage:'criteria'|'assessment',status:CodexRuntimeStatus)=>Promise<void>) {
-  const material=deliveryMaterial(nodes);
+  onProgress?:(stage:'criteria'|'assessment',status:CodexRuntimeStatus)=>Promise<void>, executionProofs:ExecutionProof[] = []) {
+  const material=deliveryMaterial(nodes,executionProofs);
   let criteria=frozen;
   const dir=join(root,'acceptance',randomUUID());
   async function invoke(stage:'criteria'|'assessment',instructions:string,input:unknown) {
@@ -65,7 +67,7 @@ export async function assessDelivery(runner:CodexRunner, root:string, goal:strin
       });
       if(!criteria.some(c=>c.priority==='required')) throw new Error('no required criteria');
     }
-    const raw=await invoke('assessment','以实际交付给用户的答复和产物为核验对象，对冻结要求逐项核验。证据里有但答复没有交付的内容不能判已满足。每项必须恰好一次。met 要有支持该结论的真实 E 编号；文件存在只证明交付文件，内容质量需要其他依据。区分实况、预报和适用时间。只把用户原需当硬条件。不同轮次的旧缺项可能已由新证据解决；无法判断标 uncertain。给出中文原因。',{goal,submittedAt:at,criteria,...material});
+    const raw=await invoke('assessment','以实际交付给用户的答复和产物为核验对象，对冻结要求逐项核验。证据里有但答复没有交付的内容不能判已满足。每项必须恰好一次。met 要有支持该结论的真实 E 编号；文件存在只证明交付文件，内容质量需要其他依据。区分实况、预报和适用时间。中台调用记录可用于核实是否执行过某一步、是否在之后再次检索。它只证明实际执行过程，产品事实必须来自相应来源。只把用户原需当硬条件。不同轮次的旧缺项可能已由新证据解决；无法判断标 uncertain。给出中文原因。',{goal,submittedAt:at,criteria,...material});
     if(raw.length!==criteria.length) throw new Error('unexpected assessment items');
     const items:Finding[]=criteria.map(c=>{
       const matches=raw.filter(x=>x.id===c.id);

@@ -1,0 +1,14 @@
+protocolVersion: v1
+agentId: document-publisher
+displayName: 文档模拟发布
+version: 1.0.0
+runtime: native
+protocolFeatures: [verified_files]
+entryCommand:
+  - ../../node_modules/.bin/tsx
+  - src/main.ts
+selfCheckCommand: ../../node_modules/.bin/tsx src/self-check.ts
+capabilities:
+  - name: document.publish.simulate
+    effect: simulate
+    description: 将绑定到 articleFiles 的文章制品（如 article.md）或任务文本文件排版为本地模拟预览，交付 simulated-publication-preview.html 和 simulated-publication-receipt.json。所有结果标记 SIMULATED。
