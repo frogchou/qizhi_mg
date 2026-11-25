@@ -13,6 +13,7 @@ import { TaskSchedulerService } from './task-scheduler.service.js';
 import { TaskInputService } from './task-input.service.js';
 import { TaskInteractionService } from './task-interaction.service.js';
 import { requestRevision, type RevisionRequest } from './task-revision.js';
+import { getFailedNodeRetryOptions, retryFailedNode } from './task-node-retry.js';
 import { buildTaskDelivery } from './delivery-content.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
 import { authorizeIntake, type TaskAuthorization } from './capability-scope.js';
@@ -82,6 +83,22 @@ export class TaskService {
   }
 
   private readonly stops = new Map<string, Promise<{ state: 'cancelled' }>>();
+
+  public retryOptions(taskId:string) {
+    return getFailedNodeRetryOptions(this.dataSource,taskId);
+  }
+
+  public async retryFailedNode(taskId:string,body:unknown) {
+    const decision=await retryFailedNode(this.dataSource,this.sessions,taskId,body);
+    try {
+      if (!decision.replayed) {
+        await this.activities.append({taskId,kind:'failed_node_retry_requested',state:'running',source:'control_plane',
+          message:`管理员已选择从保留的工作目录重试 ${decision.capability}，本次使用 ${decision.agentId}@${decision.agentVersion}。`,
+          detail:{nodeId:decision.nodeId,priorAttemptId:decision.expectedAttemptId,previousVersion:decision.previousVersion,agentVersion:decision.agentVersion}});
+      }
+    } finally { await this.scheduler.advance(taskId); }
+    return decision;
+  }
 
   public stopTask(taskId: string): Promise<{ state: 'cancelled' }> {
     const pending = this.stops.get(taskId);

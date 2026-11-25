@@ -1,0 +1,17 @@
+protocolVersion: v1
+agentId: longform-writer
+displayName: 长文撰写
+version: 1.0.1
+runtime: codex
+protocolFeatures: [capability_calls, verified_files]
+entryCommand:
+  - ../../node_modules/.bin/tsx
+  - src/main.ts
+selfCheckCommand: ../../node_modules/.bin/tsx src/self-check.ts
+resources:
+  skills: [editorial]
+  preferredCapabilities: [knowledge.datasets.list, knowledge.retrieve]
+capabilities:
+  - name: document.longform.write
+    effect: compose
+    description: 按委托撰写产品介绍、白皮书、方案、报告等完整长文。根据各章问题和已有证据决定是否查询授权知识库、按线索补查、逐章续写，交付有来源和资料缺口说明的完整正文。唯一工件为 article.md，下游绑定时可省略 artifactPath。

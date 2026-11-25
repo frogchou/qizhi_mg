@@ -1,0 +1,18 @@
+.retry-panel {
+  margin: 18px 0 4px;
+  padding: 16px;
+  border: 1px solid #ecd3bd;
+  border-left: 3px solid #b46530;
+  border-radius: 6px;
+  background: #fffaf5;
+  color: #2b3952;
+}
+.retry-panel h3 { margin: 0 0 8px; font-size: 16px; }
+.retry-panel p, .retry-status { margin: 6px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.retry-panel .retry-reason { color: #843d29; }
+.retry-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 14px; }
+.retry-actions label { display: grid; gap: 4px; font-size: 12px; font-weight: 600; }
+.retry-actions select { min-width: 11em; max-width: 100%; padding: 6px 9px; border: 1px solid #abb7c8; border-radius: 4px; background: white; color: inherit; font: inherit; }
+.retry-actions button:disabled { cursor: default; opacity: .55; }
+.retry-status { padding: 12px 0; }
+.retry-status button { margin-left: 8px; }

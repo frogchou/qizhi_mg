@@ -8,6 +8,7 @@ import type { TaskActivityInput } from '../observability/task-activity.service.j
 import { TaskInteractionService } from './task-interaction.service.js';
 import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
 import { assessDelivery, type Criterion, type DeliveryNode } from './delivery-acceptance.js';
+import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
@@ -298,7 +299,10 @@ export class TaskSchedulerService {
     let attemptId: string | undefined;
     try {
       if (task.authorized && !task.authorized.includes(node.capability)) throw new Error('节点能力超出本任务授权范围。');
-      if (task.pins[node.capability] && task.pins[node.capability]!==node.agentId+'@'+node.agentVersion) throw new Error('节点版本与本任务批准的版本不一致。');
+      const pinnedVersion=task.pins[node.capability];
+      if (pinnedVersion && pinnedVersion!==node.agentId+'@'+node.agentVersion && !await hasAuditedNodeRetryPin(this.dataSource,{
+        taskId:task.id,nodeId:node.id,capability:node.capability,agentId:node.agentId,agentVersion:node.agentVersion,pinnedVersion,
+      })) throw new Error('节点版本与本任务批准的版本不一致。');
       const [version]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey);

@@ -1,0 +1,117 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "catalog",
+        "retrieve",
+        "write"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 1000,
+      "description": "资料调用的理由。成章时为空。"
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 3000,
+      "description": "仅 retrieve 使用具体的查证问题。"
+    },
+    "datasetIds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "maxLength": 160,
+        "description": "已返回的资料集 ID。"
+      },
+      "maxItems": 32,
+      "description": "仅在获得选择授权且输入契约支持时使用。"
+    },
+    "paragraphs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "analysis",
+              "proposal",
+              "conflict"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 5000,
+            "description": "本段正文。全章各段累计最多 20000 字符。"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "maxLength": 24,
+                  "description": "sources 中的真实编号。"
+                },
+                "quote": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "maxLength": 1200,
+                  "description": "支持本段的连续原文。"
+                }
+              },
+              "required": [
+                "sourceId",
+                "quote"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 16,
+            "description": "每段最多 16 条逐字引文。所有事实和数字在本段内获得支持。"
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "citations"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 32,
+      "description": "只写当前章，正文、引文与来源合计最多 72 KiB。"
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "maxLength": 1000,
+        "description": "当前章待提供的具体依据。"
+      },
+      "maxItems": 18,
+      "description": "仍然缺少的材料。"
+    }
+  },
+  "required": [
+    "action",
+    "reason",
+    "query",
+    "datasetIds",
+    "paragraphs",
+    "gaps"
+  ],
+  "additionalProperties": false
+}

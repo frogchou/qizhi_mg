@@ -14,6 +14,13 @@ export class TasksController {
     return this.tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api', parseAuthorization(body));
   }
   @Get('capability-options') public capabilityOptions() { return this.tasks.capabilityOptions(); }
+  @Get(':taskId/retry-options')
+  public async retryOptions(@Param('taskId') taskId:string,@Res() response:FastifyReply) {
+    const options=await this.tasks.retryOptions(taskId);
+    return response.type('application/json').send(options??'null');
+  }
+  @Post(':taskId/retry-failed-node') @HttpCode(200)
+  public retryFailedNode(@Param('taskId') taskId:string,@Body() body:unknown) { return this.tasks.retryFailedNode(taskId,body); }
   @Post(':taskId/stop') @HttpCode(200)
   public stop(@Param('taskId') taskId: string) { return this.tasks.stopTask(taskId); }
   @Get() public list() { return this.tasks.listTasks(); }

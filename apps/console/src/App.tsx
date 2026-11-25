@@ -5,6 +5,7 @@ import './task-inputs.css';
 import './task-delivery.css';
 import { DeliveryBody } from './DeliveryBody';
 import { AgentAssembly } from './AgentAssembly';
+import { RetryFailedNode, type TaskApi } from './RetryFailedNode';
 import { CapabilityHistory, TaskScope, DatasetScope, type CapabilityCall, type CapabilityOption } from './TaskCapabilities';
 import type { TaskDelivery } from './lib/delivery-presenter';
 import { createTaskEventStream, type TaskStreamStatus } from './lib/task-event-stream';
@@ -67,13 +68,14 @@ export function App() {
       throw new Error('管理令牌无效或已过期。');
     }
     if (!response.ok) throw new Error((await response.text()) || `请求失败（${response.status}）`);
+    if (response.status === 204) return null as T;
     return response.json() as Promise<T>;
   }, [token]);
 
   const updateDetail = useCallback(async (taskId: string, select = true) => {
     const next = await api<TaskDetail>(`/v1/tasks/${taskId}`);
     if (select) setSelectedId(taskId);
-    setDetail(next);
+    setDetail((current) => select || current?.task.id === taskId ? next : current);
     setTasks((current) => current.map((task) => task.id === taskId ? {
       ...task,
       state: typeof next.task.state === 'string' ? next.task.state : task.state,
@@ -298,14 +300,16 @@ export function App() {
         <DatasetScope api={api} selection={datasetScope} change={setDatasetScope}/>
         <div className="form-footer"><label className="review-choice"><input type="checkbox" checked={acceptanceMode === 'human_review'} onChange={(event) => setAcceptanceMode(event.target.checked ? 'human_review' : 'platform_auto')} />完成后由人工确认验收</label><button className="primary-button" disabled={loading}>{loading ? '中台正在接收…' : '提交需求'}</button></div>
       </form>
-      {detail ? <ExecutionPanel detail={detail} stopping={stoppingId === detail.task.id} onStop={() => void stopTask(detail.task.id)} streamStatus={streamStatus} currentTime={now} onApprove={() => void reviewTask('accept')} onSupplement={() => void reviewTask('supplement')} onRework={() => void reviewTask('rework')} onRespondInteraction={(id, response, message) => void respondInteraction(id, response, message)} onDownload={(artifact) => void downloadArtifact(artifact)} onPreview={(artifact) => void previewArtifact(artifact)} onDownloadInput={(input) => void downloadInput(input)} /> : <EmptyExecution />}
+      {detail ? <ExecutionPanel detail={detail}
+        retryApi={detail.task.id === selectedId ? api : undefined}
+        onRetried={(id) => void updateDetail(id, false).catch((error: unknown) => setNotice(error instanceof Error ? error.message : '无法更新重试后的任务详情。'))} stopping={stoppingId === detail.task.id} onStop={() => void stopTask(detail.task.id)} streamStatus={streamStatus} currentTime={now} onApprove={() => void reviewTask('accept')} onSupplement={() => void reviewTask('supplement')} onRework={() => void reviewTask('rework')} onRespondInteraction={(id, response, message) => void respondInteraction(id, response, message)} onDownload={(artifact) => void downloadArtifact(artifact)} onPreview={(artifact) => void previewArtifact(artifact)} onDownloadInput={(input) => void downloadInput(input)} /> : <EmptyExecution />}
       </>}
     </section>
     {preview && <ArtifactPreview preview={preview} onClose={() => setPreview(null)} />}
   </main>;
 }
 
-export function ExecutionPanel({ detail, onSupplement, onStop, stopping, streamStatus = 'disconnected', currentTime = Date.now(), onApprove, onRework = () => undefined, onRespondInteraction = () => undefined, onDownload = () => undefined, onPreview = () => undefined, onDownloadInput = () => undefined }: { detail: TaskDetail; onSupplement?: () => void; onStop?: () => void; stopping?: boolean; streamStatus?: TaskStreamStatus; currentTime?: number; onApprove: () => void; onRework?: () => void; onRespondInteraction?: (interactionId: string, response: Record<string, unknown>, message?: string) => void; onDownload?: (artifact: TaskPresentation['artifacts'][number]) => void; onPreview?: (artifact: TaskPresentation['artifacts'][number]) => void; onDownloadInput?: (input: TaskPresentation['inputs'][number]) => void }) {
+export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onStop, stopping, streamStatus = 'disconnected', currentTime = Date.now(), onApprove, onRework = () => undefined, onRespondInteraction = () => undefined, onDownload = () => undefined, onPreview = () => undefined, onDownloadInput = () => undefined }: { detail: TaskDetail; retryApi?: TaskApi; onRetried?: (taskId: string) => void; onSupplement?: () => void; onStop?: () => void; stopping?: boolean; streamStatus?: TaskStreamStatus; currentTime?: number; onApprove: () => void; onRework?: () => void; onRespondInteraction?: (interactionId: string, response: Record<string, unknown>, message?: string) => void; onDownload?: (artifact: TaskPresentation['artifacts'][number]) => void; onPreview?: (artifact: TaskPresentation['artifacts'][number]) => void; onDownloadInput?: (input: TaskPresentation['inputs'][number]) => void }) {
   const [consoleOpen, setConsoleOpen] = useState(false);
   const presentation = presentTask(detail, currentTime);
   const directAnswer = (detail.planSummary as { mode?: string } | undefined)?.mode === 'direct_answer';
@@ -320,6 +324,9 @@ export function ExecutionPanel({ detail, onSupplement, onStop, stopping, streamS
       <div><div className="eyebrow">任务执行</div><h2>{presentation.title}</h2><p>任务编号：{detail.task.id.slice(0, 8)} · 创建于 {formatDate(detail.task.createdAt ?? (detail.task as Record<string, unknown>).created_at)}</p></div>
       <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{presentation.stateLabel}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{(review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
     </header>
+
+    {presentation.state === 'failed' && retryApi && onRetried && <RetryFailedNode key={detail.task.id} taskId={detail.task.id}
+      nodes={detail.nodes} attempts={detail.attempts} api={retryApi} onRetried={onRetried} />}
 
     <section className="requirement-panel"><div className="section-title"><span>▣</span><h3>任务需求</h3><span className={`stream-status ${streamStatus}`}><i />实时连接 · {streamStatusName(streamStatus)}</span></div><p>{presentation.title}</p>{!directAnswer && <div className="intent-summary"><strong>中台理解</strong>{presentation.intent}<span style={{ whiteSpace: 'pre-line' }}>{presentation.summary}</span></div>}</section>
 

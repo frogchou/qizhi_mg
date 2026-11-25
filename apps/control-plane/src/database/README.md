@@ -62,6 +62,8 @@ PostgreSQL 是第一期任务状态、审计与恢复信息的唯一持久化真
 
 父节点与 request_key 组合唯一。每次父尝试及每个非空子节点最多对应一次调用。索引 `idx_task_capability_calls_plan_state` 支持计划恢复与待结算查询。旧工单保留原授权和流程语义，升级时不会自动获得新的委托能力。
 
+失败节点的人工重试复用 `task_nodes.definition`、`task_attempts` 和 `audit_events`。节点定义中的 `retryOverride` 记录这一次可执行的节点版本变更，冻结的 `task_plans.plan` 和任务级 `capability_versions` 保持历史语义。原失败尝试保留原始结果，新尝试使用新租约。管理员决定和实际使用的版本可从同一任务的会话与审计追查。
+
 - `agent_versions` 对 `(agent_id, version)` 唯一，避免同一包版本被重复审核。
 - `task_events` 对 `(instance_id, sequence)` 唯一，过期或重复回调不能覆盖当前状态。
 - `task_attempts.lease_token` 与 `lease_expires_at` 决定某个实例是否仍有资格写入事件。

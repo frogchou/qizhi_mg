@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "maxLength": 240,
+      "description": "文章标题。"
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "heading": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 180,
+            "description": "不同于其他章的中性标题。"
+          },
+          "focus": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 1000,
+            "description": "本章要回答的问题。"
+          }
+        },
+        "required": [
+          "heading",
+          "focus"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 12,
+      "minItems": 1,
+      "description": "按阅读顺序排列的章节。"
+    }
+  },
+  "required": [
+    "title",
+    "chapters"
+  ],
+  "additionalProperties": false
+}

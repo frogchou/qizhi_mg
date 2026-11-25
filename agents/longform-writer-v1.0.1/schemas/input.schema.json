@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "brief": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000,
+      "pattern": "\\S",
+      "description": "写作委托，可指定主题、读者、用途、语言、篇幅和章节。"
+    },
+    "referenceMaterials": {
+      "type": "array",
+      "maxItems": 30,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      },
+      "description": "可选的节点相对 UTF-8 文本路径。接受任务资料、上游 Markdown 证据或文本工件的显式绑定。"
+    }
+  },
+  "required": [
+    "brief"
+  ],
+  "additionalProperties": false
+}

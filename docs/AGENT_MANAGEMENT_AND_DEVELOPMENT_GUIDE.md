@@ -244,7 +244,9 @@ started → progress → checkpoint → completed
 
 新包可以绑定写作技能、已登记的 MCP 工具和偏好的平台能力。技能提供专业方法，MCP 提供某个运行时工具，业务智能体有独立的审核版本、节点、租约和审计。开发者可把需要独立监督、恢复或交付文件的工作交给业务智能体。一个包的偏好用于能力发现，本次工单的授权决定可调用范围。端到端示例包含独立的 Codex 撰稿包和 Native 模拟发布包。[调用契约与示例](runbooks/task-capability-calls.md) · [资源组装](runbooks/writing-agent-assembly.md)
 
-每个工单拥有任务根目录：
+发布修复版时，在开发测试中用旧版检查点恢复一次，并核对旧版已经取得的证据和已完成章节。同一工单使用修复版需要管理员选择，中台会校验原始授权、输入和下游依赖的输出格式。长文撰稿 1.0.1 包中有从 1.0.0 接续的示例。[从失败的章节继续写](runbooks/task-capability-calls.md#从失败的章节继续写)
+
+每个工单拥有独立的任务根目录。
 
 ```text
 /home/middleground/data/workspaces/<task-id>/

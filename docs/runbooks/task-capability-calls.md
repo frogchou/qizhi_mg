@@ -4,7 +4,7 @@
 
 ## 用长文和模拟发布验证
 
-在控制台批准长文撰写 `longform-writer@1.0.0`、文档模拟发布 `document-publisher@1.0.0`、知识库目录 `knowledge-datasets@1.0.0` 和知识检索 `ragflow-knowledge@1.1.0`。批准后节点服务运行各版本的自检。给检索服务配置可读取的数据集。四种能力均就绪后，可提交下面的需求。文章的结构、资料选择、补查轮数由专业撰稿者根据需求决定。
+在控制台批准长文撰写 `longform-writer@1.0.1`、文档模拟发布 `document-publisher@1.0.0`、知识库目录 `knowledge-datasets@1.0.0` 和知识检索 `ragflow-knowledge@1.1.0`。批准后节点服务运行各版本的自检。给检索服务配置可读取的数据集。四种能力均就绪后，可提交下面的需求。文章的结构、资料选择、补查轮数由专业撰稿者根据需求决定。
 
 ```sh
 curl -sS "$MG_BASE_URL/v1/tasks" \
@@ -51,6 +51,12 @@ curl -sS "$MG_BASE_URL/v1/tasks" \
 6. 撰稿者从检查点继续，按需重复以上步骤，最终提交带引用的 `article.md`。调度器把文章的只读副本与摘要绑定到发布节点的 `articleFiles`。发布智能体核对来源文件并生成 HTML 和 JSON，回执包含 `mode=SIMULATED`、`published=false`、来源文件与预览的 SHA-256。
 7. 验收器按原始需求核对正文、工件和证据。调用记录可以证明是否做过多轮检索，知识片段用于核实产品事实。需要人工决定时文章和回执保留在交付区。控制台可确认当前交付，或带着已有材料和缺项返工。
 
+## 从失败的章节继续写
+
+长文撰稿的 1.0.1 版可沿用 1.0.0 的章节检查点。管理员批准新版本后，在失败工单中打开「从已保存进度重试」，选中已审核版本并提交。中台会核对失败尝试编号、原始能力与任务授权。重试只作用于该顶层失败节点。原计划、旧失败结果、已取得的资料和下游的等待关系均有记录。撰稿者在原目录校验检查点，跳过已保存的章节。下游模拟发布仍需等正文通过结果校验并归档。
+
+接口 `GET /v1/tasks/<任务编号>/retry-options` 返回可重试节点及其可选版本。没有可重试的节点时返回 JSON 的 `null`。`POST /v1/tasks/<任务编号>/retry-failed-node` 接受 `nodeId`、`expectedAttemptId` 和可选的 `agentVersion`。提交时原样使用查询返回的节点编号和失败尝试编号。重复确认同一次决定会得到同一条回执。具有真实对外写入效果的操作需要专门核对外部平台回执。
+
 ## 接入其他智能体
 
 - 在版本声明中用 `effect` 声明各能力是只读、生成内容、模拟或实际对外写入。只有经审核的 `effect: read` 才进入默认委托集合。声明 `resources.preferredCapabilities` 可以告诉规划器和运行时哪些能力有助于完成业务。登记新的 RAGFlow 消费者时须声明 `resources.connections: [ragflow]`，并在包内实现范围校验。
@@ -63,4 +69,4 @@ curl -sS "$MG_BASE_URL/v1/tasks" \
 
 在运行监控里，心跳给出实例存活时间和最近一次输出时间。Codex 的结构化错误事件报告 HTTP 429 或重连时，中台会显示上游限流或重新连接。新的模型工作结果会清除该等待标记。正文和知识片段中出现的状态码不会触发限流提示。
 
-全套测试使用独立 PostgreSQL 测试库。在测试机配置专用 `TEST_DATABASE_URL` 后运行 `pnpm test`。测试套件会重建测试库的结构。动态调用回归位于 `tests/control-plane/capability-delegation.e2e-spec.ts`。两个业务包的开发说明包含独立测试方法。[长文撰稿](../../agents/longform-writer-v1/README.md) · [文档模拟发布](../../agents/document-publisher-v1/README.md) · [数据库字段](../../apps/control-plane/src/database/README.md)
+全套测试使用独立 PostgreSQL 测试库。在测试机配置专用 `TEST_DATABASE_URL` 后运行 `pnpm test`。测试套件会重建测试库的结构。动态调用回归位于 `tests/control-plane/capability-delegation.e2e-spec.ts`。两个业务包的开发说明包含独立测试方法。[长文撰稿](../../agents/longform-writer-v1.0.1/README.md) · [文档模拟发布](../../agents/document-publisher-v1/README.md) · [数据库字段](../../apps/control-plane/src/database/README.md)
