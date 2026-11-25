@@ -12,6 +12,9 @@ import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
+import { assemblyScopes } from '../assembly/scopes.js';
+import { intersectDatasets, trialAgent } from '../assembly/rules.js';
+import { assemblyEvidence } from '../assembly/trial-evidence.js';
 
 export type NodeManagerLauncher = {
   startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
@@ -192,7 +195,10 @@ export class TaskSchedulerService {
       text:`第 ${i+1} 次动态调用，父节点 ${c.node} 请求 ${c.capability}。请求理由为 ${c.reason}。中台记录为 ${c.state}，子节点状态为 ${c.childState??'未执行'}。`}));
     if (task.directAnswer) material.unshift({nodeKey:'control-plane-answer',capability:'control_plane.answer',output:{output:{summary:task.directAnswer}}});
     signal.throwIfAborted();
-    const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,task.goal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
+    const trial=await assemblyEvidence(this.dataSource,this.workspaces,task.id);
+    if(trial) executionProofs.push(...trial.proofs);
+    const reviewGoal=trial?.criteria.length?task.goal+'\n候选工作说明的验收条件：\n'+trial.criteria.join('\n'):task.goal;
+    const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,reviewGoal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
       if (signal.aborted) return;
       const action = stage === 'criteria' ? '提取验收标准' : '核对交付证据';
       const seconds = Math.floor(status.elapsedMs / 1_000);
@@ -200,6 +206,10 @@ export class TaskSchedulerService {
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
     },executionProofs);
+    if(trial?.failed.length) {
+      assessment.review=true;
+      assessment.reportedGaps.push(...trial.failed.map(name=>'候选必需固定用例失败：'+name));
+    }
     const unresolved=criteria.some(c=>c.priority==='required' && assessment.items.find(i=>i.id===c.id)?.status!=='met');
     const state=assessment.review || unresolved || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
     const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
@@ -303,9 +313,13 @@ export class TaskSchedulerService {
       if (pinnedVersion && pinnedVersion!==node.agentId+'@'+node.agentVersion && !await hasAuditedNodeRetryPin(this.dataSource,{
         taskId:task.id,nodeId:node.id,capability:node.capability,agentId:node.agentId,agentVersion:node.agentVersion,pinnedVersion,
       })) throw new Error('节点版本与本任务批准的版本不一致。');
-      const [version]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
+      const scopes=await assemblyScopes(this.dataSource,node.id);
+      const trial=scopes.find(s=>s.trial&&s.current);
+      if(node.agentId===trialAgent&&!trial) throw new Error('此节点没有登记的试跑快照。');
+      const [storedVersion]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
+      const version=trial?{status:'ready',features:['verified_files','capability_calls']}:storedVersion;
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
-      const materialized = await this.materializeBindings(task, plan.plan, node, byKey);
+      const materialized = await this.materializeBindings(task, plan.plan, node, byKey,scopes.some(s=>s.current));
       const input = materialized.input;
       const instanceId = randomUUID();
       const leaseToken = `${randomUUID()}${randomUUID()}`;
@@ -315,7 +329,8 @@ export class TaskSchedulerService {
       const resume = await this.interactions?.resumeContextForNode({ taskId: task.id, taskNodeId: node.id });
       const supportsCalls = version?.features?.includes('capability_calls')===true;
       const capabilityResume = supportsCalls ? await capabilityResumeForNode(this.dataSource,this.workspaces,task.id,node.id,node.workspacePath) : undefined;
-      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,task.grants,task.pins,task.authorized===null) : undefined;
+      const allowedDelegation=task.grants.filter(name=>scopes.every(s=>s.config.capabilities.includes(name)));
+      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null) : undefined;
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
@@ -326,7 +341,9 @@ export class TaskSchedulerService {
       };
       const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope,task.revisionNumber);
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
-      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,task.datasetIds);
+      const datasetScope=scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
+      if(scopes.length&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
+      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,scopes.some(s=>s.current));
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state) VALUES ($1,$2,$3,$4,$5,$6,'leased')`, [attemptId, node.id, instanceId, attemptNumber, leaseToken, deadlineAt]);
       await this.dataSource.query(`UPDATE task_nodes SET state='running', input=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify(input)]);
@@ -344,7 +361,7 @@ export class TaskSchedulerService {
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
       }
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_requested', state: 'leasing', message: `中台已请求启动智能体：${node.capability}。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath };
+      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
       const starting = (async () => {
         const [live] = await this.dataSource.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' AND lease_expires_at>now()",[attemptId]);
         if (live) return this.nodeManager.startInstance(launchRequest);
@@ -366,7 +383,7 @@ export class TaskSchedulerService {
     }
   }
 
-  private async materializeBindings(task: TaskRow, plan: CompiledTaskPlan & { nodeReasons?: Record<string, string> }, node: NodeRow, byKey: Map<string, NodeRow>): Promise<MaterializedNodeInput> {
+  private async materializeBindings(task: TaskRow, plan: CompiledTaskPlan & { nodeReasons?: Record<string, string> }, node: NodeRow, byKey: Map<string, NodeRow>, assembled:boolean): Promise<MaterializedNodeInput> {
     if (!node.workspacePath) throw new Error(`Agent node ${node.nodeKey} has no workspace.`);
     const agent = plan.nodes.find((item): item is AgentNode => item.type === 'agent_call' && item.id === node.nodeKey) ?? node.definition;
     if (!agent) throw new Error(`Node ${node.nodeKey} is missing from compiled plan.`);
@@ -408,7 +425,17 @@ export class TaskSchedulerService {
       }
     }
     const taskInputs = new Map<string, NonNullable<TaskEnvelope['taskInputs']>[number]>();
-    for (const binding of agent.taskInputBindings ?? []) {
+    const bindings=[...(agent.taskInputBindings??[])];
+    if(assembled) {
+      // Only attachments provided in an answered interaction addressed to this exact node enter its next lease.
+      const attachments=await this.dataSource.query<{id:string}[]>(`SELECT i.id FROM task_interactions q
+        JOIN task_interaction_messages m ON m.interaction_id=q.id AND m.role='user'
+        CROSS JOIN LATERAL jsonb_array_elements(m.attachments) WITH ORDINALITY AS a(entry,position)
+        JOIN task_inputs i ON i.id=a.entry->>'id' AND i.task_id=q.task_id AND i.sha256=a.entry->>'sha256'
+        WHERE q.task_id=$1 AND q.task_node_id=$2 AND q.source='agent' AND q.state='resumed' ORDER BY m.id,a.position`,[task.id,node.id]);
+      for(const item of attachments) if(!bindings.some(b=>b.inputId===item.id)) bindings.push({inputId:item.id,target:'referenceMaterials',format:'task_input_paths'});
+    }
+    for (const binding of bindings) {
       const rows = await this.dataSource.query<BoundTaskInput[]>(`
         SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256, workspace_relative_path AS "workspaceRelativePath"
         FROM task_inputs WHERE task_id=$1 AND id=$2
@@ -420,10 +447,10 @@ export class TaskSchedulerService {
       await mkdir(inputDirectory, { recursive: true });
       const destination = join(inputDirectory, `${safeFile(material.id)}-${safeFile(basename(sourcePath))}`);
       await copyFile(sourcePath, destination);
-      if(material.sourceType==='agent_artifact') {
+      if(assembled||material.sourceType==='agent_artifact') {
         const bytes=await readFile(destination);
         if(bytes.length!==Number(material.sizeBytes)||createHash('sha256').update(bytes).digest('hex')!==material.sha256)
-          throw new Error('上一版归档制品校验失败，无法授予该节点。');
+          throw new Error('归档资料校验失败，无法授予该节点。');
       }
       const nodeRelativePath = relative(node.workspacePath, destination);
       appendInput(input, binding.target, nodeRelativePath);
@@ -479,10 +506,14 @@ export class TaskSchedulerService {
     return rows.map((row) => ({ ...row, input: json(row.input) as Record<string, unknown>, output: row.output ? json(row.output) as Record<string, unknown> : null, dependsOn: json(row.dependsOn) as string[] }));
   }
 
-  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null): Promise<string> {
+  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, assembled=false): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
     const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
+    if(assembled) {
+      values.MG_ASSEMBLY_DATASET_IDS=JSON.stringify(datasetScope??[]);
+      if(process.env.MG_ASSEMBLY_IMAGE) values.MG_ASSEMBLY_IMAGE=process.env.MG_ASSEMBLY_IMAGE;
+    }
     if (usesRagflow) {
       if (datasetScope) values.RAGFLOW_DATASET_IDS = (values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
     } else for (const key of Object.keys(values)) if (key.startsWith('RAGFLOW_')) delete values[key];

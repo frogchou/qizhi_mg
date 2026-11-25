@@ -66,7 +66,9 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
   const status = filter(query,'status');
   if (status === 'working') c.terms.push('working.count > 0');
   else c.equals('v.status',status);
-  const from = `FROM agent_versions v JOIN agents a ON a.id=v.agent_id CROSS JOIN LATERAL (
+  const from = `FROM agent_versions v JOIN agents a ON a.id=v.agent_id
+    LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
+    LEFT JOIN assembly_candidates candidate ON candidate.id=rel.candidate_id CROSS JOIN LATERAL (
     SELECT count(*)::integer FROM task_nodes n JOIN task_attempts j ON j.task_node_id=n.id
     WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND j.state='leased'
   ) working`;
@@ -74,6 +76,12 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
   return readPage(db, `v.id,v.agent_id AS "agentId",coalesce(v.manifest->>'displayName',a.display_name) AS "displayName",
     v.version,v.status,v.manifest->>'runtime' AS runtime,v.manifest->>'protocolVersion' AS "protocolVersion",
     v.approved_at AS "approvedAt",v.created_at AS "createdAt",working.count AS "runningCount",
+    CASE WHEN candidate.id IS NOT NULL THEN jsonb_build_object('draftId',candidate.draft_id,'candidateId',candidate.id,
+      'runId',rel.run_id,'packageDigest',rel.package_digest) END AS assembly,
+    CASE WHEN candidate.id IS NOT NULL AND v.status='self_check_failed' AND (
+      SELECT ev.action FROM audit_events ev WHERE ev.action IN ('agent.assembly_digest_mismatch','agent.self_check_finished')
+        AND ev.payload->>'agentId'=v.agent_id AND ev.payload->>'version'=v.version ORDER BY ev.id DESC LIMIT 1
+    )='agent.assembly_digest_mismatch' THEN 'assembly_digest_mismatch' END AS "integrityIssue",
     coalesce((SELECT jsonb_agg(jsonb_build_object('name',cap->>'name','description',cap->>'description') ORDER BY ordinal)
       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.manifest->'capabilities')='array' THEN v.manifest->'capabilities' ELSE '[]'::jsonb END)
         WITH ORDINALITY AS caps(cap,ordinal) WHERE jsonb_typeof(cap->'name')='string'), '[]'::jsonb) AS capabilities`,

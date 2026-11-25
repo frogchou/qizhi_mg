@@ -1,0 +1,59 @@
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+
+export const trialAgent='mg-assembly-trial';
+export const trialCapability='platform.assembly.trial';
+export const trialVersion='1.0.0';
+export const selections=['skills','mcpTools','datasetIds','capabilities'] as const;
+export type DraftConfig=ReturnType<typeof normalizeDraft>;
+export function record(input:unknown):Record<string,unknown> {
+  if(!input || typeof input!=='object'||Array.isArray(input)) throw new BadRequestException('需要一个对象。');
+  return input as Record<string,unknown>;
+}
+export function field(input:unknown,label:string,max=16000):string {
+  if(input===undefined) return '';
+  if(typeof input!=='string'||input.length>max) throw new BadRequestException(label+'格式或长度无效。');
+  return input.trim();
+}
+export function required(input:unknown,label:string,max=16000) {
+  const result=field(input,label,max);
+  if(!result) throw new BadRequestException('请填写'+label+'。');
+  return result;
+}
+export function stringList(input:unknown,label:string,maxLength=240):string[] {
+  if(input===undefined) return [];
+  if(!Array.isArray(input)||input.length>128) throw new BadRequestException(label+'列表无效。');
+  return [...new Set(input.map(value=>required(value,label,maxLength)))];
+}
+export function normalizeDraft(input:unknown={}) {
+  const c=record(input);
+  return {agentId:field(c.agentId,'智能体标识',96),displayName:field(c.displayName,'名称',160),
+    version:field(c.version??'1.0.0','版本',48),capability:field(c.capability,'能力标识',160),
+    description:field(c.description,'用途'),workflow:field(c.workflow,'业务流程',40000),criteria:stringList(c.criteria,'验收标准',1600),
+    skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力')};
+}
+export function completeConfig(c:DraftConfig) {
+  if(!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(c.agentId)||c.agentId.startsWith('mg-')) throw new BadRequestException('智能体标识须使用英文小写和连字符，mg- 为平台保留前缀。');
+  if(!/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(c.version)) throw new BadRequestException('请指定三段数字版本号。');
+  if(!/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(c.capability)||c.capability.startsWith('platform.')) throw new BadRequestException('能力需使用以点分隔的业务标识。');
+  if(!c.displayName||!c.description||!c.workflow||!c.criteria.length) throw new BadRequestException('请补全名称、用途、业务流程和验收条件。');
+  if(c.capabilities.includes(c.capability)) throw new BadRequestException('智能体不能将自己声明为委托能力。');
+}
+export function confirmedProposal(existing:DraftConfig,proposal:unknown) {
+  const config=normalizeDraft(proposal);
+  const suggestions=Object.fromEntries(selections.map(k=>[k,config[k]]));
+  for(const key of selections) config[key]=existing[key];
+  return {config,suggestions};
+}
+export type Assertion={name:string;required:boolean;passed:boolean;message:string};
+export function assertPublishable(c:{id:string;packageDigest:string},run:{candidateId:string;packageDigest:string;state:string;accepted:boolean;assertions:{required:boolean;passed:boolean}[]}) {
+  if(c.id!==run.candidateId||c.packageDigest!==run.packageDigest) throw new ConflictException('试跑记录与所选候选快照不匹配。');
+  if(run.state!=='accepted'||!run.accepted) throw new ConflictException('样例工单需完成验收，并由装配者认可此次试跑。');
+  if(!run.assertions.some(a=>a.required)||run.assertions.some(a=>a.required&&!a.passed)) throw new ConflictException('仍有必需的自动测试未通过。');
+}
+export function intersectDatasets(factory:string[],task:string[]|null,selections:string[][]) {
+  return factory.filter(id=>task?.includes(id)&&selections.every(list=>list.includes(id)));
+}
+export function fingerprint(value:unknown):string {
+  return createHash('sha256').update(JSON.stringify(value,(_k,v)=>v && typeof v==='object' && !Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a.localeCompare(b))):v)).digest('hex');
+}

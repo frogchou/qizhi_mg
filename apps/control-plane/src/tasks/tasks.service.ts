@@ -16,7 +16,7 @@ import { requestRevision, type RevisionRequest } from './task-revision.js';
 import { getFailedNodeRetryOptions, retryFailedNode } from './task-node-retry.js';
 import { buildTaskDelivery } from './delivery-content.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
-import { authorizeIntake, type TaskAuthorization } from './capability-scope.js';
+import { authorizeIntake, lockAuthorizedPins, type TaskAuthorization } from './capability-scope.js';
 
 export const TASK_RUNTIME_CONFIG = Symbol('TASK_RUNTIME_CONFIG');
 export type IntakeSource = 'api' | 'console' | 'qizhi_desktop';
@@ -47,6 +47,7 @@ export class TaskService {
     private readonly scheduler: TaskSchedulerService,
     private readonly inputs: TaskInputService,
     private readonly interactions: TaskInteractionService,
+    private readonly stopPreparation?:(taskId:string)=>Promise<void>,
   ) {}
 
   public async capabilityOptions() {
@@ -62,8 +63,11 @@ export class TaskService {
     const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode });
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>> = [];
     try {
-      await this.dataSource.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions)
-        VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions)]);
+      await this.dataSource.transaction(async manager=>{
+        await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
+        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools)
+          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[]]);
+      });
       frozenInputs = await this.inputs.freezeForTask(taskId, inputIds);
     } catch (error) {
       await this.dataSource.query(`DELETE FROM tasks WHERE id=$1`, [taskId]);
@@ -111,7 +115,7 @@ export class TaskService {
   private async stop(taskId: string): Promise<{ state: 'cancelled' }> {
     const [, changed] = await this.dataSource.query(`
       UPDATE tasks SET state='stopping', updated_at=now() WHERE id=$1
-      AND state IN ('received','planning','planned','running','awaiting_user_input','awaiting_review')
+      AND state IN ('received','assembly_preparing','planning','planned','running','awaiting_user_input','awaiting_review')
     `, [taskId]);
     if (!changed) {
       const task = await this.getTask(taskId);
@@ -123,7 +127,7 @@ export class TaskService {
     this.scheduler.abortAcceptance(taskId);
     const draining=this.orchestration.abort(taskId);
     try {
-      await Promise.all([draining,this.scheduler.stopActiveAttempts(taskId)]);
+      await Promise.all([draining,this.stopPreparation?.(taskId),this.scheduler.stopActiveAttempts(taskId)]);
     } catch {
       const message = '节点管理服务未确认全部实例已停止，可重试停止任务。';
       await this.activities.append({ taskId, kind: 'stop_failed', state: 'stopping', message, source: 'control_plane' });
@@ -134,6 +138,7 @@ export class TaskService {
       await manager.query("UPDATE task_nodes SET state='cancelled', updated_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state IN ('pending','leasing','running','awaiting_user_input','awaiting_capability','interrupted')", [taskId]);
       await manager.query("UPDATE task_capability_calls SET state='cancelled',settled_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state='waiting'",[taskId]);
       await manager.query("UPDATE task_interactions SET state='cancelled' WHERE task_id=$1 AND state IN ('pending','answered')", [taskId]);
+      await manager.query("UPDATE assembly_operations SET state='cancelled',message='用户已停止试跑',updated_at=now() WHERE kind='trial' AND snapshot->>'taskId'=$1 AND state IN ('queued','running')",[taskId]);
       await manager.query("UPDATE tasks SET state='cancelled', updated_at=now() WHERE id=$1 AND state='stopping'", [taskId]);
     });
     const message = '管理员已停止任务。';

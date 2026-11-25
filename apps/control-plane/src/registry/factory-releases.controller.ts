@@ -150,13 +150,18 @@ export class FactoryReleaseController {
         throw new BadRequestException('包的智能体标识与所选智能体不一致');
     }
     const history = (await this.registry.list(true)).filter((r) => r.agentId === id);
-    if (history.some(r=>r.status==='deleting')) throw new ConflictException({code:'agent_busy',message:'当前智能体正在删除。'});
+    if (history.some(r=>r.status==='deleting') && (await this.registry.status(id)).status==='deleting')
+      throw new ConflictException({code:'agent_busy',message:'当前智能体正在删除。'});
+    if(history.some(r=>r.status==='deleting' && r.version===version))throw new ConflictException('此版本正在删除。');
     const retired = history.filter(r=>r.status==='deleted');
-    if (retired.some(r=>!newer(version,r.version))) throw new ConflictException('历史版本已删除，请发布严格高于所有已删除版本的新版本。');
     const versions = history.filter(r=>r.status!=='deleted');
     const same = versions.find((r) => r.version === version);
     // Manual registration may follow the directory watcher. Report the existing version without rerunning checks.
-    if (same && !draft) return { agentId: id, version, status: same.status };
+    if (same && !draft) {
+      await this.registry.verifyPublishedPath(id,version,join(this.root,packageName!));
+      return {agentId:id,version,status:same.status};
+    }
+    if (retired.some(r=>!newer(version,r.version))) throw new ConflictException('历史版本已删除，请发布严格高于所有已删除版本的新版本。');
     if (same) throw new ConflictException('该版本已登记，请选择新版本号');
     if (body.intent === 'create' && versions.length)
       throw new ConflictException('该智能体已存在，请使用升级');
@@ -172,6 +177,9 @@ export class FactoryReleaseController {
 
   @Post('agents/:agentId/delete') @HttpCode(200)
   delete(@Param('agentId') id: string) { return this.registry.deleteAgent(id); }
+
+  @Post('agents/:agentId/versions/:version/delete') @HttpCode(200)
+  deleteVersion(@Param('agentId') id:string,@Param('version') version:string) {return this.registry.deleteVersion(id,version);}
 
   @Post('agents/:agentId/versions/:version/offline')
   offline(@Param('agentId') id: string, @Param('version') version: string) {

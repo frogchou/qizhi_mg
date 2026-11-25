@@ -1,0 +1,54 @@
+import { Type, type Static } from '@sinclair/typebox';
+import type { Job } from './sdk.js';
+import { maxSkillBase64Length, maxSkillFiles } from '../../codex-runtime/src/assembly-resources-skill.js';
+
+const obj = {additionalProperties:false} as const;
+const text = (maxLength: number) => Type.String({minLength:1,maxLength});
+const names = Type.Array(text(240),{maxItems:128,uniqueItems:true});
+export const Config = Type.Object({
+  agentId:Type.String({maxLength:96,pattern:'^(?!mg-)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$',description:'稳定的英文小写机器标识，如 inventory-check。mg- 是保留前缀。'}),
+  displayName:Type.String({minLength:1,maxLength:160,description:'面向用户的中文名称。'}),
+  version:Type.String({pattern:'^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$',description:'三段十进制版本号，如 1.0.0。'}),
+  capability:Type.String({maxLength:160,pattern:'^(?!platform\\.)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$',
+    description:'供规划器发现的英文小写点分机器标识，如 enterprise.quote.reconcile 或 enterprise.inventory.compare。不得填写中文或句子。'}),
+  description:text(16_000), workflow:text(40_000),
+  criteria:Type.Array(text(1600),{minItems:1,maxItems:128,uniqueItems:true}),
+  skills:names,mcpTools:names,datasetIds:names,capabilities:names,
+},obj);
+export type AssemblyConfig = Static<typeof Config>;
+const pin = {id:Type.String({pattern:'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}),version:text(120),
+  digest:Type.String({pattern:'^[a-f0-9]{64}$'})};
+const publicSchema = Type.Record(Type.String(),Type.Unknown());
+const skillFile = Type.Object({path:text(512),sha256:Type.String({pattern:'^[a-f0-9]{64}$'}),
+  contentBase64:Type.String({maxLength:maxSkillBase64Length})},obj);
+const ToolPin = Type.Object({...pin,toolId:text(160),effect:Type.Union([Type.Literal('read'),Type.Literal('simulate'),Type.Literal('external_write')]),
+  simulationToolId:Type.Optional(text(160)),description:Type.Optional(text(1000)),destination:Type.Optional(text(300)),
+  inputSchema:Type.Optional(publicSchema),outputSchema:Type.Optional(publicSchema)},obj);
+export const ResourceLock = Type.Object({
+  skills:Type.Array(Type.Object({...pin,content:text(196_608),files:Type.Optional(Type.Array(skillFile,{maxItems:maxSkillFiles}))},obj),{maxItems:32}),
+  mcpTools:Type.Array(ToolPin,{maxItems:32}),
+},obj);
+export type AssemblyResources = Static<typeof ResourceLock>;
+const field = Type.Object({name:Type.String({pattern:'^[A-Za-z][A-Za-z0-9_]{0,63}$'}),
+  type:Type.Union(['string','integer','number','boolean','object','strings'].map(v=>Type.Literal(v))),description:text(500)},obj);
+const testFile = Type.Object({name:text(180),content:Type.String({maxLength:64_000})},obj);
+const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
+const assertion = Type.Object({path:text(300),operator:Type.Union([Type.Literal('equals'),Type.Literal('contains')]),valueJson:text(64_000)},obj);
+const testCase = Type.Object({name:text(180),required:Type.Boolean(),inputJson:text(32_000),
+  files:Type.Array(testFile,{maxItems:12}),replies:Type.Array(testReply,{maxItems:12}),expect:Type.Array(assertion,{minItems:1,maxItems:24})},obj);
+export const Generated = Type.Object({source:text(100_000),inputFields:Type.Array(field,{maxItems:32}),resultFields:Type.Array(field,{maxItems:32}),
+  cases:Type.Array(testCase,{minItems:1,maxItems:32})},obj);
+export type GeneratedAgency = Static<typeof Generated>;
+export type Example = Static<typeof testCase>;
+export type IsolatedTurn = (request:{image:string;code:string;job:Job;signal?:AbortSignal})=>Promise<unknown>;
+export type Progress = (message:string)=>void | Promise<void>;
+export type AssertionReport = {name:string;required:boolean;passed:boolean;message:string};
+export type PreviousCandidate = {source:string;cases:string;assertions:unknown;findings:unknown;feedback:string};
+export type ResourceReceipt = {resource:string;provider?:string;effect:'read'|'simulate'|'external_write';mode:'real'|'simulated'|'unverified';result?:unknown;reason?:string};
+export type ResourceBroker = {
+  check():Promise<void>;
+  invoke(request:{token:string;requestKey:string;input:Record<string,unknown>}):Promise<ResourceReceipt>;
+};
+export function object(value:unknown):value is Record<string,unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

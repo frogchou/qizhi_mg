@@ -1,0 +1,22 @@
+import { describe, expect, it } from 'vitest';
+import { normalizeDraft, confirmedProposal, assertPublishable, intersectDatasets } from '../../apps/control-plane/src/assembly/rules.js';
+
+describe('装配快照与权限', () => {
+  it('keeps human selections when a model proposes different resources', () => {
+    const existing = normalizeDraft({ datasetIds:['a'], skills:['style@1.0.0'] });
+    const {config,suggestions} = confirmedProposal(existing,{...existing,displayName:'报价核对',datasetIds:['b'],skills:[]});
+    expect(config).toMatchObject({displayName:'报价核对',datasetIds:['a'],skills:['style@1.0.0']});
+    expect(suggestions.datasetIds).toEqual(['b']);
+  });
+  it('requires a test of precisely this digest and blocking assertions plus human acceptance', () => {
+    const run={candidateId:'c',packageDigest:'hash',state:'accepted',accepted:true,assertions:[{required:true,passed:true}]};
+    expect(()=>assertPublishable({id:'c',packageDigest:'hash'},run)).not.toThrow();
+    for(const change of [{packageDigest:'old'},{candidateId:'previous'},{state:'failed'},{accepted:false},{assertions:[]},{assertions:[{required:true,passed:false}]}])
+      expect(()=>assertPublishable({id:'c',packageDigest:'hash'},{...run,...change})).toThrow();
+  });
+  it('intersects factory, task and every declaring ancestor; omitted task scope grants nothing to generated code',()=>{
+    expect(intersectDatasets(['a','b'],['a','b'],[['a','b'],['b']])).toEqual(['b']);
+    expect(intersectDatasets(['a'],null,[['a']])).toEqual([]);
+    expect(intersectDatasets(['a'],['a'],[[]])).toEqual([]);
+  });
+});

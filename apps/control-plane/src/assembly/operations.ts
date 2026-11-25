@@ -1,0 +1,100 @@
+import { ConflictException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import type { DataSource, EntityManager } from 'typeorm';
+import { fingerprint, type DraftConfig } from './rules.js';
+
+export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string}[];taskId?:string;candidateId?:string;priorCandidateId?:string;priorRunId?:string;regressionCandidateId?:string;inputIds?:string[];input?:Record<string,unknown>;goal?:string};
+export type Operation={id:string;draft_id:string;revision:number;kind:'suggest'|'generate'|'trial';snapshot:Snapshot};
+type Handler=(op:Operation,signal:AbortSignal,progress:(text:string)=>Promise<void>)=>Promise<void>;
+export async function enqueue(manager:EntityManager,draftId:string,revision:number,kind:Operation['kind'],key:string,payload:unknown,snapshot:Snapshot,id=randomUUID()) {
+  const digest=fingerprint(payload);
+  const [op]=await manager.query(`INSERT INTO assembly_operations(id,draft_id,revision,kind,request_key,fingerprint,snapshot)
+    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(draft_id,kind,request_key) DO UPDATE SET request_key=excluded.request_key
+    RETURNING id,state,fingerprint`,[id,draftId,revision,kind,key,digest,JSON.stringify(snapshot)]);
+  if(op.fingerprint!==digest) throw new ConflictException('该请求编号已经用于不同的操作。');
+  return {id:op.id as string,state:op.state as string};
+}
+export class AssemblyOperations {
+  private timer?:NodeJS.Timeout;
+  private scanning=false;
+  private closing=false;
+  private active=new Map<string,{controller:AbortController;done:Promise<void>}>();
+  constructor(private db:DataSource,private handle:Handler) {}
+  start() {
+    if(!this.timer) {this.timer=setInterval(()=>this.kick(),2000);this.timer.unref();}
+    this.kick();
+  }
+  kick() {
+    if(this.closing||this.scanning||this.active.size>=2) return;
+    this.scanning=true;
+    void this.scan().catch(e=>console.error('[assembly] operation scan',errorText(e))).finally(()=>{this.scanning=false;});
+  }
+  private async scan() {
+    const rows:Operation[]=await this.db.query("SELECT * FROM assembly_operations WHERE state IN ('queued','running') ORDER BY created_at LIMIT 8");
+    for(const op of rows) {
+      if(this.closing||this.active.size>=2) return;
+      if(this.active.has(op.id)) continue;
+      const controller=new AbortController();
+      const done=this.run(op,controller).catch(e=>console.error('[assembly] operation',op.id,errorText(e))).finally(()=>this.active.delete(op.id));
+      this.active.set(op.id,{controller,done});
+    }
+  }
+  private async run(op:Operation,controller:AbortController) {
+    // A connection-owned lock vanishes on process loss and prevents a second worker claiming the same job.
+    const lock=this.db.createQueryRunner();
+    let acquired=false;
+    let probe:NodeJS.Timeout|undefined;
+    try {
+      await lock.connect();
+      const [row]=await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1,4413)) AS ok',[op.id]);
+      if(!(acquired=row.ok)) return;
+      const [,count]=await lock.query("UPDATE assembly_operations SET state='running',updated_at=now() WHERE id=$1 AND state IN ('queued','running')",[op.id]);
+      if(!count) return;
+      const progress=async(message:string)=>{
+        const [,saved]=await this.db.query("UPDATE assembly_operations SET message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message.slice(0,1400)]);
+        if(!saved) controller.abort();
+        controller.signal.throwIfAborted();
+      };
+      let checking=false;
+      probe=setInterval(()=>{
+        if(checking) return;
+        checking=true;
+        void this.db.query("SELECT state FROM assembly_operations WHERE id=$1",[op.id]).then(([s])=>{
+          if(s?.state!=='running') controller.abort();
+        }).catch(()=>{}).finally(()=>{checking=false;});
+      },1500);probe.unref();
+      try {
+        await this.handle(op,controller.signal,progress);
+        await this.db.query("UPDATE assembly_operations SET state='completed',updated_at=now() WHERE id=$1 AND state='running'",[op.id]);
+      } catch(e) {
+        if(this.closing&&controller.signal.aborted) return;
+        const message=errorText(e);
+        const [,changed]=await this.db.query("UPDATE assembly_operations SET state='failed',message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message]);
+        if(changed && op.kind==='trial') {
+          await this.db.query("UPDATE tasks SET state='failed', updated_at=now() WHERE id=$1 AND state='assembly_preparing'",[op.snapshot.taskId]);
+          await this.db.query(`INSERT INTO task_activity_events(task_id,kind,state,source,message,detail)
+            SELECT id,'assembly_trial_failed','failed','control_plane',$2,'{}'::jsonb FROM tasks WHERE id=$1 AND state='failed'`,[op.snapshot.taskId,message]);
+        }
+        console.error('[assembly]',op.kind,op.id,message);
+      }
+    } finally {
+      if(probe) clearInterval(probe);
+      if(acquired) await lock.query('SELECT pg_advisory_unlock(hashtextextended($1,4413))',[op.id]).catch(()=>{});
+      await lock.release();
+    }
+  }
+  async stop(id:string) {
+    const running=this.active.get(id);
+    if(!running)return;
+    running.controller.abort();
+    await running.done;
+  }
+  async close() {
+    this.closing=true;if(this.timer) clearInterval(this.timer);
+    for(const {controller} of this.active.values()) controller.abort();
+    await Promise.allSettled([...this.active.values()].map(v=>v.done));
+  }
+}
+export function errorText(e:unknown) {
+  return (e instanceof Error?e.message:'装配操作失败。').replace(/(?:Bearer\s+|(?:ragflow|sk)-)[a-zA-Z0-9._-]+/gi,'[已隐藏]').slice(0,1200);
+}

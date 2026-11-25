@@ -1,14 +1,14 @@
 # 智能体注册与审核
 
-注册服务只读取一个候选包的 `agent.yaml`、输入 Schema 和结果 Schema，并将其原始清单快照登记为 `pending_review`。发现阶段不导入 TypeScript，不执行自检，更不会启动智能体进程。
+注册服务读取智能体的 `agent.yaml`、输入 Schema 和结果 Schema，将声明快照登记为 `pending_review`。对于装配生成的包，服务还核对全部封存文件的内容和相对路径摘要。首次执行发生在审核后的节点自检。
 
 发现和批准都会对输入、结果 Schema 做语义校验，确保其能转换为中台和 Agent Protocol 使用的受支持 Schema 子集。例如，数组必须声明 `items`。这样有问题的候选包不会在真实任务规划时才暴露错误；发现失败会记录 `agent.discovery_failed` 审计事件，已有的待审批旧版本会被隔离为 `self_check_failed` 并记录 `agent.pending_schema_quarantined`，也不能绕过校验被批准。
 
 管理员通过 `POST /v1/agents/:agentId/versions/:version/approve` 批准某一精确版本后，状态才变为 `self_checking` 并请求节点管理器自检；节点管理器确认后才可变为 `ready`。发现、批准及自检结果都写入 `audit_events`。
 
-控制面每次启动后会调用 `RegistryService.synchronizeReadyCatalog()`，把数据库中已经是 `ready` 的受审核版本重新同步给节点管理器。同步前会再次校验其数据库中保存的不可变声明快照；旧版本若不再符合支持的 Schema 约束，会被隔离为 `self_check_failed`，写入 `agent.ready_schema_quarantined` 审计事件，并且不会同步到节点管理器。该步骤不会读取智能体业务代码、不会重新自检、更不会提升 `pending_review` 版本；它只恢复已经批准的启动记录，避免节点管理器状态文件丢失或重启后无法拉起已审核智能体。
+控制面启动后调用 `RegistryService.synchronizeReadyCatalog()` 恢复已审核的就绪启动记录。同步前再次校验数据库中保存的声明快照。旧版本的 Schema 失效时记录 `agent.ready_schema_quarantined` 并隔离。装配包还须通过发布摘要校验，发现内容变更时状态转为 `self_check_failed`，记录 `agent.assembly_digest_mismatch` 并撤销该版的节点启动资格。节点接收的自检和目录同步请求都携带已发布的包摘要。
 
-`AgentPackageDiscoveryService` 同时扫描 `MG_AGENT_PACKAGE_ROOT`（默认是控制面进程工作目录下的 `agents/`）并监听该目录。发现一个包含 `agent.yaml` 的一级目录时，它只读取清单与 JSON Schema、以 `system` 身份登记为 `pending_review`；不会导入、启动或自检其中的业务代码。管理员仍须显式批准精确的版本，才会触发首次自检和就绪同步。
+`AgentPackageDiscoveryService` 扫描并监听 `MG_AGENT_PACKAGE_ROOT`，默认是控制面进程工作目录下的 `agents/`。发现包含 `agent.yaml` 的一级目录时，它以 `system` 身份验证声明。装配包同时验证发布记录中的标识、目录和摘要。未发布快照、改名复制的封存包和系统试跑入口均不能通过常规包登记。管理员批准精确版本后会触发自检和就绪同步。
 
 扫描按目录名稳定排序并且逐包隔离：一个包的清单或 Schema 无效时，控制面向 `audit_events` 写入 `agent.discovery_failed`（包路径和截断后的原因），同时继续扫描后续目录。启动日志会输出成功/失败数量；失败包不会让已经正确部署的其他智能体从待审批列表中消失。
 
@@ -31,3 +31,9 @@
 控制面先在事务中将身份及当前全部版本置于 deleting，再逐项撤销节点管理器的持久化启动资格。中途失败返回 503 和 agent_delete_incomplete，刷新生产线可以继续同一次删除。服务启动时也重试未完成的删除。所有启动资格撤销后事务写入 deleted；注册目录、已部署包选择器和工厂计数随即移除对应项。
 
 历史节点、执行尝试、清单快照、验收决定、交付物与包文件可继续追溯。自动扫描及服务重启均遵守已删除身份。恢复同一个 ID 时，管理员在新建发布中显式登记严格高于所有已删除版本的新版本，使用独立目录并再次审核。已经删除的版本号永久保留。审计动作 agent.delete_requested、agent.deleted 和 agent.restored 可在工厂变更接口中回放。
+
+### 删除指定版本
+
+`POST /v1/factory/agents/:agentId/versions/:version/delete` 仅处理选中的版本。删除前会锁定版本并检查工单冻结的 `capability_versions`、当前计划与补查、运行租约、质量返工及等待回执的动态调用。有依赖时返回 409 和 `agent_version_in_use`，同时列出 `taskIds` 和 `taskCount`。自检或下线中的版本返回 `agent_version_busy`。
+
+控制面先把该版本持久化为 `deleting`，再撤销精确的节点启动资格。遇到节点服务中断时返回 503 和 `agent_version_delete_incomplete`。重试同一接口或重启控制面会继续撤销。完成后返回 HTTP 200 与 `{agentId,version,status:"deleted"}`。版本号永久保留，其他已登记版本继续独立工作。删除最后一个版本后，身份仍为 `active`、版本数为零，可登记高于历史的新版本。审计动作是 `agent.version_delete_requested` 和 `agent.version_deleted`。

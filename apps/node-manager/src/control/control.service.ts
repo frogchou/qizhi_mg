@@ -1,16 +1,34 @@
 import type { PackageCatalog, ReadyPackageRecord, SelfCheckSpec } from '../catalog/package-catalog.service.js';
 import type { ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from '../supervisor/supervisor.js';
+import { basename, join, resolve } from 'node:path';
+import { verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 
-export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string };
+export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean };
+
+async function assembledCommand(path:string,digest:string|undefined,mode?:string) {
+  if(!digest) throw new Error('装配包缺少已核准的摘要。');
+  await verifyCandidate(path,digest);
+  const root=resolve(__dirname,'../../../..');
+  return [process.execPath,join(root,'node_modules/tsx/dist/cli.mjs'),join(root,'packages/assembled-agent/src/main.ts'),'--package',path,'--digest',digest,...(mode?[mode]:[])];
+}
 
 export class ControlService {
   public constructor(private readonly dependencies: { catalog: PackageCatalog; supervisor: ProcessSupervisor; selfCheckCatalog?: { inspectSelfCheck(packagePath: string): Promise<SelfCheckSpec> }; selfCheckSupervisor?: SelfCheckSupervisor }) {}
 
   public async startInstance(request: StartInstanceRequest): Promise<StartedInstance> {
-    const record = await this.dependencies.catalog.find(request.agentId, request.version);
-    if (!record || record.status !== 'ready') throw new Error('Only ready agent versions may be started.');
+    let command:string[];
+    if(request.trial) {
+      const {candidateId,packageDigest}=request.trial;
+      if(request.agentId!=='mg-assembly-trial'||request.version!=='1.0.0'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(candidateId)) throw new Error('试跑候选标识无效。');
+      command=await assembledCommand(join(process.env.MG_ASSEMBLY_ROOT||'/home/middleground/data/assembly','candidates',candidateId),packageDigest,'--trial');
+    } else {
+      const record = await this.dependencies.catalog.find(request.agentId, request.version);
+      if (!record || record.status !== 'ready' || request.agentId==='mg-assembly-trial') throw new Error('Only ready agent versions may be started.');
+      const assembled=record.packageDigest || (record.packagePath && basename(record.packagePath).startsWith('mg-assembled-'));
+      command=assembled?await assembledCommand(record.packagePath,record.packageDigest,request.withinTrial?'--trial':undefined):record.entryCommand;
+    }
     try {
-      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile, command: record.entryCommand });
+      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile, command });
       this.log('instance_launch_accepted', { instanceId: request.instanceId, agentId: request.agentId, version: request.version, unitName: started.unitName });
       return started;
     } catch (error) {
@@ -31,10 +49,16 @@ export class ControlService {
     this.log('instance_stop_requested', { instanceId });
   }
 
-  public async requestSelfCheck(input: { agentId: string; version: string; packagePath: string }): Promise<void> {
+  public async requestSelfCheck(input: { agentId: string; version: string; packagePath: string; packageDigest?:string }): Promise<void> {
     if (!this.dependencies.selfCheckCatalog || !this.dependencies.selfCheckSupervisor) throw new Error('Self-check is not configured.');
     const spec = await this.dependencies.selfCheckCatalog.inspectSelfCheck(input.packagePath);
     if (spec.agentId !== input.agentId || spec.version !== input.version) throw new Error('Self-check manifest identity does not match approved version.');
+    if(input.packageDigest||basename(input.packagePath).startsWith('mg-assembled-')) {
+      spec.command=await assembledCommand(input.packagePath,input.packageDigest,'--self-check');
+      const image=process.env.MG_ASSEMBLY_IMAGE;
+      if(!image||!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error('节点未配置测试通过的运行镜像。');
+      spec.command=['/usr/bin/env','MG_ASSEMBLY_IMAGE='+image,...spec.command];
+    }
     await this.dependencies.selfCheckSupervisor.selfCheck(spec);
   }
 

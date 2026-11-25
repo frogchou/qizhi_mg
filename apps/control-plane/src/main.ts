@@ -16,6 +16,7 @@ import { TaskRecoveryService } from './tasks/task-recovery.service.js';
 import { TaskService } from './tasks/tasks.service.js';
 import { TaskLivenessService } from './tasks/task-liveness.service.js';
 import { DEFAULT_MAX_TASK_INPUT_FILE_BYTES } from './tasks/task-input.service.js';
+import { AssemblyService } from './assembly/assembly.service.js';
 
 async function main(): Promise<void> {
   const env = loadControlPlaneEnv(process.env);
@@ -47,6 +48,7 @@ async function main(): Promise<void> {
   }
   await app.get(TaskRecoveryService).recoverInterrupted();
   app.get(TaskLivenessService).start();
+  app.get(AssemblyService).start();
 }
 
 void main();

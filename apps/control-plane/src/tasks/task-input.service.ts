@@ -169,7 +169,10 @@ export class TaskInputService {
             "SELECT count(*) AS count,coalesce(sum(size_bytes),0) AS bytes FROM task_inputs WHERE task_id=$1 AND NOT(source_type='agent_artifact' AND provenance ? 'artifactId')",[taskId]);
           if (Number(existing.count)+uploads.length>this.maxInputCount || Number(existing.bytes)+totalBytes>this.maxTotalBytes)
             throw new BadRequestException('本次新增资料超过工单附件数量或总字节限制。');
-          for (const upload of uploads) {
+          // Lock rows in database order, but bind files in the order chosen by the operator.
+          const uploadsById = new Map(uploads.map(upload => [upload.id,upload]));
+          for (const requestedId of uploadIds) {
+            const upload = uploadsById.get(requestedId)!;
             const source = this.stagingPath(upload.storageKey);
             const sourceInfo = await lstat(source);
             if (!sourceInfo.isFile() || sourceInfo.size !== Number(upload.sizeBytes) || await sha256ForFile(source) !== upload.sha256) {
@@ -183,7 +186,7 @@ export class TaskInputService {
             createdDirectories.push(dirname(dirname(destination)));
             await copyFile(source, destination);
             if (await sha256ForFile(destination) !== upload.sha256) throw new Error('任务资料快照的摘要校验失败。');
-            const provenance = { sourceType: upload.sourceType, uploadId: upload.id, ...(upload.basketItemId ? { basketItemId: upload.basketItemId } : {}), frozenAt: new Date().toISOString() };
+            const provenance = { sourceType: upload.sourceType, uploadId: upload.id, submissionPosition:Number(existing.count)+copies.length+1, ...(upload.basketItemId ? { basketItemId: upload.basketItemId } : {}), frozenAt: new Date().toISOString() };
             await writeFile(join(dirname(dirname(destination)), 'provenance.json'), `${JSON.stringify({ id, originalFilename: upload.originalFilename, mediaType: upload.mediaType, sizeBytes: Number(upload.sizeBytes), sha256: upload.sha256, ...provenance }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
             copies.push({
               input: { id, sourceType: upload.sourceType, displayName: upload.originalFilename, originalFilename: upload.originalFilename, mediaType: upload.mediaType, sizeBytes: Number(upload.sizeBytes), sha256: upload.sha256, provenance, createdAt: new Date().toISOString() },
@@ -243,7 +246,7 @@ export class TaskInputService {
   public async listForTask(taskId: string): Promise<TaskInputSummary[]> {
     const rows = await this.dataSource.query<InputRow[]>(`
       SELECT id, task_id AS "taskId", source_type AS "sourceType", display_name AS "displayName", original_filename AS "originalFilename", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256, workspace_relative_path AS "workspaceRelativePath", source_ref AS "sourceRef", provenance, created_at AS "createdAt"
-      FROM task_inputs WHERE task_id=$1 ORDER BY created_at, id
+      FROM task_inputs WHERE task_id=$1 ORDER BY created_at, (provenance->>'submissionPosition')::int NULLS LAST, id
     `, [taskId]);
     return rows.map(toSummary);
   }
@@ -251,7 +254,7 @@ export class TaskInputService {
   public async listBindingMaterials(taskId: string): Promise<TaskInputBindingMaterial[]> {
     const rows = await this.dataSource.query<InputRow[]>(`
       SELECT id, task_id AS "taskId", source_type AS "sourceType", display_name AS "displayName", original_filename AS "originalFilename", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256, workspace_relative_path AS "workspaceRelativePath", source_ref AS "sourceRef", provenance, created_at AS "createdAt"
-      FROM task_inputs WHERE task_id=$1 ORDER BY created_at, id
+      FROM task_inputs WHERE task_id=$1 ORDER BY created_at, (provenance->>'submissionPosition')::int NULLS LAST, id
     `, [taskId]);
     return rows.map((row) => ({ ...toSummary(row), workspaceRelativePath: row.workspaceRelativePath }));
   }

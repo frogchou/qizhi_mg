@@ -125,10 +125,11 @@ export class PlanningService {
     if (!rows[0]) throw new NotFoundException('Task not found.');
     const inputs = await this.dataSource.query<Array<{ id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; previousArtifact:boolean }>>(`
       SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256,
+        (provenance->>'submissionPosition')::int AS "submissionPosition",
         (source_type='agent_artifact' AND provenance ? 'artifactId') AS "previousArtifact"
       FROM task_inputs i WHERE task_id=$1 AND (NOT(source_type='agent_artifact' AND provenance ? 'artifactId') OR EXISTS(
         SELECT 1 FROM task_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.previous_delivery->'artifacts') a
-        WHERE r.task_id=i.task_id AND r.revision_number=$2 AND a->>'inputId'=i.id)) ORDER BY created_at, id
+        WHERE r.task_id=i.task_id AND r.revision_number=$2 AND a->>'inputId'=i.id)) ORDER BY created_at, (provenance->>'submissionPosition')::int NULLS LAST, id
     `, [taskId,rows[0].revisionNumber]);
     const task=rows[0];
     const [revision]=task.revisionNumber ? await this.dataSource.query('SELECT decision,message,previous_delivery FROM task_revisions WHERE task_id=$1 AND revision_number=$2',[taskId,task.revisionNumber]) : [];

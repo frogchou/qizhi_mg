@@ -8,13 +8,14 @@ import type { DataSource } from 'typeorm';
 import { AgentManifestSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
 import { OperationalLogger } from '../observability/operational-logger.js';
 import { assertSupportedCapabilitySchemas } from '../planning/capability-schema.js';
-import { identityStatus, lockedIdentity, registryAudit, retireAgent } from './agent-retirement.js';
+import { identityStatus, lockedIdentity, registryAudit, retireAgent, retireVersion } from './agent-retirement.js';
+import { PublicationMismatch, recoverQuarantinedLaunches, verifiedPublication } from './published-package.js';
 import { newer } from './managed-release.js';
 
 export interface NodeManagerClient {
   revokeVersion?(agentId:string, version:string):Promise<void>;
-  requestSelfCheck(input: { agentId: string; version: string; packagePath: string }): Promise<void>;
-  syncReadyVersion(input: { agentId: string; version: string; packagePath: string; entryCommand: string[] }): Promise<void>;
+  requestSelfCheck(input: { agentId: string; version: string; packagePath: string; packageDigest?:string }): Promise<void>;
+  syncReadyVersion(input: { agentId: string; version: string; packagePath: string; entryCommand: string[]; packageDigest?:string }): Promise<void>;
 }
 
 export const CONTROL_PLANE_DATA_SOURCE = Symbol('CONTROL_PLANE_DATA_SOURCE');
@@ -31,9 +32,15 @@ export class RegistryService {
     @Inject(OperationalLogger) private readonly logger: OperationalLogger,
   ) {}
 
-  /** Reads only declaration files; it never imports or starts package code. */
+  /** Reads declarations and verifies sealed assembly bytes without executing package code. */
   public async discover(packagePath: string, actor = 'admin', allowRestore = false): Promise<DiscoveredAgentVersion> {
-    const manifest = await this.readManifest(packagePath);
+    let manifest:AgentManifest;
+    try {manifest=await this.readManifest(packagePath);}
+    catch(error) {await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath);throw error;}
+    if(manifest.agentId==='mg-assembly-trial' || manifest.capabilities.some(c=>c.name==='platform.assembly.trial')) {
+      await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,manifest);
+      throw new ConflictException('该智能体标识或能力属于平台试跑入口。');
+    }
     const versionId = `${manifest.agentId}@${manifest.version}`;
     let inputSchema: Record<string, unknown>;
     let resultSchema: Record<string, unknown>;
@@ -44,26 +51,33 @@ export class RegistryService {
       ]);
       assertSupportedCapabilitySchemas(inputSchema, resultSchema);
     } catch (error) {
+      await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,manifest);
       const reason = error instanceof Error ? error.message : 'unknown schema validation error';
       await this.quarantinePendingDeclaration(versionId, manifest, packagePath, reason);
       throw error;
     }
-    const snapshot = { ...manifest, packagePath, inputSchema, resultSchema };
     const result = await this.dataSource.transaction(async manager => {
+      // Publication reserves an identity under the same lock, including a new identity which has no agents row yet.
+      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,914))',[manifest.agentId]);
+      const declaration={...manifest,packagePath,inputSchema,resultSchema};
+      let packageDigest:string|undefined;
+      try {packageDigest=await verifiedPublication(manager,this.nodeManager,packagePath,manifest,false,declaration);}
+      catch(error) {if(error instanceof PublicationMismatch)return {integrityMismatch:true};throw error;}
+      const snapshot = { ...declaration, ...(packageDigest && {packageDigest}) };
       await manager.query(`INSERT INTO agents (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [manifest.agentId, manifest.displayName]);
       const { lifecycle } = await lockedIdentity(manager,manifest.agentId);
       const existing = await manager.query<Array<{ status: string; manifest: unknown }>>(`SELECT status, manifest FROM agent_versions WHERE id=$1`, [versionId]);
       const retired = await manager.query<Array<{version:string}>>("SELECT version FROM agent_versions WHERE agent_id=$1 AND status='deleted'",[manifest.agentId]);
       // Frozen historical versions cannot be rebound, including packages rediscovered after a restore.
-      const belowRetired = retired.some(row => !newer(manifest.version,row.version));
+      const belowRetired = !existing[0] && retired.some(row => !newer(manifest.version,row.version));
       const restoring = lifecycle==='deleted' && allowRestore && actor==='admin' && !belowRetired && !existing[0];
-      if ((!restoring && lifecycle!=='active') || belowRetired || existing[0]?.status==='deleted') {
-        if (actor === 'system') return { agentId:manifest.agentId,version:manifest.version,status:lifecycle==='deleting'?'deleting':'deleted',packagePath };
+      if ((!restoring && lifecycle!=='active') || belowRetired || ['deleting','deleted'].includes(existing[0]?.status)) {
+        if (actor === 'system') return { agentId:manifest.agentId,version:manifest.version,status:lifecycle==='deleting' || existing[0]?.status==='deleting'?'deleting':'deleted',packagePath };
         throw new ConflictException(lifecycle==='deleting'?'智能体正在删除，可重试完成删除。':'该身份或版本已删除；请使用新建发布高于历史版本的新版本。');
       }
       const pathConflicts = await manager.query<Array<{ version: string; status: string }>>(
-        `SELECT version, status FROM agent_versions WHERE agent_id=$1 AND id<>$2 AND status IN ('ready', 'self_checking','deleted') AND manifest->>'packagePath'=$3`,
-        [manifest.agentId, versionId, packagePath],
+        `SELECT version, status FROM agent_versions WHERE id<>$1 AND status IN ('ready','self_checking','deleting','deleted') AND manifest->>'packagePath'=$2`,
+        [versionId, packagePath],
       );
       if (pathConflicts.length > 0 && (!existing[0] || existing[0].status === 'pending_review')) {
         await registryAudit(manager,actor,'agent.release_path_rejected',{agentId:manifest.agentId,version:manifest.version,packagePath,conflicts:pathConflicts});
@@ -91,6 +105,7 @@ export class RegistryService {
       this.logger.info('agent_registry', 'package_discovered', { agentId: manifest.agentId, version: manifest.version, detail: { status: discovered.status, packagePath } });
       return discovered;
     });
+    if ('integrityMismatch' in result)throw new PublicationMismatch();
     if ('rejection' in result) throw new ConflictException(result.rejection);
     return result;
   }
@@ -101,7 +116,11 @@ export class RegistryService {
   }
 
   public status(agentId:string) { return identityStatus(this.dataSource.manager,agentId); }
+  public verifyPublishedPath(agentId:string,version:string,packagePath:string) {
+    return verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,{agentId,version});
+  }
   public deleteAgent(agentId:string) { return retireAgent(this.dataSource,this.nodeManager,agentId); }
+  public deleteVersion(agentId:string,version:string) { return retireVersion(this.dataSource,this.nodeManager,agentId,version); }
 
   /** Records a declaration-only discovery failure without importing an agent package. */
   public async recordDiscoveryFailure(packagePath: string, reason: string): Promise<void> {
@@ -127,7 +146,7 @@ export class RegistryService {
         const identity = await lockedIdentity(manager,candidate.agentId);
         if (identity?.lifecycle !== 'active') return 0;
         const [row] = await manager.query<Array<typeof candidate>>(`SELECT agent_id AS "agentId",version,manifest FROM agent_versions
-          WHERE agent_id=$1 AND version=$2 AND status='ready'`, [candidate.agentId,candidate.version]);
+          WHERE agent_id=$1 AND version=$2 AND status='ready' FOR UPDATE`, [candidate.agentId,candidate.version]);
         if (!row) return 0;
         const manifest = object(row.manifest);
         try {
@@ -145,7 +164,10 @@ export class RegistryService {
           await registryAudit(manager,'system', 'agent.ready_catalog_skipped', { agentId: row.agentId, version: row.version, reason: 'missing reviewed launch record' });
           return 0;
         }
-        await this.nodeManager.syncReadyVersion({ agentId: row.agentId, version: row.version, packagePath, entryCommand });
+        let packageDigest:string|undefined;
+        try {packageDigest=await verifiedPublication(manager,this.nodeManager,packagePath,row,true,manifest);}
+        catch(error) {if(error instanceof PublicationMismatch)return 0;throw error;}
+        await this.nodeManager.syncReadyVersion({ agentId: row.agentId, version: row.version, packagePath, entryCommand, ...(packageDigest && {packageDigest}) });
         return 1;
       });
     }
@@ -164,15 +186,28 @@ export class RegistryService {
     if (!['pending_review','offline','self_check_failed'].includes(record.status)) throw new ConflictException(`当前状态无法审核：${record.status}`);
     const packagePath = record.manifest.packagePath;
     if (!packagePath) throw new Error('Agent version has no discovered package path.');
+    const packageDigest=await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,{agentId,version},true,record.manifest);
     assertSupportedCapabilitySchemas(record.manifest.inputSchema, record.manifest.resultSchema);
     const [,changed] = await this.dataSource.query(`UPDATE agent_versions SET status = 'self_checking', approved_at = now() WHERE id = $1 AND status=$2`, [versionId,record.status]);
     if(!changed) throw new ConflictException('此版本正在由其他操作处理');
     this.logger.info('agent_registry', 'agent_approval_started', { agentId, version });
     try {
-      await this.nodeManager.requestSelfCheck({ agentId, version, packagePath });
+      await this.nodeManager.requestSelfCheck({ agentId, version, packagePath, ...(packageDigest && {packageDigest}) });
       if (!record.manifest.entryCommand?.length) throw new Error('Agent version has no reviewed entry command.');
-      await this.nodeManager.syncReadyVersion({ agentId, version, packagePath, entryCommand: record.manifest.entryCommand });
-      await this.confirmSelfCheck(agentId, version, true);
+      const entryCommand=record.manifest.entryCommand;
+      const checked=await this.dataSource.transaction(async manager=>{
+        const identity=await lockedIdentity(manager,agentId);
+        const [current]=await manager.query<{status:string}[]>('SELECT status FROM agent_versions WHERE id=$1 FOR UPDATE',[versionId]);
+        if(identity?.lifecycle!=='active' || current?.status!=='self_checking')throw new ConflictException('版本状态已变化，请刷新审核记录。');
+        if(packageDigest) {
+          try {await verifiedPublication(manager,this.nodeManager,packagePath,{agentId,version},true,record.manifest);}
+          catch(error) {if(error instanceof PublicationMismatch)return false;throw error;}
+        }
+        await this.nodeManager.syncReadyVersion({ agentId, version, packagePath, entryCommand, ...(packageDigest && {packageDigest}) });
+        await this.confirmSelfCheck(agentId,version,true,manager);
+        return true;
+      });
+      if(!checked)throw new PublicationMismatch();
       await this.audit('admin', 'agent.approved_for_self_check', { agentId, version });
       this.logger.info('agent_registry', 'agent_ready', { agentId, version });
       return { status: 'ready' };
@@ -183,9 +218,9 @@ export class RegistryService {
     }
   }
 
-  public async confirmSelfCheck(agentId: string, version: string, succeeded: boolean): Promise<void> {
-    await this.dataSource.query(`UPDATE agent_versions SET status = $1 WHERE id = $2 AND status = 'self_checking'`, [succeeded ? 'ready' : 'self_check_failed', `${agentId}@${version}`]);
-    await this.audit('node-manager', 'agent.self_check_finished', { agentId, version, succeeded });
+  public async confirmSelfCheck(agentId: string, version: string, succeeded: boolean, manager=this.dataSource.manager): Promise<void> {
+    const [,changed]=await manager.query(`UPDATE agent_versions SET status = $1 WHERE id = $2 AND status = 'self_checking'`, [succeeded ? 'ready' : 'self_check_failed', `${agentId}@${version}`]);
+    if(changed)await registryAudit(manager,'node-manager','agent.self_check_finished',{agentId,version,succeeded});
   }
 
   /** Stops future launches; existing leased work may finish. Retrying completes any interrupted node-catalog revoke. */
@@ -216,6 +251,7 @@ export class RegistryService {
   }
 
   public async recoverVersionChanges() {
+    await recoverQuarantinedLaunches(this.dataSource.manager,this.nodeManager);
     const deleting = await this.dataSource.query<Array<{id:string}>>("SELECT id FROM agents WHERE lifecycle='deleting' ORDER BY id");
     for (const row of deleting) {
       try { await retireAgent(this.dataSource,this.nodeManager,row.id,true); }
@@ -223,6 +259,13 @@ export class RegistryService {
         if (!(err instanceof ServiceUnavailableException)) throw err;
         this.logger.warn('agent_registry','agent_delete_retry_required',{agentId:row.id});
       }
+    }
+    const versions=await this.dataSource.query<{agentId:string;version:string}[]>(`SELECT v.agent_id AS "agentId",v.version
+      FROM agent_versions v JOIN agents a ON a.id=v.agent_id WHERE a.lifecycle='active' AND v.status='deleting' ORDER BY v.agent_id,v.version`);
+    for (const row of versions) {
+      try {await retireVersion(this.dataSource,this.nodeManager,row.agentId,row.version,true);}
+      catch(error) {if(!(error instanceof ServiceUnavailableException))throw error;
+        this.logger.warn('agent_registry','version_delete_retry_required',{agentId:row.agentId,version:row.version});}
     }
     const interrupted = await this.dataSource.query("SELECT agent_id, version FROM agent_versions WHERE status='self_checking'");
     for (const row of interrupted) {

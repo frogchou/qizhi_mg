@@ -1,9 +1,16 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import type { Readable, Writable } from 'node:stream';
-import { boundedText, loadWritingCatalog, selected, toolDigest, type ToolResource } from './writing-resources.js';
+import { boundedText, loadWritingCatalog, selected, toolDigest } from './writing-resources.js';
 
 type JsonObject = Record<string, unknown>;
+export type McpEffect = 'read' | 'simulate' | 'external_write';
+export type StdioBinding = { name: string; command: string; args?: string[]; credentialFiles?: Record<string,string> };
+export type McpResult = { content: { type: 'text'; text: string }[]; structuredContent?: JsonObject; isError?: true };
+export type OpenMcpTool = {
+  inputSchema: JsonObject; outputSchema?: JsonObject;
+  call(input: JsonObject): Promise<McpResult>; close(): void;
+};
 const isObject = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);
 const frameLimit = 2 * 1024 * 1024;
 const version = '2025-06-18';
@@ -39,7 +46,7 @@ class Upstream {
     child.once('error', () => this.close());
     void this.receive().catch(() => this.close());
   }
-  static async connect(tool: Exclude<ToolResource, { builtin: string }>, cwd: string) {
+  static async connect(tool: StdioBinding, cwd: string) {
     const env: NodeJS.ProcessEnv = {};
     for (const key of ['PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot'])
       if (process.env[key]) env[key] = process.env[key];
@@ -77,7 +84,7 @@ class Upstream {
       send(this.child.stdin, { id, method, params });
     });
   }
-  async schema(tool: string) {
+  async definition(tool: string, effect: McpEffect) {
     const initialized = await this.request('initialize', { protocolVersion: version, capabilities: {}, clientInfo: { name: 'middleground-writer', version: '1' } });
     if (!isObject(initialized) || !isObject(initialized.capabilities) || !initialized.capabilities.tools) throw new Error('MCP tools unavailable');
     send(this.child.stdin, { method: 'notifications/initialized' });
@@ -87,8 +94,12 @@ class Upstream {
       if (!isObject(list) || !Array.isArray(list.tools)) break;
       const item = list.tools.find(item => isObject(item) && item.name === tool);
       if (item && isObject(item.inputSchema) && item.inputSchema.type === 'object') {
-        if (item.annotations?.destructiveHint === true || item.annotations?.readOnlyHint === false) throw new Error('Writing tool requires external effects');
-        return this.redact(item.inputSchema);
+        const readOnly = item.annotations?.readOnlyHint;
+        if (effect === 'external_write' ? readOnly === true : readOnly === false || item.annotations?.destructiveHint === true)
+          throw new Error('MCP tool effect differs from its installed binding');
+        const inputSchema = this.redact(item.inputSchema) as JsonObject;
+        const outputSchema = isObject(item.outputSchema) ? this.redact(item.outputSchema) as JsonObject : undefined;
+        return { inputSchema, ...(outputSchema && { outputSchema }) };
       }
       if (typeof list.nextCursor !== 'string' || !list.nextCursor) break;
       cursor = list.nextCursor;
@@ -108,18 +119,37 @@ class Upstream {
   }
 }
 
-function measure(input: JsonObject) {
+export function measure(input: JsonObject): McpResult {
   if (Object.keys(input).length !== 1 || typeof input.text !== 'string' || input.text.length > 250_000) throw new Error('Invalid text');
   const text = input.text.trim();
   const words = [...new Intl.Segmenter('zh-CN', { granularity: 'word' }).segment(text)].filter(token => token.isWordLike).length;
   const counts = { words, nonWhitespaceCharacters: [...text.replace(/\s/g, '')].length, paragraphs: text ? text.split(/\r?\n\s*\r?\n/).length : 0 };
   return { content: [{ type: 'text', text: JSON.stringify(counts) }] };
 }
+export const measureInputSchema = { type: 'object', required: ['text'], properties: { text: { type: 'string', maxLength: 250_000 } }, additionalProperties: false };
+
+/** Open just the installed tool. Credentials, sibling tools and server-initiated requests stay at this boundary. */
+export async function openNamedStdio(tool: StdioBinding, effect: McpEffect): Promise<OpenMcpTool> {
+  const upstream = await Upstream.connect(tool, tmpdir());
+  try {
+    const definition = await upstream.definition(tool.name, effect);
+    return { ...definition, close: () => upstream.close(), call: async input => {
+      const result = await upstream.request('tools/call', { name: tool.name, arguments: input });
+      if (!isObject(result) || !Array.isArray(result.content)) throw new Error('Invalid MCP result');
+      return upstream.redact({
+        content: result.content.filter(item => isObject(item) && item.type === 'text' && typeof item.text === 'string')
+          .map(item => ({ type: 'text', text: item.text })),
+        ...(isObject(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
+        ...(result.isError === true ? { isError: true } : {}),
+      }) as McpResult;
+    }};
+  } catch (error) { upstream.close(); throw error; }
+}
 export const exposedToolName = (id: string, index: number) => 't' + index + '_' + id.replace(/[^a-z0-9_]/g, '_');
 
 /** This is the only MCP server supplied to the scoped Codex invocation. */
 export async function serveWritingTools(bindings: Array<{ id: string; sha256: string }>) {
-  const upstreams: Upstream[] = [];
+  const upstreams: OpenMcpTool[] = [];
   const close = () => { for (const upstream of upstreams) upstream.close(); };
   process.once('SIGTERM', () => { close(); process.exit(0); });
   try {
@@ -128,22 +158,12 @@ export async function serveWritingTools(bindings: Array<{ id: string; sha256: st
       if (toolDigest(tool) !== bindings[index].sha256) throw new Error('MCP binding changed');
       const metadata = { name: exposedToolName(tool.id, index), description: tool.id + ' — ' + tool.description };
       if ('builtin' in tool) return {
-        definition: { ...metadata, inputSchema: { type: 'object', required: ['text'], properties: { text: { type: 'string', maxLength: 250_000 } }, additionalProperties: false } },
+        definition: { ...metadata, inputSchema: measureInputSchema },
         call: async (input: JsonObject) => measure(input),
       };
-      const upstream = await Upstream.connect(tool, tmpdir());
+      const upstream = await openNamedStdio(tool, 'read');
       upstreams.push(upstream);
-      const inputSchema = await upstream.schema(tool.name);
-      return { definition: { ...metadata, inputSchema }, call: async (input: JsonObject) => {
-        const result = await upstream.request('tools/call', { name: tool.name, arguments: input });
-        if (!isObject(result) || !Array.isArray(result.content)) throw new Error('Invalid MCP result');
-        // A writing tool can return text/structured data. Resource links, client instructions and transport metadata stay private.
-        return upstream.redact({
-          content: result.content.filter(item => isObject(item) && item.type === 'text' && typeof item.text === 'string').map(item => ({ type: 'text', text: item.text })),
-          ...(isObject(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
-          ...(result.isError === true ? { isError: true } : {}),
-        });
-      } };
+      return { definition: { ...metadata, inputSchema: upstream.inputSchema }, call: upstream.call };
     }));
     const tools = opened.map(item => {
       if (item.status === 'rejected') throw new Error('Required MCP tool unavailable');

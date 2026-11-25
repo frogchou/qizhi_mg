@@ -8,12 +8,13 @@ import type { AgentResult, InteractionCheckpoint, TaskEnvelope } from '../../../
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
 import { toTypeBoxSchema } from '../planning/capability-schema.js';
 import { maxCallDepth, maxTaskCalls } from './capability-scope.js';
+import { assemblyScopes } from '../assembly/scopes.js';
 import { TaskArtifactService } from './task-artifact.service.js';
 import type { TaskWorkspaceService } from './task-workspace.service.js';
 
 type Request = Extract<AgentResult,{status:'needs_capability'}>;
 type Context = {taskId:string; planId:string; nodeId:string; nodeKey:string; nodeWorkspace:string; revisionNumber:number; attemptId:string; leaseToken:string};
-type ReadyVersion = {agent_id:string; version:string; manifest:{inputSchema:unknown;capabilities:{name:string}[]}};
+type ReadyVersion = {agent_id:string; version:string; manifest:{inputSchema:unknown;capabilities:{name:string;effect?:string}[]}};
 const budgetExhausted = '本任务的动态调用次数已用完。';
 
 /** Runs under the task row lock. A request binds a reviewed version exactly once. */
@@ -21,6 +22,8 @@ type Grants = {delegated_capabilities:string[];authorized_capabilities:string[]|
 async function resolveRequest(manager: EntityManager, ctx: Context, scope: Grants, request: Request['request'], count: number) {
   if (count >= maxTaskCalls) return {denial:budgetExhausted};
   if (!scope.delegated_capabilities.includes(request.capability)) return {denial:'该能力超出本任务授权范围。'};
+  const scopes=await assemblyScopes(manager,ctx.nodeId);
+  if(scopes.some(s=>!s.config.capabilities.includes(request.capability))) return {denial:'该能力超出装配版本声明的委托范围。'};
   const ancestors = await manager.query<Array<{capability:string}>>(`WITH RECURSIVE ancestors AS (
     SELECT id,capability FROM task_nodes WHERE id=$1 UNION ALL
     SELECT n.id,n.capability FROM ancestors a JOIN task_capability_calls c ON c.child_node_id=a.id
@@ -32,6 +35,8 @@ async function resolveRequest(manager: EntityManager, ctx: Context, scope: Grant
     ORDER BY agent_id,approved_at DESC NULLS LAST,created_at DESC,id LIMIT 1 FOR SHARE`,
     [JSON.stringify([{name:request.capability,...(scope.authorized_capabilities===null?{effect:'read'}:{})}]),scope.capability_versions[request.capability]??null]);
   if (!version) return {denial:'请求的能力当前没有就绪版本。'};
+  if(scopes.some(s=>s.trial)&&version.manifest.capabilities.find(c=>c.name===request.capability)?.effect==='external_write')
+    return {denial:'试跑不能执行真实对外写入，请选用模拟能力。'};
   const filled = structuredClone(request.input);
   for (const file of request.files??[]) {
     if (!Object.hasOwn(request.input,file.target) || !Array.isArray(request.input[file.target]) || (request.input[file.target] as unknown[]).length) return {denial:'文件绑定需要指定空数组输入字段。'};
@@ -75,7 +80,7 @@ export async function recordCapabilityCall(db:DataSource, workspaces:TaskWorkspa
       throw new ConflictException('工单已停止或已转入新版本。');
     const [caller] = await manager.query(`SELECT v.id FROM task_nodes n JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
       WHERE n.id=$1 AND v.manifest->'protocolFeatures' ? 'capability_calls'`,[ctx.nodeId]);
-    if (!caller) throw new BadRequestException('该版本未声明支持能力调用和恢复。');
+    if (!caller && !(await assemblyScopes(manager,ctx.nodeId)).some(s=>s.trial&&s.current)) throw new BadRequestException('该版本未声明支持能力调用和恢复。');
     const [, claimed] = await manager.query(`UPDATE task_attempts SET state='yielded',result=$2::jsonb,result_received_at=now(),updated_at=now()
       WHERE id=$1 AND state='leased' AND lease_token=$3 AND lease_expires_at>now()`,[ctx.attemptId,JSON.stringify({...result,checkpoint}),ctx.leaseToken]);
     if (!claimed) {

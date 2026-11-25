@@ -15,31 +15,38 @@ export async function lockedIdentity(db: EntityManager, id: string) {
 }
 
 const unmetDependency = `
-  WITH plans AS (
-    SELECT t.id AS task_id,p.id AS plan_id,p.plan FROM tasks t JOIN task_plans p ON p.task_id=t.id
+  WITH live AS (
+    SELECT * FROM tasks WHERE state IN ('assembly_preparing','received','planning','planned','running','awaiting_user_input','awaiting_review','stopping')
+  ), plans AS (
+    SELECT t.id AS task_id,p.id AS plan_id,p.plan FROM live t JOIN task_plans p ON p.task_id=t.id
       AND p.version=coalesce(t.current_plan_version,(SELECT max(past.version) FROM task_plans past WHERE past.task_id=t.id))
-    WHERE t.state IN ('received','planning','planned','running','awaiting_user_input','awaiting_review','stopping')
   ), definitions AS (
     SELECT p.task_id,p.plan_id,d.definition FROM plans p CROSS JOIN LATERAL
       jsonb_array_elements(CASE WHEN jsonb_typeof(p.plan->'nodes')='array' THEN p.plan->'nodes' ELSE '[]'::jsonb END) d(definition)
     UNION ALL SELECT p.task_id,p.plan_id,r.supplement_node FROM plans p JOIN task_acceptance_rounds r ON r.task_id=p.task_id
       JOIN tasks t ON t.id=p.task_id AND r.revision_number=t.revision_number WHERE r.supplement_node IS NOT NULL
   ), quality AS (
-    SELECT p.plan_id,n.agent_id,n.node_key,n.depends_on FROM plans p JOIN task_nodes n ON n.plan_id=p.plan_id
+    SELECT p.plan_id,n.agent_id,n.agent_version,n.node_key,n.depends_on FROM plans p JOIN task_nodes n ON n.plan_id=p.plan_id
       WHERE n.capability='quality.define_and_verify' AND (n.state NOT IN ('completed','cancelled','failed')
         OR (n.output->>'status'='succeeded' AND (n.output#>'{output,passed}')='false'::jsonb))
-    UNION ALL SELECT d.plan_id,d.definition->>'agentId',d.definition->>'id',d.definition->'dependsOn' FROM definitions d
+    UNION ALL SELECT d.plan_id,d.definition->>'agentId',d.definition->>'agentVersion',d.definition->>'id',d.definition->'dependsOn' FROM definitions d
       WHERE d.definition->>'capability'='quality.define_and_verify' AND NOT EXISTS(
         SELECT 1 FROM task_nodes n WHERE n.plan_id=d.plan_id AND n.node_key=d.definition->>'id')
   ), bound AS (
-    SELECT p.task_id AS id FROM plans p JOIN task_nodes n ON n.plan_id=p.plan_id WHERE n.agent_id=$1 AND
+    SELECT live.id FROM live CROSS JOIN LATERAL jsonb_each_text(live.capability_versions) pin
+      JOIN agent_versions v ON v.id=pin.value WHERE v.agent_id=$1 AND ($2::text IS NULL OR v.version=$2)
+    UNION SELECT p.task_id FROM plans p JOIN task_nodes n ON n.plan_id=p.plan_id
+      WHERE n.agent_id=$1 AND ($2::text IS NULL OR n.agent_version=$2) AND
       (n.state NOT IN ('completed','cancelled','failed') OR
        (n.capability='presentation.create' AND EXISTS(SELECT 1 FROM quality q WHERE q.plan_id=n.plan_id AND q.depends_on ? n.node_key)))
-    UNION SELECT d.task_id FROM definitions d WHERE d.definition->>'agentId'=$1 AND NOT EXISTS(
+    UNION SELECT d.task_id FROM definitions d WHERE d.definition->>'agentId'=$1
+      AND ($2::text IS NULL OR d.definition->>'agentVersion'=$2) AND NOT EXISTS(
       SELECT 1 FROM task_nodes n WHERE n.plan_id=d.plan_id AND n.node_key=d.definition->>'id')
-    UNION SELECT p.task_id FROM plans p JOIN quality q ON q.plan_id=p.plan_id WHERE q.agent_id=$1
+    UNION SELECT p.task_id FROM plans p JOIN quality q ON q.plan_id=p.plan_id WHERE q.agent_id=$1 AND ($2::text IS NULL OR q.agent_version=$2)
+    UNION SELECT p.task_id FROM plans p JOIN task_capability_calls c ON c.plan_id=p.plan_id AND c.state='waiting'
+      JOIN task_nodes n ON n.id IN (c.parent_node_id,c.child_node_id) WHERE n.agent_id=$1 AND ($2::text IS NULL OR n.agent_version=$2)
     UNION SELECT p.task_id FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id
-      JOIN task_plans p ON p.id=n.plan_id WHERE j.state IN ('leased','stopping') AND n.agent_id=$1
+      JOIN task_plans p ON p.id=n.plan_id WHERE j.state IN ('leased','stopping') AND n.agent_id=$1 AND ($2::text IS NULL OR n.agent_version=$2)
   )
   SELECT id,count(*) OVER() AS total FROM bound ORDER BY id LIMIT 8`;
 
@@ -62,6 +69,46 @@ export async function registryAudit(db: EntityManager, actor: string, action: st
   ]);
 }
 
+async function assertUnused(manager:EntityManager,id:string,version?:string) {
+  const blockers=await manager.query<Array<{id:string;total:string}>>(unmetDependency,[id,version ?? null]);
+  if(!blockers.length)return;
+  const taskIds=blockers.map(row=>row.id);
+  throw new ConflictException({code:version?'agent_version_in_use':'agent_in_use',
+    message:`还有 ${blockers[0].total} 张工单依赖${version ? '该版本' : '该智能体'}：${taskIds.join('、')}`,taskIds,taskCount:Number(blockers[0].total)});
+}
+
+/** Keep the identity active. 'deleting' is a durable version fence and the restart queue for pending revocations. */
+export async function retireVersion(db:DataSource,nodes:NodeManagerClient,agentId:string,version:string,recovery=false) {
+  const key=agentId+'@'+version;
+  const begun=await db.transaction(async manager=>{
+    const identity=await lockedIdentity(manager,agentId);
+    const [row]=await manager.query<{status:string}[]>('SELECT status FROM agent_versions WHERE agent_id=$1 AND version=$2 FOR UPDATE',[agentId,version]);
+    if(!identity || !row)throw new NotFoundException('未找到该智能体版本。');
+    if(row.status==='deleted' || identity.lifecycle!=='active')return {status:row.status,finish:false};
+    if(row.status==='deleting')return {status:row.status,finish:true};
+    if(recovery)return {status:row.status,finish:false};
+    if(row.status==='self_checking' || row.status==='draining')
+      throw new ConflictException({code:'agent_version_busy',message:'该版本的自检或下线尚未结束。'});
+    await assertUnused(manager,agentId,version);
+    await manager.query("UPDATE agent_versions SET status='deleting' WHERE id=$1",[key]);
+    await registryAudit(manager,'admin','agent.version_delete_requested',{agentId,version});
+    return {status:'deleting',finish:true};
+  });
+  if(!begun.finish)return {agentId,version,status:begun.status};
+  return db.transaction(async manager=>{
+    const identity=await lockedIdentity(manager,agentId);
+    const [row]=await manager.query<{status:string}[]>('SELECT status FROM agent_versions WHERE id=$1 FOR UPDATE',[key]);
+    if(identity.lifecycle!=='active' || row.status!=='deleting')return {agentId,version,status:row.status};
+    try {
+      if(!nodes.revokeVersion)throw new Error();
+      await nodes.revokeVersion(agentId,version);
+    } catch {throw new ServiceUnavailableException({code:'agent_version_delete_incomplete',message:'节点尚未确认撤销该版本的启动资格，可重试删除。'});}
+    await manager.query("UPDATE agent_versions SET status='deleted' WHERE id=$1",[key]);
+    await registryAudit(manager,recovery?'system':'admin','agent.version_deleted',{agentId,version});
+    return {agentId,version,status:'deleted'};
+  });
+}
+
 /** The first transaction fences planning and discovery. Revocation is retryable across processes and restarts. */
 export async function retireAgent(
   db: DataSource,
@@ -80,16 +127,7 @@ export async function retireAgent(
     if (versions.some((row) => row.status === 'self_checking' || row.status === 'draining')) {
       throw new ConflictException({ code: 'agent_busy', message: '智能体的审核或下线正在进行，请完成后重试删除。' });
     }
-    const blockers = await manager.query<Array<{ id: string; total: string }>>(unmetDependency, [agentId]);
-    if (blockers.length) {
-      const taskIds = blockers.map((row) => row.id);
-      throw new ConflictException({
-        code: 'agent_in_use',
-        message: `还有 ${blockers[0].total} 张工单依赖该智能体：${taskIds.join('、')}`,
-        taskIds,
-        taskCount: Number(blockers[0].total),
-      });
-    }
+    await assertUnused(manager,agentId);
     const [, versionCount] = await manager.query(
       "UPDATE agent_versions SET status='deleting' WHERE agent_id=$1 AND status<>'deleted'",
       [agentId],

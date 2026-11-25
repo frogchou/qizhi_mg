@@ -23,7 +23,7 @@ const PlannerResponseSchema = Type.Object({
 
 type PlannerResponse = Static<typeof PlannerResponseSchema>;
 export type PlannerOutput = Omit<PlannerResponse, 'nodeReasons' | 'planJson'> & { nodeReasons: Record<string, string>; plan: TaskPlan };
-export type PlanningTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number; sha256: string; previousArtifact?:boolean };
+export type PlanningTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number; sha256: string; submissionPosition?:number | null; previousArtifact?:boolean };
 export type PlanningTask = { id: string; goal: string; acceptanceMode: string; inputs?: PlanningTaskInput[]; revisionNumber?:number; reviewContext?:unknown; delegatedCapabilities?:string[] };
 export type PlannerRepair = { reason: string };
 

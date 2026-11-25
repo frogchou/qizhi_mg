@@ -4,7 +4,7 @@ import type { NodeManagerClient } from './registry.service.js';
 export class HttpNodeManagerClient implements NodeManagerClient {
   public constructor(private readonly baseUrl: string, private readonly token: string, private readonly fetchImpl: typeof globalThis.fetch = globalThis.fetch) {}
 
-  public async requestSelfCheck(input: { agentId: string; version: string; packagePath: string }): Promise<void> {
+  public async requestSelfCheck(input: { agentId: string; version: string; packagePath: string; packageDigest?:string }): Promise<void> {
     const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/self-checks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-MG-Internal-Token': this.token },
@@ -13,7 +13,7 @@ export class HttpNodeManagerClient implements NodeManagerClient {
     if (!response.ok) throw new Error(`Node manager self-check request failed with HTTP ${response.status}.`);
   }
 
-  public async syncReadyVersion(input: { agentId: string; version: string; packagePath: string; entryCommand: string[] }): Promise<void> {
+  public async syncReadyVersion(input: { agentId: string; version: string; packagePath: string; entryCommand: string[]; packageDigest?:string }): Promise<void> {
     const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/catalog/ready-versions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-MG-Internal-Token': this.token }, body: JSON.stringify(input),
     });

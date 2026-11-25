@@ -5,8 +5,8 @@ import { Value } from '@sinclair/typebox/value';
 
 import { AgentManifestSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
 
-export type PackageRecord = { status: 'ready'; entryCommand: string[]; packagePath: string };
-export type ReadyPackageRecord = { agentId: string; version: string; packagePath: string; entryCommand: string[] };
+export type PackageRecord = { status: 'ready'; entryCommand: string[]; packagePath: string; packageDigest?:string };
+export type ReadyPackageRecord = { agentId: string; version: string; packagePath: string; entryCommand: string[]; packageDigest?:string };
 export type SelfCheckSpec = { agentId: string; version: string; packagePath: string; command: string[] };
 
 export interface PackageCatalog {
@@ -24,14 +24,14 @@ export class PackageCatalogService implements PackageCatalog {
   public async find(agentId: string, version: string): Promise<PackageRecord | undefined> { return this.records.get(`${agentId}@${version}`); }
   public async upsertReady(record: ReadyPackageRecord): Promise<void> {
     if (!record.entryCommand.length) throw new Error('Ready package command must not be empty.');
-    this.records.set(`${record.agentId}@${record.version}`, { status: 'ready', packagePath: record.packagePath, entryCommand: resolveCommand(record.packagePath, record.entryCommand) });
+    this.records.set(`${record.agentId}@${record.version}`, { status: 'ready', packagePath: record.packagePath, packageDigest:record.packageDigest, entryCommand: resolveCommand(record.packagePath, record.entryCommand) });
     await this.persist();
   }
 
   public async load(): Promise<void> {
     try {
       const records = JSON.parse(await readFile(this.statePath, 'utf8')) as ReadyPackageRecord[];
-      for (const record of records) this.records.set(`${record.agentId}@${record.version}`, { status: 'ready', packagePath: record.packagePath, entryCommand: record.entryCommand });
+      for (const record of records) this.records.set(`${record.agentId}@${record.version}`, { status: 'ready', packagePath: record.packagePath, packageDigest:record.packageDigest, entryCommand: record.entryCommand });
     } catch (error: unknown) {
       if (isMissing(error)) return;
       throw error;
@@ -64,7 +64,7 @@ export class PackageCatalogService implements PackageCatalog {
   private async persist(): Promise<void> {
     const records = [...this.records.entries()].map(([key, value]) => {
       const [agentId, version] = key.split('@', 2);
-      return { agentId, version, packagePath: value.packagePath, entryCommand: value.entryCommand };
+      return { agentId, version, packagePath: value.packagePath, packageDigest:value.packageDigest, entryCommand: value.entryCommand };
     });
     const write=async()=>{
       await mkdir(dirname(this.statePath), { recursive:true });

@@ -1,5 +1,10 @@
 import { DynamicModule, Module } from '@nestjs/common';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { AssemblyService } from './assembly/assembly.service.js';
+import { AssemblyController } from './assembly/assembly.controller.js';
+import { AssemblyResourcesService } from './assembly/resources.service.js';
+import { AssemblyResourcesController, AssemblyResourceBrokerController } from './assembly/resources.controller.js';
+import { AssemblyTrials } from './assembly/trials.js';
 import type { DataSource } from 'typeorm';
 
 import { CodexCliRunner, type CodexRunner } from '../../../packages/codex-runtime/src/index.js';
@@ -34,7 +39,7 @@ import { TASK_RUNTIME_CONFIG, TaskService, type TaskRuntimeConfig } from './task
 import { TasksController } from './tasks/tasks.controller.js';
 import { TaskInputsController } from './tasks/task-inputs.controller.js';
 
-export type AppModuleOptions = { dataSource: DataSource; adminTokenHash: string; nodeManager: NodeManagerClient; acceptanceRunner?: CodexRunner; taskRuntime?: TaskRuntimeConfig };
+export type AppModuleOptions = { dataSource: DataSource; adminTokenHash: string; nodeManager: NodeManagerClient; acceptanceRunner?: CodexRunner; assemblyRunner?:CodexRunner; taskRuntime?: TaskRuntimeConfig };
 const CODEX_RUNNER = Symbol('CODEX_RUNNER');
 
 @Module({})
@@ -42,9 +47,13 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
+      controllers: [AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
         FactoryService,
+        AssemblyResourcesService,
+        {provide:AssemblyService,useFactory:(db:DataSource,cfg:TaskRuntimeConfig,res:AssemblyResourcesService,registry:RegistryService,w:TaskWorkspaceService,i:TaskInputService,s:TaskSessionService,sch:TaskSchedulerService,a:TaskActivityService)=>
+          new AssemblyService(db,cfg,res,registry,new AssemblyTrials(db,w,i,s,sch,a,process.env.MG_ASSEMBLY_ROOT||join(dirname(cfg.workspaceRoot),'assembly')),options.assemblyRunner),
+          inject:[CONTROL_PLANE_DATA_SOURCE,TASK_RUNTIME_CONFIG,AssemblyResourcesService,RegistryService,TaskWorkspaceService,TaskInputService,TaskSessionService,TaskSchedulerService,TaskActivityService]},
         { provide: CONTROL_PLANE_DATA_SOURCE, useValue: options.dataSource },
         { provide: NODE_MANAGER_CLIENT, useValue: options.nodeManager },
         { provide: OperationalLogger, useFactory: () => new OperationalLogger(), inject: [] },
@@ -71,7 +80,7 @@ export class AppModule {
         { provide: TaskLivenessService, useFactory: (dataSource: DataSource, scheduler: TaskSchedulerService, sessions: TaskSessionService, activities: TaskActivityService, logger: OperationalLogger) => new TaskLivenessService(dataSource, scheduler, options.nodeManager as unknown as NodeManagerLauncher, sessions, activities, logger), inject: [CONTROL_PLANE_DATA_SOURCE, TaskSchedulerService, TaskSessionService, TaskActivityService, OperationalLogger] },
         InstanceEventsService,
         InstanceResultsService,
-        { provide: TaskService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, orchestration: TaskOrchestrationService, activities: TaskActivityService, artifacts: TaskArtifactService, scheduler: TaskSchedulerService, inputs: TaskInputService, interactions: TaskInteractionService) => new TaskService(dataSource, workspaces, sessions, orchestration, activities, artifacts, scheduler, inputs, interactions), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TaskOrchestrationService, TaskActivityService, TaskArtifactService, TaskSchedulerService, TaskInputService, TaskInteractionService] },
+        { provide: TaskService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, orchestration: TaskOrchestrationService, activities: TaskActivityService, artifacts: TaskArtifactService, scheduler: TaskSchedulerService, inputs: TaskInputService, interactions: TaskInteractionService,assembly:AssemblyService) => new TaskService(dataSource, workspaces, sessions, orchestration, activities, artifacts, scheduler, inputs, interactions,id=>assembly.stopTrialPreparation(id)), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TaskOrchestrationService, TaskActivityService, TaskArtifactService, TaskSchedulerService, TaskInputService, TaskInteractionService,AssemblyService] },
       ],
     };
   }

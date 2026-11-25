@@ -6,7 +6,7 @@ import { parseAuthorization } from './capability-scope.js';
 @Controller('/v1/tasks') @UseGuards(AdminAuthGuard)
 export class TasksController {
   public constructor(@Inject(TaskService) private readonly tasks: TaskService) {}
-  @Post() public create(@Body() body: { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown }) {
+  @Post() public create(@Body() body: { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown }) {
     if (!body || typeof body.goal !== 'string' || !body.goal.trim()) throw new BadRequestException('goal is required.');
     if (body.acceptanceMode !== undefined && !['platform_auto','human_review'].includes(body.acceptanceMode)) throw new BadRequestException('Unknown acceptanceMode.');
     if (body.sourceSystem !== undefined && !['api','console','qizhi_desktop'].includes(body.sourceSystem)) throw new BadRequestException('Unsupported intake channel.');

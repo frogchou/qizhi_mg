@@ -14,12 +14,13 @@ import { AgentRetirement1763308800000 } from './migrations/0009-agent-retirement
 import { TaskRevisions1763395200000 } from './migrations/0010-task-revisions';
 import { InputOrigin1763481600000 } from './migrations/0011-input-origin';
 import { CapabilityCalls1763568000000 } from './migrations/0012-capability-calls';
+import { AgentAssembly1763654400000 } from './migrations/0013-agent-assembly';
 
 export function createControlPlaneDataSource(databaseUrl: string): DataSource {
   return new DataSource({
     type: 'postgres',
     url: databaseUrl,
-    migrations: [InitialControlPlaneMigration, AgentOrchestrationMigration, TaskObservabilityMigration, TaskArtifactsAndReworkMigration, TaskInputsMigration, TaskInteractionsMigration, TaskAcceptance1763136000000, FactoryIntake1763222400000, AgentRetirement1763308800000, TaskRevisions1763395200000, InputOrigin1763481600000, CapabilityCalls1763568000000],
+    migrations: [InitialControlPlaneMigration, AgentOrchestrationMigration, TaskObservabilityMigration, TaskArtifactsAndReworkMigration, TaskInputsMigration, TaskInteractionsMigration, TaskAcceptance1763136000000, FactoryIntake1763222400000, AgentRetirement1763308800000, TaskRevisions1763395200000, InputOrigin1763481600000, CapabilityCalls1763568000000, AgentAssembly1763654400000],
     synchronize: false,
   });
 }

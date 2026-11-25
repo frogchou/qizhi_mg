@@ -1,5 +1,22 @@
 # 控制平面数据库设计
 
+## 智能体装配（迁移 0013）
+
+关系链为草稿 → 候选 → 一次或多次样例试跑 → 正式版本。试跑关联普通工单，复用原有附件、事件、尝试、制品、问答与验收表。装配表中的文件路径指向中台或节点本机目录，客户端通过授权接口取回文件。
+
+| 表 | 字段与约束 |
+| --- | --- |
+| `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 保存澄清记录。`base_release` 指向复制起点，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
+| `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
+| `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识，`created_at` 为封存时间。 |
+| `assembly_runs` | `id` 为试跑编号，`candidate_id/package_digest` 是被测快照，`task_id` 唯一引用执行工单。`request_key/fingerprint` 保护样例的重复提交，`assertions` 保存必需标记、期望比较结果和说明，`accepted/feedback` 保存装配者决定，`created_at` 为受理时间。 |
+| `assembly_releases` | `agent_id/version` 联合主键，`candidate_id` 唯一，`run_id` 指向对应的已认可试跑。`package_digest/package_path` 固定发布内容及唯一目录，`state` 区分登记中和已登记，`request_key/created_at` 记录提交。正式审批状态以 `agent_versions.status` 为准。 |
+| `assembly_resource_versions` | `kind/id/version` 联合主键。`label/description` 用于选材，`digest` 固定内容或工具绑定，`state` 为 active、unlisted、disabled。`definition` 保存类型相关内容及服务端适配信息，`created_at` 为登记时间。 |
+| `assembly_tool_receipts` | `task_id/caller_id/request_key` 联合主键，`fingerprint` 区分调用输入，`status` 记录执行状态，`receipt` 保存 real、simulated 或 unverified 等返回信息，`created_at` 记录调用时间。写入效果不确定时保留记录供人工核对。 |
+| `tasks.authorized_mcp_tools` | 工单显式授权的精确工具版本数组，既有记录及省略字段的工单默认为空。对外写入需要同时命中该数组和版本资源锁。 |
+
+字段级接口与执行步骤见[装配模块说明](../assembly/README.md)。
+
 ## 同单人工修订（迁移 0010）
 
 `tasks.goal` 保留首次需求，`effective_goal` 记录当前轮的累计要求，`revision_number` 从 0 开始。每次人工退回或补充在 `task_revisions` 新增不可变的反馈记录，保留操作类型、消息、上传 ID、冻结后的任务资料 ID、源验收轮次、上次交付摘要与制品引用、当轮目标和后续生成的计划版本。按工单与请求幂等键、按工单与修订序号分别唯一。
