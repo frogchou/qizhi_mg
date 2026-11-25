@@ -159,6 +159,8 @@ function health(attempt: Row | undefined, state: string, now: number, events: Ro
 }
 function codexLiveness(payload: Row): string {
   const parts: string[] = [];
+  if (payload.upstreamStatus==='rate_limited') parts.push('上游限流（HTTP 429），等待 Codex 重试');
+  else if (payload.upstreamStatus==='reconnecting') parts.push('正在重新连接上游服务');
   const elapsedMs = numberValue(payload.elapsedMs);
   if (elapsedMs !== undefined) parts.push(`已运行 ${humanDuration(elapsedMs)}`);
   const lastOutputAgeMs = numberValue(payload.lastOutputAgeMs);

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CodexCliRunner } from '../../packages/codex-runtime/src/index';
+import { CodexCliRunner, type CodexRuntimeStatus } from '../../packages/codex-runtime/src/index';
 
 const roots: string[] = [];
 
@@ -12,6 +12,23 @@ afterEach(async () => {
 });
 
 describe.runIf(process.platform === 'linux')('CodexCliRunner', () => {
+  it('reports rate limiting from a real CLI error record and clears it on model progress', async()=>{
+    const root=await mkdtemp(join(tmpdir(),'mg-codex-retry-'));
+    roots.push(root);
+    const fake=join(root,'codex');
+    await writeFile(fake,`#!/usr/bin/env node
+const fs=require('node:fs');
+const send=x=>console.log(JSON.stringify(x));
+send({type:'item.completed',item:{text:'An article mentions status: 429'}});
+send({type:'error',message:'Reconnecting... 2/5 (status: 429, private detail)'});
+send({type:'item.completed',item:{type:'agent_message'}});
+fs.writeFileSync(process.argv[process.argv.indexOf('--output-last-message')+1],'done');
+`,{mode:0o700});
+    const statuses:CodexRuntimeStatus[]=[];
+    await new CodexCliRunner({command:fake}).run({workspacePath:root,prompt:'test',onStatus:s=>{statuses.push(s);}});
+    expect(statuses.map(s=>s.upstreamStatus)).toEqual([undefined,'rate_limited',undefined]);
+    expect(JSON.stringify(statuses)).not.toContain('private detail');
+  });
   it('delivers a large attachment prompt in full via stdin', async () => {
     const root = await mkdtemp(join(tmpdir(), 'mg-large-prompt-'));
     roots.push(root);

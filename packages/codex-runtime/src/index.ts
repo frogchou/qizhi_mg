@@ -45,6 +45,7 @@ export type CodexRuntimeStatus = {
   elapsedMs: number;
   lastOutputAgeMs?: number;
   outputReceived: boolean;
+  upstreamStatus?: 'rate_limited' | 'reconnecting';
 };
 
 export type CodexRunInput = {
@@ -199,6 +200,7 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
     let stdout = '';
     let stderr = '';
     let lastOutputAt: number | undefined;
+    let upstreamStatus: CodexRuntimeStatus['upstreamStatus'];
     const appendBounded = (current: string, chunk: Buffer) => `${current}${chunk.toString()}`.slice(-128_000);
     const publishStatus = (state: CodexRuntimeStatus['state']) => {
       const now = Date.now();
@@ -207,6 +209,7 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
         elapsedMs: now - startedAt,
         ...(lastOutputAt === undefined ? {} : { lastOutputAgeMs: now - lastOutputAt }),
         outputReceived: lastOutputAt !== undefined,
+        ...(upstreamStatus ? {upstreamStatus} : {}),
       })).catch(() => undefined);
     };
     const publish = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
@@ -218,8 +221,8 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
     };
     child.stdout.on('data', (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); publish('stdout', chunk); });
     child.stderr.on('data', (chunk: Buffer) => { stderr = appendBounded(stderr, chunk); publish('stderr', chunk); });
-    if (onSearch) {
-      // JSONL records can span pipe chunks. Only expose actual search tool events.
+    if (onSearch || onStatus) {
+      // Only typed CLI events can announce a tool call or a provider retry.
       let pending = '';
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
         pending += chunk;
@@ -227,8 +230,15 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
         pending = (lines.pop() ?? '').slice(-64_000);
         for (const line of lines) {
           try {
-            const { type, item } = JSON.parse(line);
-            if (type === 'item.completed' && item?.type === 'web_search') {
+            const { type, item, message } = JSON.parse(line);
+            if (type === 'error' && typeof message === 'string') {
+              const warning = /(?:status|HTTP)\s*[:= ]?\s*429\b|rate.limit/i.test(message) ? 'rate_limited'
+                : /reconnect|retrying/i.test(message) ? 'reconnecting' : undefined;
+              if (warning && upstreamStatus!==warning) { upstreamStatus=warning; publishStatus('running'); }
+            } else if (upstreamStatus && (type==='item.completed' || type==='turn.completed')) {
+              upstreamStatus=undefined; publishStatus('running');
+            }
+            if (onSearch && type === 'item.completed' && item?.type === 'web_search') {
               onSearch(String(item.query || item.action?.query || '公开资料').slice(0, 200));
             }
           } catch { /* Other CLI records are not research events. */ }

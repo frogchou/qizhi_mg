@@ -61,4 +61,6 @@ curl -sS "$MG_BASE_URL/v1/tasks" \
 
 ## 开发验证
 
+在运行监控里，心跳给出实例存活时间和最近一次输出时间。Codex 的结构化错误事件报告 HTTP 429 或重连时，中台会显示上游限流或重新连接。新的模型工作结果会清除该等待标记。正文和知识片段中出现的状态码不会触发限流提示。
+
 全套测试使用独立 PostgreSQL 测试库。在测试机配置专用 `TEST_DATABASE_URL` 后运行 `pnpm test`。测试套件会重建测试库的结构。动态调用回归位于 `tests/control-plane/capability-delegation.e2e-spec.ts`。两个业务包的开发说明包含独立测试方法。[长文撰稿](../../agents/longform-writer-v1/README.md) · [文档模拟发布](../../agents/document-publisher-v1/README.md) · [数据库字段](../../apps/control-plane/src/database/README.md)

@@ -60,6 +60,8 @@ function eventMessage(type: AgentEvent['type'], payload: Record<string, unknown>
 
 function codexProgress(payload: Record<string, unknown>): string {
   const details: string[] = [];
+  if (payload.upstreamStatus==='rate_limited') details.push('，上游服务已限流（HTTP 429），正在等待 Codex 重试');
+  else if (payload.upstreamStatus==='reconnecting') details.push('，Codex 正在重新连接上游服务');
   if (typeof payload.elapsedMs === 'number' && Number.isFinite(payload.elapsedMs) && payload.elapsedMs >= 0) details.push(`，已运行 ${humanDuration(payload.elapsedMs)}`);
   if (typeof payload.lastOutputAgeMs === 'number' && Number.isFinite(payload.lastOutputAgeMs) && payload.lastOutputAgeMs >= 0) details.push(`，最近输出 ${humanDuration(payload.lastOutputAgeMs)}前`);
   else if (payload.outputReceived === false) details.push('，尚未收到输出');
