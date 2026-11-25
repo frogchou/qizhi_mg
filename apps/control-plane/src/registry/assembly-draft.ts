@@ -14,7 +14,7 @@ type Options = {
 };
 
 /** Drafts are sent back for editing. The draft operation never creates a package or contacts a tool. */
-export async function suggestAssembly(input: DraftInput, options: Options, runner: CodexRunner) {
+export async function suggestAssembly(input: DraftInput, options: Options, runner: CodexRunner, signal?:AbortSignal) {
   if (!input || !['create','upgrade'].includes(input.intent) || !Array.isArray(input.messages)
     || !input.messages.length || input.messages.length > 12 || input.messages.length % 2 === 0
     || input.messages.some((m, i) => !m || m.role !== (i % 2 ? 'assistant' : 'user') || typeof m.content !== 'string' || !m.content.trim() || m.content.length > 3000))
@@ -25,7 +25,7 @@ export async function suggestAssembly(input: DraftInput, options: Options, runne
   try {
     const { agents: _agents, ...catalog } = options;
     const answer = await runner.run({
-      workspacePath: workspace, researchMode: 'synthesis', resources: { packageRoot: __dirname }, timeoutMs: 90_000,
+      workspacePath: workspace, researchMode: 'synthesis', resources: { packageRoot: __dirname }, signal,
       outputSchemaPath: join(__dirname, 'assembly-draft.schema.json'),
       prompt: [
         '你帮助管理员组装工厂托管的写作智能体。只起草申请，不执行工具或发布。所选 Skills 和 MCP 是运行所需资源，业务能力只代表可申请的偏好。仅可使用目录中的准确 ID。按需求选择，不要默认全选。',
@@ -51,6 +51,7 @@ export async function suggestAssembly(input: DraftInput, options: Options, runne
     if (base && (draft.agentId !== base.agentId || !newer(draft.version, base.version))) throw new Error();
     return { kind: 'draft' as const, draft };
   } catch {
+    signal?.throwIfAborted();
     throw new BadGatewayException('未能生成有效的配置草案，可重新描述需求或直接填写下方表单。');
   } finally {
     await rm(workspace, { recursive: true, force: true });

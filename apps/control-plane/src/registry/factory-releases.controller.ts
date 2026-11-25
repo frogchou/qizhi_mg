@@ -10,8 +10,10 @@ import {
   Optional,
   Param,
   Post,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AdminAuthGuard } from '../config/auth.guard.js';
@@ -46,8 +48,12 @@ export class FactoryReleaseController {
   }
 
   @Post('assembly-drafts') @HttpCode(200)
-  async draft(@Body() input: DraftInput) {
-    return suggestAssembly(input, await this.assemblyOptions(), this.draftRunner);
+  async draft(@Body() input: DraftInput, @Res({passthrough:true}) reply?:FastifyReply) {
+    const cancellation=new AbortController();
+    const disconnected=()=>cancellation.abort();
+    reply?.raw.once('close',disconnected);
+    try { return await suggestAssembly(input,await this.assemblyOptions(),this.draftRunner,cancellation.signal); }
+    finally { reply?.raw.removeListener('close',disconnected); }
   }
 
   @Get('assembly-options')

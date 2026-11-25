@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 import { parse } from 'yaml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FactoryReleaseController } from '../../apps/control-plane/src/registry/factory-releases.controller.js';
@@ -56,6 +57,20 @@ describe('factory writing assembly',()=>{
     ]) await expect(controller.register({...release,...overrides} as never)).rejects.toThrow();
     expect(versions).toEqual([]);
   });
+  it('stops the real runner signal when the requesting client leaves and removes the disconnect listener',async()=>{
+    const raw=new EventEmitter();
+    let entered!:()=>void;
+    const running=new Promise<void>(resolve=>{entered=resolve;});
+    run.mockImplementationOnce(async ({signal,timeoutMs})=>{
+      expect(timeoutMs).toBeUndefined();entered();
+      await new Promise<void>((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+    });
+    const draft=controller.draft({intent:'create',messages:[{role:'user',content:'起草写作配置'}]}, {raw} as never);
+    await running;raw.emit('close');
+    await expect(draft).rejects.toMatchObject({name:'AbortError'});
+    expect(raw.listenerCount('close')).toBe(0);
+  });
+
   it('asks a clarification and returns an editable catalog-limited draft without publishing it',async()=>{
     const user={role:'user' as const,content:'要一个新编辑'}; const reply={role:'assistant' as const,content:'面向哪类读者？'};
     run.mockResolvedValueOnce({lastMessage:JSON.stringify({kind:'clarification',question:reply.content})})

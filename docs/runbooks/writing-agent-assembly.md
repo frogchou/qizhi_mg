@@ -14,6 +14,8 @@
 
 ## 服务端资源目录
 
+生成草案时可点击「停止生成草案」，已输入的对话仍可编辑。关闭组装页也会中止这次 Codex 调用。正常运行的模型可以继续工作直到返回草案或补充问题。
+
 默认提供 `editorial` 和 `writing.measure_text`。前者来自 `agents/longform-writer-v1/skills/editorial/SKILL.md`。需要扩展资源时，由部署人员在平台安装目录的 `.secrets/writing-resources.json` 建立目录文件。该位置已由版本控制忽略。也可用绝对路径环境变量 `MG_WRITING_RESOURCE_CATALOG` 覆盖位置。控制面、节点自检服务和执行实例均须能读取同一目录及其引用的文件。使用默认位置可避免为临时 systemd 单元额外设置变量。
 
 ```json

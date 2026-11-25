@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import './agent-assembly.css';
 
 type Group = 'skills' | 'mcpTools' | 'preferredCapabilities';
@@ -44,6 +44,8 @@ export function AgentAssembly({ api, onPublished }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [description, setDescription] = useState('');
   const [drafting, setDrafting] = useState(false);
+  const draftRequest = useRef<AbortController|undefined>(undefined);
+  useEffect(() => () => { draftRequest.current?.abort(); }, []);
 
   useEffect(() => {
     let active = true;
@@ -67,18 +69,22 @@ export function AgentAssembly({ api, onPublished }: Props) {
     if (!description.trim() || busy || drafting) return;
     const chat: ChatMessage[] = [...messages, { role: 'user', content: description.trim() }];
     const recent = chat.length > 11 ? [chat[0], ...chat.slice(-10)] : chat;
+    const controller = new AbortController();
+    draftRequest.current = controller;
     setDrafting(true); setError(''); setNotice('');
     try {
       const answer = await api<{kind:'clarification';question:string} | {kind:'draft';draft:Draft}>('/v1/factory/assembly-drafts', {
-        method:'POST', body:JSON.stringify({intent, ...(intent === 'upgrade' ? {agentId:draft.agentId} : {}), messages:recent}),
+        method:'POST', signal:controller.signal, body:JSON.stringify({intent, ...(intent === 'upgrade' ? {agentId:draft.agentId} : {}), messages:recent}),
       });
       if (answer.kind === 'clarification') setMessages([...recent, {role:'assistant',content:answer.question}]);
       else {
         setDraft(answer.draft); setMessages([]); setNotice('配置草案已填入表单，请核对职责和所选资源后提交审核。');
       }
       setDescription('');
-    } catch (cause) { setError(message(cause)); }
-    finally { setDrafting(false); }
+    } catch (cause) {
+      if (controller.signal.aborted) setNotice('已停止生成，需求内容已保留。');
+      else setError(message(cause));
+    } finally { draftRequest.current=undefined; setDrafting(false); }
   }
   function change(field: Exclude<keyof Draft, 'resources'>, value: string) {
     setDraft(current => ({ ...current, [field]: value }));
@@ -107,6 +113,7 @@ export function AgentAssembly({ api, onPublished }: Props) {
   return <section className="agent-assembly" aria-labelledby="assembly-heading">
     <header><h1 id="assembly-heading">组装写作智能体</h1><p>定义写作职责，选择该版本需要的技能、工具和业务能力。</p></header>
     {notice && <p className="assembly-notice" role="status">{notice}</p>}
+    {drafting && <button type="button" className="text-button" onClick={()=>draftRequest.current?.abort()}>停止生成草案</button>}
     {error && <p className="assembly-error" role="alert">{error} {!options && <button type="button" className="text-button" onClick={() => setReload(value => value + 1)}>重新加载</button>}</p>}
     {!options ? !error && <p role="status">正在读取工厂资源…</p> : <form onSubmit={submit}>
       <fieldset disabled={busy || drafting} className="assembly-main-fields">
