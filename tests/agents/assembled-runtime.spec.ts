@@ -64,7 +64,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await rm(root, {recursive:true,force:true});
 });
-function build(draft = config, answer = fixture, resources:AssemblyResources = {skills:[],mcpTools:[]}) {
+function build(draft = config, answer:unknown = fixture, resources:AssemblyResources = {skills:[],mcpTools:[]}) {
   return generateCandidate({config:draft,resources,packagePath,workspacePath,runner:inertRunner(answer)});
 }
 function envelope(extra: Partial<TaskEnvelope> = {}): TaskEnvelope {
@@ -124,6 +124,100 @@ it('requires a meaningful predeclared required assertion before creating a packa
   await expect(build(config,{...fixture,cases:fixture.cases.map(test=>({...test,required:false}))})).rejects.toThrow();
   await expect(readFile(join(packagePath,'seal.json'))).rejects.toThrow();
 });
+it('rejects an object declaration contradicted by a protected array expectation before sealing',async()=>{
+  const baseline={...fixture.cases[0],name:'坐标范围',expect:[{path:'/output/bounds',operator:'equals',valueJson:'[[0.6,0,1,1]]'}]};
+  const answer={...fixture,resultFields:[{name:'bounds',type:'object',description:'归一化坐标范围'}]};
+  await expect(generateCandidate({config,packagePath,workspacePath,resources:{skills:[],mcpTools:[]},
+    runner:inertRunner(answer),regressionCases:JSON.stringify([baseline])}))
+    .rejects.toThrow(/坐标范围.*\/output\/bounds.*对象.*数组/);
+  await expect(readFile(join(packagePath,'seal.json'))).rejects.toMatchObject({code:'ENOENT'});
+});
+it('rejects a fixed input that cannot enter the program under its declared schema',async()=>{
+  const answer={...fixture,inputFields:[{name:'batches',type:'object',description:'批次'}],
+    cases:[{...fixture.cases[0],inputJson:'{"brief":"比较","batches":[{}]}'}]};
+  await expect(build(config,answer)).rejects.toThrow(/有库存差异.*\/batches.*对象.*数组/);
+  await expect(readFile(join(packagePath,'seal.json'))).rejects.toMatchObject({code:'ENOENT'});
+});
+it('seals nested item and object declarations and checks the same bounds in assertions, trials and ordinary tasks',async()=>{
+  const box={type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}};
+  const row={type:'object',properties:{'box/范围~':box},required:['box/范围~'],additionalProperties:false};
+  const rows={type:'array',items:row};
+  const rowsField={name:'rows',description:'各批次的归一化范围',schemaJson:JSON.stringify(rows)};
+  const given=[{'box/范围~':[0.6,0,1,1]}];
+  const input={brief:'复制范围',rows:given};
+  const fixed={name:'保留坐标精度',required:true,inputJson:JSON.stringify(input),files:[],replies:[],expect:[
+    {path:'/output/rows',operator:'equals',valueJson:JSON.stringify(given)},
+    {path:'/output/rows',operator:'contains',valueJson:JSON.stringify(given[0])},
+    {path:'/output/rows/0/box~1范围~0/0',operator:'equals',valueJson:'0.6'},
+    {path:'/output/rows/0/box~1范围~0/length',operator:'equals',valueJson:'4'},
+  ]};
+  const answer={source:'export function run(job){return {kind:"finish",output:{rows:job.input.rows}}}',
+    inputFields:[rowsField],resultFields:[rowsField],cases:[fixed]};
+  const responses=[{...answer,resultFields:[{name:'rows',type:'object',description:'待修正的声明'}]},answer];
+  const {packageDigest}=await generateCandidate({config,packagePath,workspacePath,resources:{skills:[],mcpTools:[]},runner:{async run(input){
+    if (responses.length===1) expect(input.prompt).toMatch(/保留坐标精度.*\/output\/rows.*对象.*数组/);
+    return {lastMessage:JSON.stringify(responses.shift())};
+  }}});
+  expect(responses).toHaveLength(0);
+  for (const name of ['input','result']) {
+    const schema=JSON.parse(await readFile(join(packagePath,'schemas',name+'.schema.json'),'utf8'));
+    expect(schema.properties.rows).toEqual({...rows,description:rowsField.description});
+  }
+  const opts={packagePath,expectedDigest:packageDigest,workspacePath,envelope:envelope({input})};
+  const correct:IsolatedTurn=async({job})=>({kind:'finish',output:{rows:job.input.rows}});
+  const engine=process.env.MG_ASSEMBLY_TEST_DOCKER==='1'?{}:{isolated:correct};
+  await expect(runAssertions({...opts,...engine})).resolves.toMatchObject([{passed:true}]);
+  await expect(runEnvelope({...opts,...engine,trial:false})).resolves.toMatchObject({status:'succeeded',output:{rows:given}});
+  for (const [invalid,path] of [
+    [[{'box/范围~':[0,0,1.5,1]}],'/rows/0/box~1范围~0/2'],
+    [[{'box/范围~':[0,1]}],'/rows/0/box~1范围~0'],
+    [[{'box/范围~':[0,0,1,1,1]}],'/rows/0/box~1范围~0'],
+    [[{}],'/rows/0/box~1范围~0'],
+    [[{...given[0],extra:1}],'/rows/0/extra'],
+  ] as const) {
+    const isolated:IsolatedTurn=async()=>({kind:'finish',output:{rows:invalid}});
+    const [report]=await runAssertions({...opts,isolated});
+    expect(report.passed).toBe(false);
+    expect(report.message).toContain(path);
+    expect(report.message).toMatch(/预期.*实际/);
+    for (const trial of [false,true]) await expect(runEnvelope({...opts,trial,isolated})).rejects.toThrow(report.message);
+  }
+});
+it.each([
+  ['数组元素断言',{path:'/output/items',operator:'contains',valueJson:'12'},/\/output\/items.*字符串.*数/],
+  ['数组下标断言',{path:'/output/items/first',operator:'equals',valueJson:'"x"'},/\/output\/items\/first.*下标/],
+  ['标量子字段断言',{path:'/output/items/0/id',operator:'equals',valueJson:'"x"'},/\/output\/items\/0\/id.*字符串/],
+] as const)('rejects an impossible %s at generation',async(name,check,reason)=>{
+  const answer={...fixture,resultFields:[{name:'items',type:'strings',description:'标签列表'}],
+    cases:[{...fixture.cases[0],name,expect:[check]}]};
+  await expect(build(config,answer)).rejects.toThrow(reason);
+});
+it('requires a declaration for a named output checked by a new fixed case',async()=>{
+  const fixed={...fixture.cases[0],expect:[{path:'/output/items/0',operator:'equals',valueJson:'"货号"'}]};
+  await expect(build(config,{...fixture,resultFields:[],cases:[fixed]})).rejects.toThrow(/\/output\/items\/0.*resultFields/);
+});
+it('checks values inside explicitly open objects at execution and accepts substrings shorter than the whole field',async()=>{
+  const fixed={...fixture.cases[0],expect:[
+    {path:'/output/库存~1项/batch',operator:'equals',valueJson:'12'},
+    {path:'/output/库存~1项/title',operator:'contains',valueJson:'"HQ"'},
+  ]};
+  const field={name:'库存/项',description:'含可选批次数据的记录',schemaJson:JSON.stringify({
+    type:'object',properties:{title:{type:'string',minLength:6}},required:['title'],additionalProperties:true,
+  })};
+  const sealed=await build(config,{...fixture,resultFields:[field],cases:[fixed]});
+  const opts={packagePath,expectedDigest:sealed.packageDigest,workspacePath};
+  const report=(batch:number)=>runAssertions({...opts,isolated:async()=>({kind:'finish',output:{'库存/项':{title:'Stock-HQ',batch}}})});
+  await expect(report(12)).resolves.toMatchObject([{passed:true}]);
+  await expect(report(13)).resolves.toMatchObject([{passed:false,message:expect.stringContaining('/output/库存~1项/batch')}]);
+});
+it.each([
+  [{type:'array',items:{type:'number',multipleOf:2}},/multipleOf/],
+  [{type:'object',properties:{},required:['missing']},/missing/],
+  [{type:'array',minItems:4,maxItems:3,items:{type:'number'}},/minItems|maxItems/],
+] as const)('reports unsupported or inconsistent field declarations instead of dropping constraints',async(schema,reason)=>{
+  const answer={...fixture,inputFields:[{name:'values',description:'数值集合',schemaJson:JSON.stringify(schema)}]};
+  await expect(build(config,answer)).rejects.toThrow(reason);
+});
 it('suggests only resources in the supplied factory catalog and returns exact resource versions', async () => {
   const proposed={...config,skills:['stock-rules','invented'],datasetIds:['d1','other'],capabilities:['stock.lookup','unknown']};
   const result=await proposeConfig({description:'核对',workspacePath,config:{},messages:[],
@@ -140,12 +234,14 @@ it('rejects mismatched Skill contents and non-immutable runtime image references
 it('supplies bounded historical code, cases, failures and human feedback to a new generation',async()=>{
   const oldSource='export function previousRule(){}';
   const oldCases='[{"name":"盘点日边界","required":true}]';
+  const inputSchema=JSON.stringify({type:'object',properties:{historicalUpload:{type:'array',items:{type:'string'}}}});
+  const resultSchema=JSON.stringify({type:'object',properties:{historicalBounds:{type:'object',additionalProperties:true}}});
   let received='';
   const runner={async run(input:CodexRunInput) {received=input.prompt;return {lastMessage:JSON.stringify(fixture)};}};
   await generateCandidate({config,workspacePath,packagePath,resources:{skills:[],mcpTools:[]},runner,
-    previous:{source:oldSource,cases:oldCases,assertions:[{name:'少算一件',passed:false}],findings:[{id:'日期跨天',status:'missing'}],
+    previous:{source:oldSource,cases:oldCases,inputSchema,resultSchema,assertions:[{name:'少算一件',passed:false}],findings:[{id:'日期跨天',status:'missing'}],
       feedback:'保留跨月场景'+'X'.repeat(200_000)+'unbounded-tail'}});
-  for (const text of [oldSource,'盘点日边界','少算一件','日期跨天','保留跨月场景']) expect(received).toContain(text);
+  for (const text of [oldSource,'盘点日边界',JSON.stringify(inputSchema),JSON.stringify(resultSchema),'少算一件','日期跨天','保留跨月场景']) expect(received).toContain(text);
   expect(received).not.toContain('unbounded-tail');
 });
 it('inherits passed required cases by name, preserves exact input bytes and expectations, and admits complementary checks',async()=>{
@@ -314,8 +410,15 @@ it('enforces selected resources and the task capability grant before issuing req
 it('enforces the published input and output field types in the normal runtime',async()=>{
   const {packageDigest}=await build();
   const opts={packagePath,expectedDigest:packageDigest,trial:false,isolated:async()=>({kind:'finish',output:{delta:'two'}})};
-  await expect(runEnvelope({...opts,envelope:envelope({input:{brief:3}})})).rejects.toThrow(/brief/);
-  await expect(runEnvelope({...opts,envelope:envelope()})).rejects.toThrow(/delta/);
+  await expect(runEnvelope({...opts,envelope:envelope({input:{brief:3}})})).rejects.toThrow(/\/brief.*字符串.*数/);
+  await expect(runEnvelope({...opts,envelope:envelope()})).rejects.toThrow(/\/delta.*数.*字符串/);
+});
+it('identifies an invalid finish output at the SDK boundary in a fixed case and an ordinary task',async()=>{
+  const {packageDigest}=await build();
+  const options={packagePath,expectedDigest:packageDigest,workspacePath,isolated:async()=>({kind:'finish',output:[]})};
+  const [report]=await runAssertions(options);
+  expect(report).toMatchObject({passed:false,message:expect.stringMatching(/\/output.*对象.*数组/)});
+  await expect(runEnvelope({...options,envelope:envelope(),trial:false})).rejects.toThrow(report.message);
 });
 it('retains verified child artifacts across a subsequent human clarification',async()=>{
   const cap='inventory.lookup';

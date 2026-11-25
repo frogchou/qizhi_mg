@@ -4,7 +4,7 @@ import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import { FactoryChanges, formatCursor, parseCursor } from './factory-changes.js';
 import { localAssetCounts, overview, overviewFacts } from './factory-overview.js';
-import { agents, deliveries, monitor, quality, runtimeInventory, runtimeJobs, sources, tasks } from './factory-projections.js';
+import { agents, deliveries, monitor, productionLineInstances, quality, runtimeInventory, runtimeJobs, sources, tasks } from './factory-projections.js';
 import { FactoryDatasets, FactoryResourceSampler } from './factory-resources.js';
 import { integer, page, type FactoryQuery } from './factory-query.js';
 
@@ -42,6 +42,7 @@ export class FactoryService {
 
   async runtimes(query: FactoryQuery) {
     const paging = page(query);
+    if (query.area === 'line') return this.db.transaction('REPEATABLE READ', db => productionLineInstances(db,paging));
     const { jobs, inventory } = await this.db.transaction('REPEATABLE READ', async db => ({
       jobs: await runtimeJobs(db,query,paging), inventory: await runtimeInventory(db),
     }));

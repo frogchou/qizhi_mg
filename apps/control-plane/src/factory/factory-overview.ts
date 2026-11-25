@@ -1,6 +1,6 @@
 import type { EntityManager } from 'typeorm';
 import { activity, activityColumns, type ActivityRow } from './factory-changes.js';
-import { activeAttempt, activelyManaged, currentPlan, sourceRegistry } from './factory-projections.js';
+import { activeAttempt, activelyManaged, currentLineAttempt, currentPlan, lineAttemptsFrom, sourceRegistry } from './factory-projections.js';
 import { qualityTotals } from './factory-quality.js';
 import type { FactoryDatasets } from './factory-resources.js';
 
@@ -26,7 +26,8 @@ export async function overviewFacts(db: EntityManager) {
   const versions = await counts(db,`SELECT count(DISTINCT agent_id) AS agents,count(*) FILTER (WHERE status='ready') AS "readyVersions",
     count(*) FILTER (WHERE status='pending_review') AS "pendingReviewVersions",count(*) FILTER (WHERE status='offline') AS "offlineVersions",
     count(DISTINCT manifest->>'runtime') FILTER (WHERE status='ready') AS "readyRuntimes" FROM agent_versions WHERE status<>'deleted'`);
-  const line = await counts(db,`SELECT count(*) AS "runningNodes",count(DISTINCT n.agent_id) AS "runningAgents",
+  const line = await counts(db,`SELECT (SELECT count(*) ${lineAttemptsFrom} WHERE ${currentLineAttempt}) AS "runningInstances",
+    count(*) AS "runningNodes",count(DISTINCT n.agent_id) AS "runningAgents",
     count(DISTINCT t.id) AS "activeTasks",count(*) FILTER (WHERE n.capability='knowledge.retrieve') AS "retrievingNodes"
     FROM task_nodes n JOIN task_plans p ON n.plan_id=p.id JOIN tasks t ON p.task_id=t.id
     WHERE ${currentPlan} AND n.state='running' AND t.state IN ('planned','running','awaiting_user_input','stopping')`);
@@ -56,7 +57,7 @@ export function overview(facts: Awaited<ReturnType<typeof overviewFacts>>, conne
       accepted: task.accepted, awaitingUserInput: task.awaitingUserInput, awaitingReview: task.awaitingReview, stopping: task.stopping,
       planningFailed: task.planningFailed, plans: extra.plans,
       readyVersions: versions.readyVersions, pendingReviewVersions: versions.pendingReviewVersions, offlineVersions: versions.offlineVersions }),
-    line: area(line.runningNodes, `${line.runningNodes} 个节点正在执行`, { ...line, agents: versions.agents,
+    line: area(line.runningInstances, `${line.runningInstances} 个执行实例`, { ...line, agents: versions.agents,
       readyVersions: versions.readyVersions, pendingReviewVersions: versions.pendingReviewVersions }),
     quality: area(quality.pendingReview, `${quality.pendingReview} 张待人工验收，${quality.checking} 张正在核验`, quality),
     assets: { ...area(assets.inputs + assets.artifacts, `${assets.inputs} 份任务资料，${assets.artifacts} 份归档制品`,

@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
-import { Value } from '@sinclair/typebox/value';
+import { checkContract } from '../../../../packages/assembled-agent/src/business-contracts.js';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -43,7 +43,11 @@ export class AssemblyTrials {
     if(previous) return previous;
     const files=await sourceFiles(candidate.package_path,candidate.package_digest);
     const inputSchema=JSON.parse(files.find(f=>f.path==='schemas/input.schema.json')!.content);
-    if(!Value.Check(toTypeBoxSchema(inputSchema),{...input,brief:goal,referenceMaterials:[]})) throw new BadRequestException('样例参数与候选的输入约定不匹配。');
+    try {
+      checkContract(toTypeBoxSchema(inputSchema),{...input,brief:goal,referenceMaterials:[]},'测试输入');
+    } catch(error) {
+      throw new BadRequestException(error instanceof Error?error.message:'测试输入与当前智能体的字段约定不符。');
+    }
     const config:DraftConfig=candidate.config;
     const {grants,versions}=await authorizeIntake(this.db,{authorizedCapabilities:config.capabilities});
     const runId=randomUUID(),taskId=randomUUID();
@@ -65,7 +69,7 @@ export class AssemblyTrials {
         return {id:runId,taskId};
       });
       keep=result.taskId===taskId;
-      if(keep) await this.activities.append({taskId,kind:'trial_received',state:'assembly_preparing',source:'control_plane',message:'已建立试跑工单，准备冻结样例附件并执行候选的自动用例。',detail:{candidateId}});
+      if(keep) await this.activities.append({taskId,kind:'trial_received',state:'assembly_preparing',source:'control_plane',message:'已建立测试工单，正在保存样例附件并检查智能体的固定用例。',detail:{candidateId}});
       return {...result,state:'assembly_preparing'};
     } finally {if(!keep) await this.workspaces.removeTaskWorkspace(taskId);}
   }
@@ -86,8 +90,8 @@ export class AssemblyTrials {
       const [saved]=await manager.query('SELECT id FROM task_plans WHERE task_id=$1',[taskId]);
       if(saved) return;
       const files=await freeze();
-      const summary={intent:'assembly_trial',summary:'按指定的候选快照和样例运行装配智能体。',deliverables:c.config.criteria,assumptions:[],risks:[]};
-      const plan={version:'v1',revisionNumber:0,planner:summary,nodeReasons:{candidate:'使用本次封存的业务代码与本工单的样例资料执行试跑。'},nodes:[
+      const summary={intent:'assembly_trial',summary:'使用选定的生成记录和样例测试智能体。',deliverables:c.config.criteria,assumptions:[],risks:[]};
+      const plan={version:'v1',revisionNumber:0,planner:summary,nodeReasons:{candidate:'使用本次生成的代码和工单样例测试智能体。'},nodes:[
         {id:'candidate',type:'agent_call',capability:trialCapability,agentId:trialAgent,agentVersion:trialVersion,dependsOn:[],
           input:{...input,brief:goal,referenceMaterials:[]},taskInputBindings:files.map(f=>({inputId:f.id,target:'referenceMaterials',format:'task_input_paths'})),workspace:{mode:'isolated'}},
         {id:'end',type:'end',dependsOn:['candidate']}]};
@@ -97,16 +101,26 @@ export class AssemblyTrials {
     });
     const [run]=await this.db.query('SELECT t.state,r.assertions FROM assembly_runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=$1',[op.id]);
     if(run.state==='assembly_preparing') {
-      if(!run.assertions.length) {
-        await progress('正在隔离环境逐项运行候选固定用例。');
-        const assertions=await runAssertions({packagePath:c.package_path,expectedDigest:c.package_digest,workspacePath:join(this.assemblyRoot,'tests',op.id),signal,onProgress:progress});
+      let assertions: Awaited<ReturnType<typeof runAssertions>> = run.assertions;
+      if(!assertions.length) {
+        await progress('正在逐项运行智能体的固定测试。');
+        assertions=await runAssertions({packagePath:c.package_path,expectedDigest:c.package_digest,workspacePath:join(this.assemblyRoot,'tests',op.id),signal,onProgress:progress});
         signal.throwIfAborted();
         await this.db.query('UPDATE assembly_runs SET assertions=$2::jsonb WHERE id=$1',[op.id,JSON.stringify(assertions)]);
-        await this.activities.append({taskId,kind:'trial_assertions',state:'assembly_preparing',source:'control_plane',message:'自动用例执行完毕，正在启动用户样例。',detail:{assertions}});
+        await this.activities.append({taskId,kind:'trial_assertions',state:'assembly_preparing',source:'control_plane',message:'固定测试已完成，可查看各项检查结果。',detail:{assertions}});
+      }
+      const requiredChecks=assertions.filter(check=>check.required);
+      const failures=requiredChecks.filter(check=>!check.passed);
+      if(!requiredChecks.length || failures.length) {
+        const reason=failures.length
+          ? failures.slice(0,3).map(check=>check.name+'（'+check.message+'）').join('、')
+          : '没有可验证的必需测试';
+        throw new Error('实际样例未启动。请修正智能体并重新生成。固定测试未通过：'+reason);
       }
       signal.throwIfAborted();
-      await this.db.query("UPDATE tasks SET state='planned',updated_at=now() WHERE id=$1 AND state='assembly_preparing'",[taskId]);
-      await this.sessions.append(taskId,{kind:'trial_dispatch',message:'候选包已核验，交由节点管理服务执行。',detail:{candidateId}});
+      const [,advanced]=await this.db.query("UPDATE tasks SET state='planned',updated_at=now() WHERE id=$1 AND state='assembly_preparing'",[taskId]);
+      if(!advanced) return;
+      await this.sessions.append(taskId,{kind:'trial_dispatch',message:'代码与固定测试已核验，开始执行用户样例。',detail:{candidateId}});
     }
     await this.scheduler.advance(taskId);
   }

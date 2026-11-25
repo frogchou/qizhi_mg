@@ -8,6 +8,13 @@ import { buildTaskDelivery } from '../tasks/delivery-content.js';
 // Tasks created before plan version tracking can still have a persisted latest plan.
 export const currentPlan = `p.version=coalesce(t.current_plan_version,(SELECT max(past.version) FROM task_plans past WHERE past.task_id=t.id))`;
 export const activelyManaged = "t.state IN ('received','planning','planned','running','awaiting_user_input','awaiting_review','stopping')";
+// Only an attempt belonging to the current plan and node can still own the work.
+export const lineAttemptsFrom = `FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id
+  JOIN task_plans p ON p.id=n.plan_id JOIN tasks t ON t.id=p.task_id`;
+export const currentLineAttempt = `${currentPlan} AND t.state IN ('planned','running','awaiting_user_input','stopping')
+  AND n.state IN ('running','stopping') AND j.result_received_at IS NULL
+  AND ((j.state='leased' AND j.lease_expires_at>now()) OR j.state='stopping')
+  AND NOT EXISTS(SELECT 1 FROM task_attempts newer WHERE newer.task_node_id=n.id AND newer.attempt_number>j.attempt_number)`;
 
 export const sourceRegistry = [
   { id: 'qizhi_desktop', displayName: '栖知桌面', status: 'available' },
@@ -69,8 +76,8 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
   const from = `FROM agent_versions v JOIN agents a ON a.id=v.agent_id
     LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
     LEFT JOIN assembly_candidates candidate ON candidate.id=rel.candidate_id CROSS JOIN LATERAL (
-    SELECT count(*)::integer FROM task_nodes n JOIN task_attempts j ON j.task_node_id=n.id
-    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND j.state='leased'
+    SELECT count(*)::integer ${lineAttemptsFrom}
+    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND ${currentLineAttempt}
   ) working`;
   // Reviewable declaration fields only. Launch commands, schema internals and absolute package paths stay server-side.
   return readPage(db, `v.id,v.agent_id AS "agentId",coalesce(v.manifest->>'displayName',a.display_name) AS "displayName",
@@ -111,6 +118,24 @@ export async function monitor(db: EntityManager, query: FactoryQuery, paging: Pa
 export const activeAttempt = "j.state IN ('leased','stopping')";
 export const attemptsFrom = `FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id JOIN task_plans p ON p.id=n.plan_id
   JOIN tasks t ON t.id=p.task_id LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version`;
+
+export function productionLineInstances(db: EntityManager, paging: Page) {
+  const conditions = new Conditions();
+  conditions.terms.push(currentLineAttempt);
+  const from = `${lineAttemptsFrom}
+    LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
+    LEFT JOIN agents a ON a.id=n.agent_id
+    LEFT JOIN assembly_runs r ON r.task_id=t.id AND n.agent_id='mg-assembly-trial' AND n.node_key='candidate'
+    LEFT JOIN assembly_candidates candidate ON candidate.id=r.candidate_id`;
+  return readPage(db, `j.id,j.instance_id AS "instanceId",t.id AS "taskId",t.goal,n.node_key AS "nodeKey",
+    coalesce(candidate.config->>'capability',n.capability) AS capability,
+    coalesce(candidate.config->>'agentId',n.agent_id) AS "agentId",
+    coalesce(candidate.config->>'version',n.agent_version) AS "agentVersion",
+    coalesce(candidate.config->>'displayName',v.manifest->>'displayName',a.display_name,n.agent_id) AS "displayName",
+    candidate.id IS NOT NULL AS "testRun",j.state,j.attempt_number AS "attemptNumber",
+    j.last_heartbeat_at AS "lastHeartbeatAt",j.created_at AS "createdAt",j.updated_at AS "updatedAt"`,
+  from,'j.created_at DESC,j.id DESC',conditions,paging);
+}
 
 export type RuntimeRow = {
   id: string; instanceId: string; taskId: string; goal: string; nodeKey: string; agentId: string; agentVersion: string;

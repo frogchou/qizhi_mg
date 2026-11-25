@@ -3,18 +3,15 @@ import { Value } from '@sinclair/typebox/value';
 import type { Action, Job, Reply } from './sdk.js';
 import { hash, fileName } from './files.js';
 import { Generated, object, type Example, type GeneratedAgency, type IsolatedTurn, type AssertionReport, type Progress } from './types.js';
-import { checkContract, executableSnapshot } from './package.js';
+import { executableSnapshot } from './package.js';
+import { checkContract, pointerParts } from './business-contracts.js';
 import { dockerTurn } from './isolation.js';
 import { checkedAction, selectedResources } from './turn.js';
 import { capabilityParameters } from './capability-contracts.js';
 
-function pointer(path:string) {
-  if (!path.startsWith('/') || /~(?![01])/.test(path) || path.length>300) throw new Error('自动断言路径必须是 JSON Pointer。');
-  return path.slice(1).split('/').map(p=>p.replaceAll('~1','/').replaceAll('~0','~'));
-}
 function valueAt(action:Action,path:string) {
   let value:unknown = action;
-  for (const part of pointer(path)) {
+  for (const part of pointerParts(path)) {
     if (value===null || typeof value!=='object' || !Object.hasOwn(value,part)) return undefined;
     value=(value as Record<string,unknown>)[part];
   }
@@ -48,17 +45,10 @@ export function validateExamples(generated:GeneratedAgency) {
   const examples=generated.cases;
   if (!examples.some(t=>t.required) || new Set(examples.map(t=>t.name)).size!==examples.length)
     throw new Error('自动用例必须包含必需项，并使用不同名称。');
-  for (const list of [generated.inputFields,generated.resultFields]) {
-    if (new Set(list.map(f=>f.name)).size!==list.length || list.some(f=>['constructor','prototype','__proto__'].includes(f.name)))
-      throw new Error('业务 Schema 字段重复或无效。');
-  }
   for (const test of examples) {
-    const input=JSON.parse(test.inputJson);
-    if (!object(input) || typeof input.brief!=='string' || !input.brief.trim()) throw new Error('自动用例必须带有用户委托 brief。');
     const names=test.files.map(file=>fileName(file.name));
     if (new Set(names).size!==names.length) throw new Error('同一用例中的样例文件名重复。');
     for (const reply of test.replies) fixtureReply(reply.kind,JSON.parse(reply.valueJson));
-    for (const check of test.expect) { pointer(check.path); JSON.parse(check.valueJson); }
     if (test.required && !test.expect.some(check=>/^\/(?:output\/|artifacts\/|question(?:\/|$)|title(?:\/|$)|message(?:\/|$)|capability$|input\/|prompt$|id$|files\/)/.test(check.path)))
       throw new Error('必需用例至少需要一项实际交付内容、输入或交互断言。');
   }
@@ -116,8 +106,8 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
   let action:Action;
   for (let turn=0;;turn++) {
     signal?.throwIfAborted();
-    action = checkedAction(await isolated({image:snapshot.image,code:snapshot.code,job,signal}));
-    if (action.kind==='finish') checkContract(snapshot.resultSchema,action.output,'业务输出');
+    const decision=await isolated({image:snapshot.image,code:snapshot.code,job,signal});
+    action=checkedAction(decision,snapshot.resultSchema);
     if (action.kind==='capability') {
       const requested=action.capability;
       if (resources.catalog.some(entry=>entry.capability===requested)) capabilityParameters(action,resources);

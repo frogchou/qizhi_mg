@@ -7,7 +7,8 @@ import { capabilityParameters } from './capability-contracts.js';
 import { atomicWrite, boundedJson, canonicalDirectory, checkpointBudget, contentBytes, encoded, fileBudget, hash, localPath, readRegular } from './files.js';
 import { scopedModel, skillContext } from './generator.js';
 import { dockerTurn } from './isolation.js';
-import { checkContract, executableSnapshot } from './package.js';
+import { executableSnapshot } from './package.js';
+import { checkContract } from './business-contracts.js';
 import type { Action, FileData, Job, Reply } from './sdk.js';
 import { checkedAction, selectedResources } from './turn.js';
 import { object, type IsolatedTurn, type ResourceBroker, type ResourceReceipt } from './types.js';
@@ -141,11 +142,11 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
     trace.steps++;
     await input.onEvent?.('progress',{stage:'assembly_turn',step:trace.steps,trial:input.trial,datasetIds:resources.datasetIds,stageLabel:'执行业务步骤'});
     boundedJson(job,24*1024*1024,'隔离任务输入');
-    const action=checkedAction(await (input.isolated??dockerTurn)({image:snapshot.image,code:snapshot.code,job,signal:input.signal}));
+    const decision=await (input.isolated??dockerTurn)({image:snapshot.image,code:snapshot.code,job,signal:input.signal});
     input.signal?.throwIfAborted();
+    const action=checkedAction(decision,snapshot.resultSchema);
     if (action.kind==='fail') return {...identity,status:'failed',output:{message:action.message},risks:[...new Set([...trace.risks,action.message])],evidence:trace.evidence,artifacts:[]};
     if (action.kind==='finish') {
-      checkContract(snapshot.resultSchema,action.output,'业务输出');
       const artifacts=[];
       for (const file of action.artifacts??[]) {
         const bytes=contentBytes(file);

@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | intake | 接收工单总数 | `tasks` 全部、`received` 仍处于接收态、`channels` 三个已实现的提交入口。来源数为 `api,console,qizhiDesktop,unknown` |
 | control | 在办工单 `activeTasks` | 在办包括 `received,planning,planned,running,awaiting_user_input,awaiting_review,stopping`。按阶段返回 `received,planning,planned,running,awaitingUserInput,awaitingReview,stopping`，另计已验收交付 `accepted`、规划失败 `planningFailed`、计划版本数 `plans`。`readyVersions,pendingReviewVersions,offlineVersions` 来自注册表 |
-| line | 当前计划正在执行的节点 | `agents` 已注册的不同智能体、`runningAgents` 正在执行的不同智能体、`runningNodes,activeTasks,retrievingNodes,readyVersions,pendingReviewVersions` |
+| line | 当前仍在执行或停止中的实例数 `runningInstances` | `agents` 已注册的不同智能体、`runningAgents` 正在执行的不同智能体、`runningNodes,activeTasks,retrievingNodes,readyVersions,pendingReviewVersions` |
 | quality | 等待人工决定的工单 | `pendingReview,checking,supplement,rework,accepted,assessed` 按每张工单当前阶段计数。`failed` 是有未满足要求或明确失败质检报告的工单，`automaticPassed` 要求存在通过证据且由平台自动验收 |
 | assets | 已冻结的任务资料与归档制品数之和 | `inputs,artifacts,sessions,configuredDatasets`。sessions 指有独立工作目录记录的工单数；文件系统中的对话条数不参与该指标。成功读取目录后提供 `connectedDatasets` |
 | runtime | 仍持有租约或正在停止的尝试 | `active,attempts,readyRuntimes,planning`。planning 是规划中的工单数 |
@@ -28,6 +28,8 @@
 | delivery | 已验收工单数 | `accepted,withArtifacts,artifacts`。文件统计包含该组工单中保留的历次归档制品 |
 
 ## 抽屉数据
+
+桌面生产线包含「正在运行」「已上线」「待审核」三页。「正在运行」读取 `GET /runtimes?area=line&state=active`，返回普通分页及每个活动实例关联的工单、版本、最近心跳和启动时间。只取当前计划中仍在执行的节点各自最近的一次有效租约，以及正在停止的实例。有并行工作的工单暂时等待用户答复时，仍显示它真正运行的其他节点。智能体测试显示被测试版本的名称和 `testRun=true`，不会把测试执行器登记为上线版本。其他两页分别读取 `GET /agents?status=ready`、`GET /agents?status=pending_review`。智能体登记、审核和版本管理位于栖知左侧「智能体装配」。
 
 | 路径 | 返回的对象 | 可选筛选 |
 | --- | --- | --- |

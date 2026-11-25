@@ -112,7 +112,7 @@ export class AssemblyService {
           WHERE (c.draft_id=$1 OR c.id=(SELECT candidate_id FROM assembly_releases WHERE agent_id=$2 AND version=$3))
           AND c.config->>'agentId'=$4 AND c.config->>'capability'=$5 AND c.config->'criteria' <@ $6::jsonb
           AND EXISTS(SELECT 1 FROM assembly_runs r WHERE r.candidate_id=c.id AND
-            r.assertions @> '[{"required":true,"passed":true}]' AND NOT r.assertions @> '[{"required":true,"passed":false}]')
+            r.assertions @> '[{"required":true,"passed":true}]')
           ORDER BY c.created_at DESC LIMIT 1`,[id,draft.baseRelease?.agentId??null,draft.baseRelease?.version??null,draft.config.agentId,draft.config.capability,JSON.stringify(draft.config.criteria)]);
       }
       return enqueue(m,id,expected,kind,key,payload,{config:draft.config,description:draft.description,messages,...(prior?{priorCandidateId:prior.id,priorRunId:prior.run_id}: {}),...(regression?{regressionCandidateId:regression.id}:{})});
@@ -126,7 +126,7 @@ export class AssemblyService {
     await this.jobs.stop(opId);return (await this.db.query('SELECT id,state FROM assembly_operations WHERE id=$1',[opId]))[0];
   }
   async stopTrialPreparation(taskId:string){
-    const [rows]=await this.db.query("UPDATE assembly_operations SET state='cancelled',message='用户已停止试跑',updated_at=now() WHERE kind='trial' AND snapshot->>'taskId'=$1 AND state IN ('queued','running') RETURNING id",[taskId]);
+    const [rows]=await this.db.query("UPDATE assembly_operations SET state='cancelled',message='用户已停止测试。',updated_at=now() WHERE kind='trial' AND snapshot->>'taskId'=$1 AND state IN ('queued','running') RETURNING id",[taskId]);
     await Promise.all(rows.map((r:{id:string})=>this.jobs.stop(r.id)));
   }
   async trial(id:string,raw:unknown){const result=await this.trials.create(id,raw);this.jobs.kick();return result;}
@@ -181,6 +181,7 @@ export class AssemblyService {
           FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
           WHERE p.task_id=$1 AND n.node_key<>'candidate' AND n.output IS NOT NULL ORDER BY n.created_at LIMIT 24`,[r.taskId]):[];
         previous={source:files.find(f=>f.path==='src/business.ts')!.content,cases:files.find(f=>f.path==='tests/cases.json')!.content,
+          inputSchema:files.find(f=>f.path==='schemas/input.schema.json')!.content,resultSchema:files.find(f=>f.path==='schemas/result.schema.json')!.content,
           assertions:r?.assertions??[],findings:{review:r?.findings??[],failedNodes,childReturns,receipts:r?.receipts??[]},feedback:r?.feedback??''};
       }
       let regressionCases;
@@ -199,7 +200,7 @@ export class AssemblyService {
       if(locked.state!=='running') return;
       await m.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
         VALUES($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8) ON CONFLICT(id) DO NOTHING`,[op.id,op.draft_id,op.revision,JSON.stringify(config),packagePath,sealed.packageDigest,JSON.stringify(resources),sealed.buildEnvironment]);
-      await m.query("UPDATE assembly_operations SET state='completed',message='已封存候选源码、资源及用例。',updated_at=now() WHERE id=$1",[op.id]);
+      await m.query("UPDATE assembly_operations SET state='completed',message='智能体已生成，代码、资源和测试用例已保存。',updated_at=now() WHERE id=$1",[op.id]);
     });
   }
   async source(draft:string,id:string) {

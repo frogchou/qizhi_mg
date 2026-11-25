@@ -29,8 +29,11 @@ export const ResourceLock = Type.Object({
   mcpTools:Type.Array(ToolPin,{maxItems:32}),
 },obj);
 export type AssemblyResources = Static<typeof ResourceLock>;
-const field = Type.Object({name:Type.String({pattern:'^[A-Za-z][A-Za-z0-9_]{0,63}$'}),
-  type:Type.Union(['string','integer','number','boolean','object','strings'].map(v=>Type.Literal(v))),description:text(500)},obj);
+const fieldHeader = {name:text(64),description:text(500)};
+const field = Type.Union([
+  Type.Object({type:Type.Union(['string','integer','number','boolean','object','strings'].map(v=>Type.Literal(v))),...fieldHeader},obj),
+  Type.Object({schemaJson:text(16_000),...fieldHeader},obj),
+]);
 const testFile = Type.Object({name:text(180),content:Type.String({maxLength:64_000})},obj);
 const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
 const assertion = Type.Object({path:text(300),operator:Type.Union([Type.Literal('equals'),Type.Literal('contains')]),valueJson:text(64_000)},obj);
@@ -43,7 +46,7 @@ export type Example = Static<typeof testCase>;
 export type IsolatedTurn = (request:{image:string;code:string;job:Job;signal?:AbortSignal})=>Promise<unknown>;
 export type Progress = (message:string)=>void | Promise<void>;
 export type AssertionReport = {name:string;required:boolean;passed:boolean;message:string};
-export type PreviousCandidate = {source:string;cases:string;assertions:unknown;findings:unknown;feedback:string};
+export type PreviousCandidate = {source:string;cases:string;inputSchema?:string;resultSchema?:string;assertions:unknown;findings:unknown;feedback:string};
 export type ResourceReceipt = {resource:string;provider?:string;effect:'read'|'simulate'|'external_write';mode:'real'|'simulated'|'unverified';result?:unknown;reason?:string};
 export type ResourceBroker = {
   check():Promise<void>;

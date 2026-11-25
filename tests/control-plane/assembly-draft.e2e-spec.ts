@@ -59,4 +59,28 @@ describe('durable operator assembly drafts',()=>{
     const [record]=await db.query('SELECT state FROM assembly_operations WHERE id=$1',[op.id]);
     expect(record.state).toBe('cancelled');
   });
+
+  it.runIf(process.env.MG_ASSEMBLY_TEST_DOCKER==='1')('keeps failed required checks and never dispatches the user sample',async()=>{
+    const config={agentId:'example-price',version:'1.0.0',capability:'example.price',displayName:'样例计价',description:'计算单项费用',
+      workflow:'根据给定资料计算答复',criteria:['费用以整数交付'],skills:[],mcpTools:[],capabilities:[],datasetIds:[]};
+    const draft=(await post(B,{description:'计算费用',config})).json();
+    runner.mockResolvedValue({lastMessage:JSON.stringify({
+      source:"export function run(){return {kind:'finish',output:{price:2}};}",
+      inputFields:[],resultFields:[{name:'price',type:'integer',description:'费用'}],
+      cases:[{name:'低费用',required:true,inputJson:'{"brief":"低费用"}',files:[],replies:[],expect:[{path:'/output/price',operator:'equals',valueJson:'2'}]},
+        {name:'费用应为五',required:true,inputJson:'{"brief":"计算费用"}',files:[],replies:[],expect:[{path:'/output/price',operator:'equals',valueJson:'5'}]}],
+    })});
+    const operation=(await post(B+'/'+draft.id+'/generate',{revision:draft.revision,requestId:'make-test'})).json();
+    await vi.waitFor(async()=>expect((await db.query('SELECT state FROM assembly_operations WHERE id=$1',[operation.id]))[0]?.state).toBe('completed'),{timeout:10000});
+    const run=(await post(B+'/'+draft.id+'/runs',{candidateId:operation.id,goal:'实际用户样例',inputIds:[],requestId:'run-test'})).json();
+    await vi.waitFor(async()=>expect((await db.query('SELECT state FROM assembly_operations WHERE id=$1',[run.id]))[0]?.state).toMatch(/^(completed|failed)$/),{timeout:15000});
+    const [saved]=await db.query('SELECT t.state,r.assertions FROM assembly_runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=$1',[run.id]);
+    expect(saved.assertions).toEqual([expect.objectContaining({name:'低费用',passed:true}),expect.objectContaining({name:'费用应为五',required:true,passed:false})]);
+    expect(await db.query('SELECT kind,message FROM task_activity_events WHERE task_id=$1 AND kind=$2',[run.taskId,'assembly_trial_failed']))
+      .toEqual([expect.objectContaining({message:expect.stringContaining('费用应为五')})]);
+    expect(saved.state).toBe('failed');
+    expect(await db.query('SELECT j.id FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1',[run.taskId])).toEqual([]);
+    const repair=(await post(B+'/'+draft.id+'/generate',{revision:draft.revision,requestId:'repair-test'})).json();
+    expect((await db.query('SELECT snapshot FROM assembly_operations WHERE id=$1',[repair.id]))[0].snapshot.regressionCandidateId).toBe(operation.id);
+  },30000);
 });

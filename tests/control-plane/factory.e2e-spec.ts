@@ -119,4 +119,34 @@ describe('authenticated factory projections', () => {
       expect((await get('changes?after=' + audit.cursor)).items).toEqual([]);
     } finally { if (writer.isTransactionActive) await writer.rollbackTransaction(); await writer.release(); }
   });
+
+  it('shows one live attempt per current node, including a test version that has never been published', async () => {
+    await db.query(`INSERT INTO task_plans(id,task_id,version,plan,state) VALUES ('superseded','t-5',2,'{}','compiled')`);
+    await db.query(`UPDATE tasks SET state='awaiting_user_input' WHERE id='t-5'`);
+    await db.query(`INSERT INTO task_nodes(id,plan_id,node_key,state,agent_id,agent_version,capability) VALUES
+      ('paused','plan','paused','awaiting_user_input','retriever','1.0.0','knowledge.retrieve'),
+      ('expired','plan','expired','running','retriever','1.0.0','knowledge.retrieve'),
+      ('historical','superseded','prior','running','retriever','1.0.0','knowledge.retrieve'),
+      ('test-node','plan','candidate','running','mg-assembly-trial','1.0.0','platform.assembly.trial')`);
+    await db.query(`INSERT INTO task_attempts(id,task_node_id,instance_id,attempt_number,lease_token,lease_expires_at,state)
+      SELECT id||'-attempt',id,id||'-instance',1,'test',now()+
+        CASE WHEN id='expired' THEN interval '-5 minutes' ELSE interval '5 minutes' END,'leased'
+      FROM task_nodes WHERE id IN ('paused','expired','historical','test-node')`);
+    await db.query(`INSERT INTO task_attempts(id,task_node_id,instance_id,attempt_number,lease_token,lease_expires_at,state)
+      VALUES ('retry','node','new-instance',2,'test',now()+interval '5 minutes','leased')`);
+    await db.query(`INSERT INTO assembly_drafts(id,description,config) VALUES ('draw-draft','插画','{}');
+      INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
+      VALUES ('draw-build','draw-draft',1,'{"agentId":"draw","displayName":"山水绘制","version":"1.2.0","capability":"art.draw"}','/test/fixture','test-digest','{}','test');
+      INSERT INTO assembly_runs(id,candidate_id,task_id,package_digest,request_key,fingerprint)
+      VALUES ('draw-test','draw-build','t-5','test-digest','sample','test')`);
+    const line = await get('runtimes?area=line&state=active');
+    expect(line.total).toBe(2);
+    expect(line.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({instanceId:'new-instance',displayName:'检索',agentVersion:'1.0.0',testRun:false}),
+      expect.objectContaining({instanceId:'test-node-instance',taskId:'t-5',displayName:'山水绘制',agentId:'draw',agentVersion:'1.2.0',testRun:true}),
+    ]));
+    expect(await get('agents?status=working')).toMatchObject({total:1,items:[{agentId:'retriever',runningCount:1}]});
+    expect((await get('overview')).areas.line.metrics.runningInstances).toBe(2);
+    expect(await get('runtimes?area=line&state=active&offset=5')).toMatchObject({total:2,items:[]});
+  });
 });

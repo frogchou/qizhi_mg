@@ -17,6 +17,26 @@ afterAll(async () => { await dataSource.destroy(); });
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
 describe('TaskArtifactService', () => {
+  it('downloads both new and earlier archived PNG images using their checked file type', async () => {
+    const { nodeWorkspace, service } = await environment();
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA2QAAAAASUVORK5CYII=', 'base64');
+    await writeFile(join(nodeWorkspace, 'illustration.PNG'), png);
+    const [file] = await service.archiveVerifiedArtifacts({
+      taskId: 'task-artifact', taskNodeId: 'node-artifact', taskAttemptId: 'attempt-one', nodeWorkspace,
+      artifacts: [{ path: 'illustration.PNG', sha256: createHash('sha256').update(png).digest('hex') }],
+    });
+    expect(file.mediaType).toBe('image/png');
+    await dataSource.query("UPDATE task_artifacts SET media_type='application/octet-stream' WHERE id=$1", [file.id]);
+    const old = await service.openForDownload('task-artifact', file.id);
+    expect(old.mediaType).toBe('image/png');
+    expect(old.content).toEqual(png);
+    await writeFile(join(nodeWorkspace, 'wrong.png'), 'plain text');
+    const [other] = await service.archiveVerifiedArtifacts({
+      taskId: 'task-artifact', taskNodeId: 'node-artifact', taskAttemptId: 'attempt-two', nodeWorkspace,
+      artifacts: [{ path: 'wrong.png', sha256: sha256('plain text') }],
+    });
+    expect(other.mediaType).toBe('application/octet-stream');
+  });
   it('keeps each verified artifact revision immutable when a node produces a replacement', async () => {
     const { root, workspace, nodeWorkspace, service } = await environment();
     const report = join(nodeWorkspace, 'report.txt');

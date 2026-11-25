@@ -1,8 +1,8 @@
-import { Type } from '@sinclair/typebox';
-import { Value } from '@sinclair/typebox/value';
+import { Type, type TSchema } from '@sinclair/typebox';
 import type { Action, Job } from './sdk.js';
 import { artifactBudget, boundedJson, checkpointBudget, contentBytes, fileName } from './files.js';
-import type { AssemblyResources } from './types.js';
+import { object, type AssemblyResources } from './types.js';
+import { checkContract } from './business-contracts.js';
 
 const obj={additionalProperties:false};
 const data=Type.Record(Type.String(),Type.Unknown());
@@ -19,12 +19,16 @@ const ActionSchema=Type.Union([
   Type.Object({kind:Type.Literal('capability'),capability:text(160),reason:text(1_000),input:data,state,
     files:Type.Optional(Type.Array(Type.Object({...fields,target:Type.String({pattern:'^[A-Za-z][A-Za-z0-9_.-]{0,159}$'})},obj),{minItems:1,maxItems:8}))},obj),
 ]);
-export function checkedAction(value:unknown):Action {
-  if (!Value.Check(ActionSchema,value)) throw new Error('候选业务决定不符合装配 SDK：'+(Value.Errors(ActionSchema,value).First()?.path || '/'));
+export function checkedAction(value:unknown,resultSchema:TSchema):Action {
+  const decision=object(value)?ActionSchema.anyOf.find(schema=>schema.properties.kind.const===value.kind):undefined;
+  checkContract(decision??ActionSchema,value,'候选业务决定');
   const action=value as Action;
   if ('input' in action) boundedJson(action.input,256*1024,'调用参数');
   if ('state' in action) boundedJson(action.state??null,checkpointBudget/2,'业务检查点');
-  if ('output' in action) boundedJson(action.output,512*1024,'结构化结果');
+  if (action.kind==='finish') {
+    boundedJson(action.output,512*1024,'结构化结果');
+    checkContract(resultSchema,action.output,'业务输出');
+  }
   const files=action.kind==='finish' ? action.artifacts??[] : action.kind==='capability' ? action.files??[] : [];
   let size=0;
   const unique=new Set<string>();

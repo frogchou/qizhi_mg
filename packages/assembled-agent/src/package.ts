@@ -1,5 +1,4 @@
 import { Value } from '@sinclair/typebox/value';
-import type { TSchema } from '@sinclair/typebox';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -10,11 +9,13 @@ import { AgentManifestSchema, type AgentManifest } from '../../agent-protocol/sr
 import { toTypeBoxSchema } from '../../../apps/control-plane/src/planning/capability-schema.js';
 import { skillBundleDigest } from '../../codex-runtime/src/assembly-resources-skill.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
+import { candidateContracts } from './business-contracts.js';
 import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
 import { containerProgram, pinnedImage } from './isolation.js';
 import { Config, ResourceLock, type AssemblyConfig, type AssemblyResources, type GeneratedAgency } from './types.js';
 
+export { checkContract } from './business-contracts.js';
 export const sdkText = readFileSync(join(__dirname,'sdk.d.ts'),'utf8');
 const compilerDigest = hash(readFileSync(require.resolve('typescript')));
 const files = ['agent.yaml','assembly.json','build.json','dist/business.mjs','resources.lock.json','schemas/input.schema.json',
@@ -102,15 +103,8 @@ export function compile(source:string) {
 export function trustedCommand() {
   return [resolve(__dirname,'../../../node_modules/.bin/tsx'),resolve(__dirname,'main.ts')];
 }
-function property(field:GeneratedAgency['inputFields'][number]) {
-  return field.type==='strings' ? {type:'array',items:{type:'string'},description:field.description}
-    : {type:field.type,description:field.description,...(field.type==='object'?{additionalProperties:true}:{})};
-}
-function fields(list:GeneratedAgency['inputFields']) {
-  return Object.fromEntries(list.map(f=>[f.name,property(f)]));
-}
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
-  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[]) {
+  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated)) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
@@ -118,11 +112,7 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
     capabilities:[{name:config.capability,description:config.description.slice(0,2_000),effect:'compose'}],
     resources:{skills:config.skills,mcpTools:config.mcpTools,preferredCapabilities:config.capabilities}};
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
-  const inputSchema = {type:'object',properties:{...fields(generated.inputFields),
-    brief:{type:'string',minLength:1,description:'本次用户委托和交付目标'},
-    referenceMaterials:{type:'array',items:{type:'string'},description:'通过工单文件绑定传给本节点的资料'}},
-    required:['brief'],additionalProperties:false};
-  const resultSchema = {type:'object',properties:fields(generated.resultFields),additionalProperties:true};
+  const {inputSchema,resultSchema}=contracts;
   const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
@@ -205,7 +195,4 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
   return {image:env.image,code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
     capabilityCatalog:publicCapabilityCatalog(build.capabilityCatalog,config.capabilities),
     inputSchema:toTypeBoxSchema(parse('schemas/input.schema.json')),resultSchema:toTypeBoxSchema(parse('schemas/result.schema.json'))};
-}
-export function checkContract(schema:TSchema,data:unknown,label:string) {
-  if (!Value.Check(schema,data)) throw new Error(label+'与封存的 Schema 不匹配：'+(Value.Errors(schema,data).First()?.path || '/'));
 }

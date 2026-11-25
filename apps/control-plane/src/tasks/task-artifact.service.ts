@@ -59,7 +59,7 @@ export class TaskArtifactService {
       records.push({
         id: randomUUID(), taskId: input.taskId, taskNodeId: input.taskNodeId, taskAttemptId: input.taskAttemptId,
         revision, originalPath: identity, storagePath, fileName: basename(segments.at(-1) ?? 'artifact'),
-        mediaType: mediaTypeFor(segments.at(-1) ?? ''), sha256: actualHash, sizeBytes: content.byteLength,
+        mediaType: mediaTypeFor(segments.at(-1) ?? '', content), sha256: actualHash, sizeBytes: content.byteLength,
         createdAt: new Date().toISOString(),
       });
     }
@@ -104,7 +104,8 @@ export class TaskArtifactService {
     const content = await readFile(source);
     const actualHash = createHash('sha256').update(content).digest('hex');
     if (actualHash !== record.sha256) throw new BadRequestException('Archived artifact integrity check failed.');
-    return { ...record, content };
+    const mediaType = record.mediaType === 'application/octet-stream' ? mediaTypeFor(record.fileName, content) : record.mediaType;
+    return { ...record, mediaType, content };
   }
 
   private async nextRevision(taskNodeId: string): Promise<number> {
@@ -159,8 +160,10 @@ async function assertRegularContainedFile(root: string, path: string, label: str
   if (!isContained(realRoot, actual) || file.isSymbolicLink() || !file.isFile()) throw new BadRequestException(`${label} must be a regular task-local file.`);
 }
 
-function mediaTypeFor(fileName: string): string {
+const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+function mediaTypeFor(fileName: string, bytes: Buffer): string {
   switch (extname(fileName).toLowerCase()) {
+    case '.png': return bytes.subarray(0, pngSignature.length).equals(pngSignature) ? 'image/png' : 'application/octet-stream';
     case '.pptx': return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
     case '.pdf': return 'application/pdf';
     case '.json': return 'application/json';
