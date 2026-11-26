@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskEnvelope } from '../../packages/agent-protocol/src/index.js';
-import type { CodexRunInput } from '../../packages/codex-runtime/src/index.js';
+import type { CodexRunner, CodexRunInput } from '../../packages/codex-runtime/src/index.js';
 import { skillBundleDigest } from '../../packages/codex-runtime/src/assembly-resources-skill.js';
 import { dockerTurn, pinnedImage } from '../../packages/assembled-agent/src/isolation.js';
 import {
@@ -41,7 +41,21 @@ const fixture = {
       replies:[],expect:[{path:'/output/delta',operator:'equals',valueJson:'-2'}]},
   ],
 };
-const inertRunner = (answer: unknown) => ({
+// Runtime tests control the author and reviewer separately. The generated program still goes through both roles.
+function reviewed(author:CodexRunner):CodexRunner {
+  let latestSource='';
+  return {async run(input) {
+    if (input.prompt.startsWith('装配通用性审查')) {
+      const sourceQuote=latestSource.split('\n').sort((a,b)=>b.length-a.length)[0].trim();
+      return {lastMessage:JSON.stringify({verdict:'pass',sourceQuote,reason:'本协议用例通过独立审查回执。',
+        counterexample:'替换本次工单与资料后将进入相应业务分支。',repair:'',fixtureAdditions:[]})};
+    }
+    const result=await author.run(input);
+    latestSource=JSON.parse(result.lastMessage)?.source??'';
+    return result;
+  }};
+}
+const inertRunner = (answer: unknown) => reviewed({
   async run(input: CodexRunInput) {
     expect(input.researchMode).toBe('synthesis');
     expect(input.resources?.skills ?? []).toEqual([]);
@@ -161,10 +175,10 @@ it('seals nested item and object declarations and checks the same bounds in asse
   const answer={source:'export function run(job){return {kind:"finish",output:{rows:job.input.rows}}}',
     inputFields:[rowsField],resultFields:[rowsField],cases:[fixed]};
   const responses=[{...answer,resultFields:[{name:'rows',type:'object',description:'待修正的声明'}]},answer];
-  const {packageDigest}=await generateCandidate({config,packagePath,workspacePath,resources:{skills:[],mcpTools:[]},runner:{async run(input){
+  const {packageDigest}=await generateCandidate({config,packagePath,workspacePath,resources:{skills:[],mcpTools:[]},runner:reviewed({async run(input){
     if (responses.length===1) expect(input.prompt).toMatch(/保留坐标精度.*\/output\/rows.*对象.*数组/);
     return {lastMessage:JSON.stringify(responses.shift())};
-  }}});
+  }})});
   expect(responses).toHaveLength(0);
   for (const name of ['input','result']) {
     const schema=JSON.parse(await readFile(join(packagePath,'schemas',name+'.schema.json'),'utf8'));
@@ -238,18 +252,27 @@ it('rejects mismatched Skill contents and non-immutable runtime image references
   vi.stubEnv('MG_ASSEMBLY_IMAGE','node:latest');
   await expect(build()).rejects.toThrow();
 });
-it('supplies bounded historical code, cases, failures and human feedback to a new generation',async()=>{
+it('diagnoses bounded historical evidence separately and passes reusable code and field shapes to the author',async()=>{
   const oldSource='export function previousRule(){}';
   const oldCases='[{"name":"盘点日边界","required":true}]';
   const inputSchema=JSON.stringify({type:'object',properties:{historicalUpload:{type:'array',items:{type:'string'}}}});
   const resultSchema=JSON.stringify({type:'object',properties:{historicalBounds:{type:'object',additionalProperties:true}}});
-  let received='';
-  const runner={async run(input:CodexRunInput) {received=input.prompt;return {lastMessage:JSON.stringify(fixture)};}};
+  let diagnosis='',authorPrompt='';
+  const runner=reviewed({async run(input:CodexRunInput) {
+    if(input.prompt.startsWith('装配历史诊断')){
+      diagnosis=input.prompt;
+      return {lastMessage:JSON.stringify({reuseSource:true,guidance:'比较两个日期的月份后合算实际库存记录。'})};
+    }
+    authorPrompt=input.prompt;
+    return {lastMessage:JSON.stringify(fixture)};
+  }});
   await generateCandidate({config,workspacePath,packagePath,resources:{skills:[],mcpTools:[]},runner,
     previous:{source:oldSource,cases:oldCases,inputSchema,resultSchema,assertions:[{name:'少算一件',passed:false}],findings:[{id:'日期跨天',status:'missing'}],
       feedback:'保留跨月场景'+'X'.repeat(200_000)+'unbounded-tail'}});
-  for (const text of [oldSource,'盘点日边界',JSON.stringify(inputSchema),JSON.stringify(resultSchema),'少算一件','日期跨天','保留跨月场景']) expect(received).toContain(text);
-  expect(received).not.toContain('unbounded-tail');
+  for (const text of [oldSource,'盘点日边界','historicalUpload','historicalBounds','少算一件','日期跨天','保留跨月场景']) expect(diagnosis).toContain(text);
+  expect(diagnosis).not.toContain('unbounded-tail');
+  for(const text of [oldSource,'historicalUpload','historicalBounds','比较两个日期的月份']) expect(authorPrompt).toContain(text);
+  for(const text of ['盘点日边界','少算一件','日期跨天','保留跨月场景']) expect(authorPrompt).not.toContain(text);
 });
 it('inherits passed required cases by name, preserves exact input bytes and expectations, and admits complementary checks',async()=>{
   const check=(path:string,value:string)=>({path,operator:'equals',valueJson:value});
@@ -281,7 +304,7 @@ it('gives code generation the pinned public MCP parameter and result definitions
   const resources={skills:[],mcpTools:[tool]};
   let context='';
   const sealed=await generateCandidate({config:{...config,mcpTools:['inventory@1.0.0']},workspacePath,packagePath,resources,
-    runner:{async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}}});
+    runner:reviewed({async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}})});
   expect(context).toContain('warehouseCode');
   expect(context).toContain('availableUnits');
   const review=await sourceFiles(packagePath,sealed.packageDigest);
@@ -294,7 +317,7 @@ it('provides selected business capability schemas and limits the synthesis catal
   ];
   let context='';
   await generateCandidate({config:{...config,capabilities:['inventory.verify']},workspacePath,packagePath,resources:{skills:[],mcpTools:[]},
-    capabilityCatalog:definitions,runner:{async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}}});
+    capabilityCatalog:definitions,runner:reviewed({async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}})});
   expect(context).toContain('stockReference');
   expect(context).toContain('verifiedUnits');
   expect(context).not.toContain('unselected-internal-operation');
@@ -339,7 +362,7 @@ it('limits Skill generation context to public paths and text excerpts, while gra
   const resources={skills:[{id:'guide',version:'1.0.0',content,digest:skillBundleDigest(content,files),files}],mcpTools:[]};
   let context='';
   const sealed=await generateCandidate({config:{...config,skills:['guide@1.0.0']},workspacePath,packagePath,resources,
-    runner:{async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}}});
+    runner:reviewed({async run(input){context=input.prompt;return {lastMessage:JSON.stringify(fixture)};}})});
   expect(context).toContain('templates/stock.txt');
   expect(context).toContain('stockTemplateRow');
   expect(context).toContain(files[1].sha256);

@@ -1,11 +1,13 @@
+import { withFixtureReviewer } from './assembly-review-fixture.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../../apps/control-plane/src/app.module.js';
+import { AssemblyService } from '../../apps/control-plane/src/assembly/assembly.service.js';
 import { normalizeDraft, type DraftConfig } from '../../apps/control-plane/src/assembly/rules.js';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
 import { RegistryService } from '../../apps/control-plane/src/registry/registry.service.js';
@@ -18,18 +20,24 @@ const db = createControlPlaneDataSource(requiredTestDatabaseUrl());
 const route = '/v1/factory/assemblies';
 const headers = { authorization: 'Bearer assembly-upgrade-test' };
 const runner = vi.fn<(input: CodexRunInput) => Promise<{lastMessage: string}>>();
+const reviewing=withFixtureReviewer(runner);
 let app: NestFastifyApplication, root: string;
 const post = (path: string, payload: Record<string,unknown>) => app.inject({method:'POST', url:path, headers, payload});
+const detail = async (id:string) => (await app.inject({method:'GET',url:route+'/'+id,headers})).json();
 const oldRequest = '请比较两份有效报价。\n标明差额并保留原始币种。';
 const baseConfig = (agentId: string, version = '1.0.0') => normalizeDraft({agentId, version,
   displayName:'报价比较', description:'计算差额', capability:'enterprise.quote.compare',
   workflow:'读取报价，比较金额，交回差额。', criteria:['交回差额']});
 const original: GeneratedAgency = {
-  source:'export function run(){return {kind:"finish",output:{answer:"原规则"}}}',
-  inputFields:[], resultFields:[{name:'answer',type:'string',description:'验收结果'}],
-  cases:[{name:'原始固定样例',required:true,inputJson:'{"brief":"报价核对"}',files:[],replies:[],
-    expect:[{path:'/output/answer',operator:'equals',valueJson:'"原规则"'}]}],
+  source:'export function run(job){const {first,second}=job.input;return {kind:"finish",output:{answer:String(second-first)}}}',
+  inputFields:[{name:'first',type:'number',description:'第一份报价'},{name:'second',type:'number',description:'第二份报价'}],
+  resultFields:[{name:'answer',type:'string',description:'两份报价的差额'}],
+  cases:[{name:'原始固定样例',required:true,inputJson:'{"brief":"报价核对","first":36,"second":60}',files:[],replies:[],
+    expect:[{path:'/output/answer',operator:'equals',valueJson:'"24"'}]}],
 };
+const rounded:GeneratedAgency={...original,source:original.source.replace('String(second-first)','String(Math.round((second-first)*100)/100)'),
+  cases:[{...original.cases[0],name:'新增小数报价样例',inputJson:'{"brief":"报价核对","first":0.1,"second":0.3}',
+    expect:[{path:'/output/answer',operator:'equals',valueJson:'"0.2"'}]}]};
 const emptyResources: AssemblyResources = {skills:[],mcpTools:[]};
 
 async function saveCandidate(id:string, draftId:string, revision:number, config:DraftConfig, packagePath:string,
@@ -79,17 +87,22 @@ async function published(config:DraftConfig, options:{legacy?:boolean;resources?
   return {agentId,version,candidateId:id,runId,packageDigest};
 }
 
+async function openApplication() {
+  const application=await NestFactory.create<NestFastifyApplication>(AppModule.register({dataSource:db,
+      adminTokenHash:createHash('sha256').update('assembly-upgrade-test').digest('hex'),assemblyRunner:reviewing,
+      taskRuntime:{workspaceRoot:join(root,'tasks'),agentPackageRoot:join(root,'packages'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
+      nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn(),revokeVersion:vi.fn()}}),new FastifyAdapter(),{logger:false});
+  await application.init();
+  return application;
+}
+
 describe('upgrading an exact published assembly', () => {
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(),'assembly-upgrade-'));
     vi.stubEnv('MG_ASSEMBLY_ROOT',join(root,'assembly'));
     vi.stubEnv('MG_ASSEMBLY_IMAGE','sha256:'+'a'.repeat(64));
     await db.initialize(); await db.dropDatabase(); await db.runMigrations();
-    app = await NestFactory.create(AppModule.register({dataSource:db,
-      adminTokenHash:createHash('sha256').update('assembly-upgrade-test').digest('hex'),assemblyRunner:{run:runner},
-      taskRuntime:{workspaceRoot:join(root,'tasks'),agentPackageRoot:join(root,'packages'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
-      nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn(),revokeVersion:vi.fn()}}),new FastifyAdapter(),{logger:false});
-    await app.init();
+    app=await openApplication();
   });
   afterAll(async () => {
     await app?.close(); if (db.isInitialized) await db.destroy();
@@ -126,13 +139,11 @@ describe('upgrading an exact published assembly', () => {
     const base = await published(baseConfig('regression-quote'));
     await acceptedRun(base.candidateId,base.packageDigest,'后来的另一场试跑');
     const draft = (await post(route,{baseRelease:{agentId:base.agentId,version:base.version}})).json();
-    const generated = {...original,source:original.source.replace('原规则','新规则'),
-      cases:[{...original.cases[0],name:'新增边界样例'}]};
     let generate!: () => void;
-    runner.mockImplementationOnce(() => new Promise(resolve => { generate = () => resolve({lastMessage:JSON.stringify(generated)}); }));
+    runner.mockImplementationOnce(() => new Promise(resolve => { generate = () => resolve({lastMessage:JSON.stringify(rounded)}); }));
     const pending = (await post(route+'/'+draft.id+'/generate',{revision:1,requestId:'regenerate'})).json();
     await vi.waitFor(() => expect(generate).toBeTypeOf('function'),{timeout:10000});
-    const prompt = runner.mock.calls.at(-1)![0].prompt;
+    const prompt=reviewing.historyInputs.at(-1)!.prompt;
     expect(prompt).toContain('采用已认可样例的意见');
     expect(prompt).not.toContain('后来的另一场试跑');
     // A sibling generation finishes while the first one's model is still running.
@@ -144,7 +155,7 @@ describe('upgrading an exact published assembly', () => {
     const result = await app.inject({method:'GET',url:route+'/'+draft.id+'/candidates/'+pending.id+'/source',headers});
     expect(result.statusCode,result.body).toBe(200);
     const files: {path:string;content:string;previousContent?:string}[] = result.json().files;
-    expect(files.find(f => f.path === 'src/business.ts')).toMatchObject({previousContent:original.source,content:generated.source});
+    expect(files.find(f => f.path === 'src/business.ts')).toMatchObject({previousContent:original.source,content:rounded.source});
     expect(JSON.parse(files.find(f => f.path === 'assembly.json')!.previousContent!).version).toBe('1.0.0');
     expect(JSON.parse(files.find(f => f.path === 'tests/cases.json')!.content)).toContainEqual(original.cases[0]);
     // Even a replaced archive and catalog digest must not change an already frozen source comparison.
@@ -202,6 +213,165 @@ describe('upgrading an exact published assembly', () => {
     const {agentId,version} = await registry.discover(dir);
     await registry.approve(agentId,version);
     expect((await post(route,{config:baseConfig(agentId,'2.0.0')})).statusCode).toBe(409);
+  });
+
+  it('optimizes the chosen test of an archived release in a fresh draft, retaining independent edits and approvals', async () => {
+    const base=await published(baseConfig('archived-feedback'));
+    const [{draft_id:source}]=await db.query('SELECT draft_id FROM assembly_candidates WHERE id=$1',[base.candidateId]);
+    const selected=await acceptedRun(base.candidateId,base.packageDigest,'原来的验收说明');
+    const later=await acceptedRun(base.candidateId,base.packageDigest,'另一场试跑的专用备注');
+    const [{task_id:task}]=await db.query('SELECT task_id FROM assembly_runs WHERE id=$1',[selected]);
+    const finding={id:'diff',status:'missing',reason:'本次报价差额带有浮点尾数',evidenceIds:[]};
+    await db.query('UPDATE task_acceptance_rounds SET assessment=$2 WHERE task_id=$1',[task,{items:[finding]}]);
+    await db.query("UPDATE tasks SET state='awaiting_review' WHERE id=$1",[task]);
+    await db.query('UPDATE assembly_runs SET accepted=false WHERE id=$1',[selected]);
+    await db.query('UPDATE assembly_drafts SET deleted_at=now() WHERE id=$1',[source]);
+    await published(baseConfig(base.agentId,'1.1.0'));
+    const editing=(await post(route,{baseRelease:base,config:{datasetIds:['separate-draft-only']}})).json();
+    expect(editing.config.version).toBe('1.1.1');
+    const originalDraft=await detail(source);
+    const reviewId=originalDraft.runs.find((r:{id:string})=>r.id===selected).reviewId;
+    const repair=route+'/'+source+'/runs/'+selected+'/optimize';
+    const request={candidateId:base.candidateId,packageDigest:base.packageDigest,reviewId,revision:originalDraft.revision,
+      feedback:'请将差额四舍五入到分',requestId:'repair-archived',config:{datasetIds:['unapproved'],capabilities:['unapproved.write']}};
+    runner.mockResolvedValueOnce({lastMessage:JSON.stringify(rounded)});
+    const starts=await Promise.all([post(repair,request),post(repair,request)]);
+    for(const response of starts) expect(response.statusCode,response.body).toBe(201);
+    const receipt=starts[0].json();
+    expect(starts[1].json()).toMatchObject({draftId:receipt.draftId,operationId:receipt.operationId,revision:1});
+    expect(receipt.draftId).not.toBe(source);
+    expect(receipt.draftId).not.toBe(editing.id);
+    await vi.waitFor(async()=>expect((await detail(receipt.draftId)).candidates.map((c:{id:string})=>c.id)).toEqual([receipt.operationId]),{timeout:12000});
+    const prompt=reviewing.historyInputs.at(-1)!.prompt;
+    expect(prompt).toContain(request.feedback);
+    expect(prompt).toContain(finding.reason);
+    expect(prompt).not.toContain('另一场试跑的专用备注');
+    expect(runner.mock.calls.at(-1)![0].prompt).not.toContain(finding.reason);
+    const upgraded=await detail(receipt.draftId);
+    expect(upgraded).toMatchObject({baseRelease:base,description:oldRequest,config:{...baseConfig(base.agentId,'1.1.2'),datasetIds:[]},runs:[]});
+    expect(upgraded.operations).toMatchObject([{id:receipt.operationId,kind:'generate',state:'completed',
+      optimizationSource:{draftId:source,candidateId:base.candidateId,runId:selected,packageDigest:base.packageDigest}}]);
+    expect(upgraded.messages.at(-1)).toMatchObject({candidateId:receipt.operationId});
+    const comparison=await app.inject({method:'GET',url:route+'/'+upgraded.id+'/candidates/'+receipt.operationId+'/source',headers});
+    expect(comparison.json().files).toContainEqual({path:'src/business.ts',previousContent:original.source,content:rounded.source});
+    expect((await detail(editing.id)).config).toEqual(editing.config);
+    const persisted=await detail(source);
+    expect(persisted.deletedAt).toBeTruthy();
+    expect(persisted.messages).toEqual(originalDraft.messages);
+    expect(persisted.runs.find((r:{id:string})=>r.id===selected)).toMatchObject({accepted:false,feedback:'原来的验收说明',state:'awaiting_review',
+      reviewId,reviewDecision:null,findings:[finding],optimizations:[{...receipt,state:'completed',feedback:request.feedback}]});
+    expect(persisted.runs.find((r:{id:string})=>r.id===later).optimizations).toEqual([]);
+    expect(await db.query('SELECT version,status FROM agent_versions WHERE agent_id=$1 ORDER BY version',[base.agentId]))
+      .toEqual([{version:'1.0.0',status:'ready'},{version:'1.1.0',status:'ready'}]);
+    expect(await db.query('SELECT candidate_id,run_id,package_digest FROM assembly_releases WHERE agent_id=$1 AND version=$2',[base.agentId,base.version]))
+      .toEqual([{candidate_id:base.candidateId,run_id:base.runId,package_digest:base.packageDigest}]);
+    expect((await post(route+'/'+receipt.draftId+'/publish',{candidateId:receipt.operationId,runId:selected,requestId:'no-carried-approval'})).statusCode).toBe(404);
+    expect((await post(repair,{...request,feedback:'另一份意见'})).statusCode).toBe(409);
+    expect((await post(route+'/'+source+'/runs/'+later+'/optimize',request)).statusCode).toBe(409);
+  },20000);
+
+  it('recovers a queued repair after restart and retains the selected failed checks without a manual comment', async () => {
+    const draft=(await post(route,{config:baseConfig('resume-feedback')})).json(), id=randomUUID();
+    const digest=await saveCandidate(id,draft.id,1,draft.config,join(root,'assembly','candidates',id));
+    const runId=await acceptedRun(id,digest);
+    const [{task_id:taskId}]=await db.query('SELECT task_id FROM assembly_runs WHERE id=$1',[runId]);
+    const check={name:'含税金额',required:true,passed:false,message:'含税金额与基准不符'};
+    const review={items:[{id:'diff',status:'missing',reason:'排队时发现缺少含税合计',evidenceIds:[]}]};
+    await db.query('UPDATE assembly_runs SET accepted=false,feedback=NULL,assertions=$2 WHERE id=$1',[runId,JSON.stringify([check])]);
+    await db.query("UPDATE tasks SET state='failed' WHERE id=$1",[taskId]);
+    await db.query('UPDATE task_acceptance_rounds SET assessment=$2 WHERE task_id=$1',[taskId,review]);
+    const {reviewId}=(await detail(draft.id)).runs[0];
+    await app.get(AssemblyService).onModuleDestroy();
+    const path=route+'/'+draft.id+'/runs/'+runId+'/optimize';
+    const body={candidateId:id,packageDigest:digest,revision:1,reviewId,requestId:'resume-repair'};
+    const first=await post(path,body);
+    expect(first.statusCode,first.body).toBe(201);
+    const result=first.json();
+    expect(result).toMatchObject({draftId:draft.id,state:'queued',revision:1});
+    expect((await detail(draft.id)).candidates).toHaveLength(1);
+    await db.query("INSERT INTO task_acceptance_rounds(id,task_id,round,criteria,assessment) VALUES($1,$2,2,'[]',$3)",
+      [randomUUID(),taskId,{items:[{id:'new',status:'uncertain',reason:'后来另一轮的独有意见'}]}]);
+    await app.close();
+    app=await openApplication();
+    runner.mockResolvedValueOnce({lastMessage:JSON.stringify(rounded)});
+    app.get(AssemblyService).start();
+    await vi.waitFor(async()=>expect((await detail(draft.id)).operations[0].state).toBe('completed'),{timeout:12000});
+    const prompt=reviewing.historyInputs.at(-1)!.prompt;
+    expect(prompt).toContain(review.items[0].reason);
+    expect(prompt).not.toContain('后来另一轮的独有意见');
+    const after=await detail(draft.id);
+    expect(after.candidates.map((c:{id:string})=>c.id)).toContain(result.operationId);
+    expect(after.runs).toMatchObject([{id:runId,accepted:false,feedback:null,state:'failed',assertions:[check],
+      optimizations:[{operationId:result.operationId,feedback:'',state:'completed'}]}]);
+    expect((await post(path,body)).json()).toEqual({...result,state:'completed'});
+    const saved=await post(route+'/'+draft.id+'/save',{revision:1,description:'另一份编辑',config:draft.config});
+    expect(saved.statusCode).toBe(201);
+    expect((await post(path,body)).json()).toEqual({...result,state:'completed'});
+    expect((await post(path,{...body,feedback:'换一份修复内容'})).statusCode).toBe(409);
+    expect((await detail(draft.id)).operations).toHaveLength(1);
+    expect(await db.query('SELECT version FROM assembly_releases WHERE candidate_id=$1',[result.operationId])).toEqual([]);
+  },20000);
+
+  it('rejects stale, foreign, in-progress and undiagnosed selections before creating any repair', async () => {
+    const draft=(await post(route,{config:baseConfig('guard-feedback')})).json(), id=randomUUID();
+    const digest=await saveCandidate(id,draft.id,1,draft.config,join(root,'assembly','candidates',id));
+    const run=await acceptedRun(id,digest);
+    const [{task_id:task}]=await db.query('SELECT task_id FROM assembly_runs WHERE id=$1',[run]);
+    const path=route+'/'+draft.id+'/runs/'+run+'/optimize';
+    const request={candidateId:id,packageDigest:digest,revision:1,feedback:'写清币种',requestId:'guard'};
+    expect((await post(path,{...request,feedback:' '})).statusCode).toBe(400);
+    for(const change of [{candidateId:'different'},{packageDigest:'different'},{revision:2},{reviewId:'different'}])
+      expect((await post(path,{...request,...change})).statusCode).toBe(409);
+    const other=(await post(route,{config:baseConfig('other-feedback')})).json();
+    expect((await post(route+'/'+other.id+'/runs/'+run+'/optimize',request)).statusCode).toBe(404);
+    await db.query("UPDATE tasks SET state='running' WHERE id=$1",[task]);
+    expect((await post(path,request)).statusCode).toBe(409);
+    await db.query("UPDATE tasks SET state='accepted' WHERE id=$1",[task]);
+    const edit=await post(route+'/'+draft.id+'/save',{revision:1,description:'新委托',config:{...draft.config,datasetIds:['private-new-selection']}});
+    expect(edit.statusCode).toBe(201);
+    expect((await post(path,{...request,revision:2})).statusCode).toBe(409);
+    expect((await post(route+'/'+draft.id+'/delete',{revision:2})).statusCode).toBe(201);
+    expect((await post(path,{...request,revision:2})).statusCode).toBe(409);
+    expect((await detail(draft.id)).runs[0]).toMatchObject({accepted:true,feedback:'采用已认可样例的意见',optimizations:[]});
+    expect((await detail(draft.id)).operations).toEqual([]);
+  });
+
+  it('keeps the optimization feedback when generation fails without changing the approved test',async()=>{
+    const draft=(await post(route,{config:baseConfig('failed-feedback')})).json(),id=randomUUID();
+    const digest=await saveCandidate(id,draft.id,1,draft.config,join(root,'assembly','candidates',id));
+    const run=await acceptedRun(id,digest,'原测试已经认可');
+    const path=route+'/'+draft.id+'/runs/'+run+'/optimize';
+    const request={candidateId:id,packageDigest:digest,revision:1,feedback:'每一项都显示币种',requestId:'failed-request'};
+    runner.mockRejectedValueOnce(new Error('生成期间模型连接中断'));
+    const started=await post(path,request);
+    expect(started.statusCode,started.body).toBe(201);
+    const {operationId}=started.json();
+    await vi.waitFor(async()=>expect((await detail(draft.id)).operations[0].state).toBe('failed'),{timeout:8000});
+    const history=await detail(draft.id);
+    expect(history.runs).toMatchObject([{accepted:true,feedback:'原测试已经认可',state:'accepted',
+      optimizations:[{operationId,feedback:request.feedback,state:'failed'}]}]);
+    expect(history.candidates.map((c:{id:string})=>c.id)).toEqual([id]);
+    expect(history.messages.at(-1)).toMatchObject({operationId,content:expect.stringContaining('生成期间模型连接中断')});
+    expect((await post(path,request)).json()).toEqual({operationId,draftId:draft.id,revision:1,state:'failed'});
+  },12000);
+
+  it('refuses an unregistered or damaged publication before leaving a repair draft',async()=>{
+    for(const status of ['registering','ready']) {
+      const base=await published(baseConfig('integrity-feedback-'+status),{status});
+      const [{draft_id:source}]=await db.query('SELECT draft_id FROM assembly_candidates WHERE id=$1',[base.candidateId]);
+      const file=join(root,'packages','mg-assembled-'+base.candidateId,'src','business.ts');
+      const originalBytes=await readFile(file);
+      try {
+        if(status==='ready') await writeFile(file,'changed after approval');
+        const response=await post(route+'/'+source+'/runs/'+base.runId+'/optimize',
+          {revision:2,candidateId:base.candidateId,packageDigest:base.packageDigest,requestId:'integrity',feedback:'改进差额说明'});
+        expect(response.statusCode,response.body).toBe(409);
+        expect(await db.query("SELECT id FROM assembly_drafts WHERE config->>'agentId'=$1",[base.agentId])).toEqual([{id:source}]);
+        expect((await detail(source)).runs[0].optimizations).toEqual([]);
+      } finally {
+        if(status==='ready') await writeFile(file,originalBytes);
+      }
+    }
   });
 
   it('uses the current work order decision for uncertain delivery, then recognizes and publishes the sealed run exactly once', async () => {

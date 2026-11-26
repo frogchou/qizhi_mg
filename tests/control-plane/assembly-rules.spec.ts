@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeDraft, confirmedProposal, assertPublishable, intersectDatasets } from '../../apps/control-plane/src/assembly/rules.js';
-import { verifyBusinessCriteria } from '../../apps/control-plane/src/assembly/trials.js';
+import { optimizationNeedsFeedback, verifyBusinessCriteria } from '../../apps/control-plane/src/assembly/trials.js';
 
 describe('装配快照与权限', () => {
   it('keeps human selections when a model proposes different resources', () => {
@@ -39,5 +39,14 @@ describe('装配快照与权限', () => {
     expect(intersectDatasets(['a','b'],['a','b'],[['a','b'],['b']])).toEqual(['b']);
     expect(intersectDatasets(['a'],null,[['a']])).toEqual([]);
     expect(intersectDatasets(['a'],['a'],[[]])).toEqual([]);
+  });
+  it('can optimize a diagnosed test without a comment, and asks for direction on a clean or cancelled test',()=>{
+    const passed={state:'accepted',assertions:[{passed:true}],findings:[{status:'met'}]};
+    expect(optimizationNeedsFeedback(passed)).toBe(true);
+    expect(optimizationNeedsFeedback({...passed,state:'cancelled'})).toBe(true);
+    expect(optimizationNeedsFeedback({...passed,state:'failed'})).toBe(false);
+    expect(optimizationNeedsFeedback({...passed,assertions:[{passed:false}]})).toBe(false);
+    for(const status of ['missing','uncertain'])
+      expect(optimizationNeedsFeedback({...passed,state:'awaiting_review',findings:[{status}]})).toBe(false);
   });
 });

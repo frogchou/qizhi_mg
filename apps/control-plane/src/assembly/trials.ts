@@ -21,6 +21,9 @@ import { assertTestedSnapshot, field, fingerprint, record, required, stringList,
 // supply no evidence and must not prevent the other trials in a draft from loading.
 const jsonArray=(column:string)=>`CASE WHEN jsonb_typeof(${column})='array' THEN ${column} ELSE '[]'::jsonb END`;
 export const runView=`SELECT r.id,r.candidate_id AS "candidateId",r.task_id AS "taskId",r.package_digest AS "packageDigest",c.package_digest AS "candidateDigest",t.state,r.feedback,r.accepted,
+  coalesce((SELECT jsonb_agg(jsonb_build_object('draftId',o.draft_id,'operationId',o.id,'revision',o.revision,
+    'state',o.state,'feedback',o.snapshot->>'optimizationFeedback','createdAt',o.created_at) ORDER BY o.created_at DESC,o.id DESC)
+    FROM assembly_operations o WHERE o.optimization_run_id=r.id),'[]'::jsonb) AS optimizations,
   ${jsonArray('r.assertions')} AS assertions,r.created_at AS "createdAt",${jsonArray('latest.criteria')} AS criteria,${jsonArray("latest.assessment->'items'")} AS findings,
   latest.id AS "reviewId",latest.round AS "reviewRound",latest.decision AS "reviewDecision",latest.decided_at AS "reviewDecidedAt",
   ARRAY(SELECT e->>'id' FROM jsonb_array_elements(${jsonArray("latest.assessment->'evidence'")}) e
@@ -43,10 +46,11 @@ type TrialAssessment = {
   state:string;candidateCompleted:boolean;reviewDecision:string|null;reviewEvidenceIds:string[];hasReviewableDelivery:boolean;
   criteria:{id:string;priority:string}[];findings:{id:string;status:string;evidenceIds?:string[]}[];
 };
-type TrialRow = Omit<TrialAssessment,'criteria'|'findings'> & {
+export type TrialRow = Omit<TrialAssessment,'criteria'|'findings'> & {
   id:string;candidateId:string;taskId:string;packageDigest:string;candidateDigest:string;feedback:string|null;accepted:boolean;
   criteria:Criterion[];findings:Finding[];assertions:Assertion[];createdAt:Date;
   reviewId:string|null;reviewRound:number|null;reviewDecidedAt:Date|null;receipts:unknown[];
+  optimizations:{draftId:string;operationId:string;revision:number;state:string;feedback:string;createdAt:string}[];
 };
 const reviewErrors = {
   candidate_incomplete:'没有本次生成版本执行成功的记录，请重新测试。',
@@ -77,9 +81,14 @@ export function verifyBusinessCriteria(run:TrialAssessment) {
   const {status}=businessReview(run);
   if(status!=='met' && status!=='human_confirmed') throw new ConflictException(reviewErrors[status]);
 }
+export function optimizationNeedsFeedback(run:{state:string;assertions:{passed:boolean}[];findings:{status:string}[]}) {
+  return !['failed','planning_failed'].includes(run.state)
+    && !run.assertions.some(check=>check.passed===false)
+    && !run.findings.some(item=>item.status==='missing' || item.status==='uncertain');
+}
 export function trialReport(row:TrialRow) {
   const {candidateDigest,reviewEvidenceIds,hasReviewableDelivery,...result}=row;
-  return {...result,businessReview:businessReview(row)};
+  return {...result,businessReview:businessReview(row),optimizationNeedsFeedback:optimizationNeedsFeedback(row)};
 }
 export class AssemblyTrials {
   constructor(private db:DataSource,private workspaces:TaskWorkspaceService,private inputs:TaskInputService,private sessions:TaskSessionService,

@@ -1,19 +1,22 @@
 import { ConflictException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { DataSource, EntityManager } from 'typeorm';
+import type { Criterion, Finding } from '../tasks/delivery-acceptance.js';
 import { fingerprint, type DraftConfig } from './rules.js';
 
 export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string}[];taskId?:string;candidateId?:string;
   generateWhenReady?:boolean;assistantTurnId?:string;
-  priorCandidateId?:string;priorPackageDigest?:string;priorRunId?:string;regressionCandidateId?:string;regressionPackageDigest?:string;
+  optimizationFeedback?:string;priorReviewId?:string|null;
+  optimizationReview?:{criteria:Criterion[];findings:Finding[];state:string;reviewDecision:string|null;reviewRound:number|null;feedback:string|null};
+  repairOperationId?:string;priorCandidateId?:string;priorPackageDigest?:string;priorRunId?:string;regressionCandidateId?:string;regressionPackageDigest?:string;
   inputIds?:string[];input?:Record<string,unknown>;goal?:string};
 export type Operation={id:string;draft_id:string;revision:number;kind:'suggest'|'generate'|'trial';snapshot:Snapshot};
 type Handler=(op:Operation,signal:AbortSignal,progress:(text:string)=>Promise<void>)=>Promise<void>;
 export async function enqueue(manager:EntityManager,draftId:string,revision:number,kind:Operation['kind'],key:string,payload:unknown,snapshot:Snapshot,id=randomUUID()) {
   const digest=fingerprint(payload);
-  const [op]=await manager.query(`INSERT INTO assembly_operations(id,draft_id,revision,kind,request_key,fingerprint,snapshot)
-    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(draft_id,kind,request_key) DO UPDATE SET request_key=excluded.request_key
-    RETURNING id,state,fingerprint`,[id,draftId,revision,kind,key,digest,JSON.stringify(snapshot)]);
+  const [op]=await manager.query(`INSERT INTO assembly_operations(id,draft_id,revision,kind,request_key,fingerprint,snapshot,optimization_run_id)
+    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) ON CONFLICT(draft_id,kind,request_key) DO UPDATE SET request_key=excluded.request_key
+    RETURNING id,state,fingerprint`,[id,draftId,revision,kind,key,digest,JSON.stringify(snapshot),snapshot.optimizationFeedback===undefined?null:snapshot.priorRunId]);
   if(op.fingerprint!==digest) throw new ConflictException('该请求编号已经用于不同的操作。');
   return {id:op.id as string,state:op.state as string};
 }
@@ -76,7 +79,7 @@ export class AssemblyOperations {
         await lock.manager.transaction(async tx=>{
           const [,changed]=await tx.query("UPDATE assembly_operations SET state='failed',message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message]);
           if(!changed) return;
-          if(op.snapshot.generateWhenReady || op.snapshot.assistantTurnId) {
+          if(op.snapshot.generateWhenReady || op.snapshot.assistantTurnId || op.snapshot.optimizationFeedback!==undefined) {
             const reply={role:'assistant',content:(op.kind==='generate'?'生成失败。':'这轮装配未完成。')+message,operationId:op.id};
             await tx.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([reply])]);
           }

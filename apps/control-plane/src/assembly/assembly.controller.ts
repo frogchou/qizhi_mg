@@ -17,5 +17,6 @@ export class AssemblyController {
   @Get(':id/candidates/:cid/source') source(@Param('id') id:string,@Param('cid') cid:string){return this.service.source(id,cid);}
   @Post(':id/runs') run(@Param('id') id:string,@Body() b:unknown){return this.service.trial(id,b);}
   @Post(':id/runs/:rid/accept') accept(@Param('id') id:string,@Param('rid') rid:string,@Body() b:unknown){return this.service.trials.accept(id,rid,b);}
+  @Post(':id/runs/:rid/optimize') optimize(@Param('id') id:string,@Param('rid') rid:string,@Body() b:unknown){return this.service.optimize(id,rid,b);}
   @Post(':id/publish') publish(@Param('id') id:string,@Body() b:unknown){return this.service.publish(id,b);}
 }

@@ -9,7 +9,7 @@ const typeNames:Record<string,string> = {
   array:'数组（array）',object:'对象（object）',
 };
 const keywords:Record<string,string[]> = {
-  string:['minLength','maxLength'],integer:['minimum','maximum'],number:['minimum','maximum'],boolean:[],
+  string:['minLength','maxLength','enum'],integer:['minimum','maximum','enum'],number:['minimum','maximum','enum'],boolean:['enum'],
   array:['items','minItems','maxItems'],object:['properties','required','additionalProperties'],
 };
 function jsonValue(text:string,label:string):unknown {
@@ -43,6 +43,14 @@ function checkDeclaration(schema:unknown,path:string,depth=0):asserts schema is 
     }
     const [low,high]=bounds.map(k=>schema[k]);
     if (typeof low==='number' && typeof high==='number' && low>high) throw new Error(path+'/'+bounds[0]+' 超过 '+bounds[1]+'。');
+  }
+  if (schema.enum!==undefined) {
+    const {enum:choices,...scalar}=schema;
+    if (!Array.isArray(choices) || choices.length===0 || new Set(choices).size!==choices.length)
+      throw new Error(path+'/enum 需要非空且互不重复的标量选项。');
+    const allowed=toTypeBoxSchema(scalar);
+    if (!choices.every(choice=>Value.Check(allowed,choice)))
+      throw new Error(path+'/enum 每个选项都必须符合声明的类型与范围。');
   }
   if (type==='array') checkDeclaration(schema.items,path+'/items',depth+1);
   if (type==='object') {
@@ -136,8 +144,58 @@ function checkExpectation(schema:TSchema,parts:string[],check:Example['expect'][
   }
   if (check.operator==='equals') return checkContract(target,wanted,label,check.path);
   if (target.type==='array' && target.maxItems!==0) return checkContract(target.items,wanted,where+' 的 contains 元素');
+  // TypeBox represents an enum with multiple values as a union and a single value as a literal.
+  const alternatives:TSchema[]|undefined=target.anyOf??(Object.hasOwn(target,'const')?[target]:undefined);
+  if (alternatives) {
+    if (typeof wanted==='string' && wanted.length && alternatives.some(item=>typeof item.const==='string' && item.const.includes(wanted))) return;
+    throw new Error(where+' 的 contains 与允许的枚举值不相容。');
+  }
   if (target.type==='string' && typeof wanted==='string' && wanted.length>0 && (target.maxLength===undefined || wanted.length<=target.maxLength)) return;
   throw new Error(where+' 的 contains 预期可包含给定值的数组或非空子串，字段为'+typeNames[target.type]+'，断言值为'+observed(wanted)+'。');
+}
+
+/** Keep the published scalar and collection ranges for fields still exercised by mandatory compatibility checks.
+ * New fields and different shapes keep the author's declarations and go through ordinary validation. */
+export function preserveCheckedRanges(generated:GeneratedAgency,protectedCases:Example[],previousJson?:string) {
+  if (!previousJson || !protectedCases.length) return;
+  const previous=jsonValue(previousJson,'前版输出定义');
+  if (!object(previous) || !object(previous.properties)) return;
+  const assertions=protectedCases.flatMap(c=>c.expect.filter(a=>a.path.startsWith('/output/')));
+  function merge(now:Record<string,unknown>,old:Record<string,unknown>) {
+    if (now.type!==old.type) return;
+    for (const [minimum,maximum] of [['minLength','maxLength'],['minItems','maxItems'],['minimum','maximum']]) {
+      for(const key of [minimum,maximum]) {
+        const next=now[key],prior=old[key];
+        if(typeof next!=='number') continue;
+        if(prior===undefined) delete now[key];
+        else if(typeof prior==='number' && (key===minimum?next>prior:next<prior)) now[key]=prior;
+      }
+    }
+    if (object(now.items) && object(old.items)) merge(now.items,old.items);
+    if (object(now.properties) && object(old.properties)) for(const [key,child] of Object.entries(now.properties)) {
+      const prior=old.properties[key];
+      if(object(child)&&object(prior)) merge(child,prior);
+    }
+  }
+  for(const field of generated.resultFields) {
+    const old=previous.properties[field.name];
+    if(!object(old)||!('schemaJson' in field)) continue;
+    const checks=assertions.filter(a=>pointerParts(a.path)[1]===field.name);
+    if(!checks.length) continue;
+    const current=jsonValue(field.schemaJson,field.name);
+    // Reject intrinsically invalid proposals before comparing the two contracts.
+    checkDeclaration(current,'/resultFields/'+escaped(field.name));
+    const admitsProtectedValues=()=>{
+      const schema=Type.Object({[field.name]:toTypeBoxSchema(current)});
+      try {
+        for(const a of checks) checkExpectation(schema,pointerParts(a.path),a,jsonValue(a.valueJson,'前版断言'),'前版断言');
+        return true;
+      } catch {return false;}
+    };
+    if(admitsProtectedValues()) continue;
+    merge(current,old);
+    if(admitsProtectedValues()) field.schemaJson=JSON.stringify(current);
+  }
 }
 
 /** Check the exact schemas and examples that will be sealed, including inherited expectations. */

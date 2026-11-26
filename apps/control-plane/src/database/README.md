@@ -8,7 +8,7 @@
 | --- | --- |
 | `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 依次保存用户与助手的消息。用户消息的 `requestId` 标识提交，助手消息的 `operationId` 标识答复作业，`generationId` 指向自动排入的生成作业，生成完成消息的 `candidateId` 对应实际可测试的程序。`base_release` 记录来源快照，新建升级存储 `agentId`、`version`、`candidateId`、`runId` 和 `packageDigest`，历史记录支持仅有标识及版本，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
 | `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。对话作业的 `generateWhenReady` 表示本轮可以自动生成，子作业的 `assistantTurnId` 关联发起它的对话作业。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
-| `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识，`created_at` 为封存时间。 |
+| `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识。`trial_concerns`（0015，JSON 数组，默认 `[]`）从校验摘要后的封存清单读取，每项含源码行 `line`、需实测的现象 `reason` 和试测方法 `verification`。旧记录默认空，`created_at` 为封存时间。 |
 | `assembly_runs` | `id` 为试跑编号，`candidate_id/package_digest` 是被测快照，`task_id` 唯一引用执行工单。`request_key/fingerprint` 保护样例的重复提交，`assertions` 保存必需标记、期望比较结果和说明，`accepted/feedback` 保存装配者决定，`created_at` 为受理时间。 |
 | `assembly_releases` | `agent_id/version` 联合主键，`candidate_id` 唯一，`run_id` 指向对应的已认可试跑。`package_digest/package_path` 固定发布内容及唯一目录，`state` 区分登记中和已登记，`request_key/created_at` 记录提交。正式审批状态以 `agent_versions.status` 为准。 |
 | `assembly_resource_versions` | `kind/id/version` 联合主键。`label/description` 用于选材，`digest` 固定内容或工具绑定，`state` 为 active、unlisted、disabled。`definition` 保存类型相关内容及服务端适配信息，`created_at` 为登记时间。 |
@@ -16,6 +16,14 @@
 | `tasks.authorized_mcp_tools` | 工单显式授权的精确工具版本数组，既有记录及省略字段的工单默认为空。对外写入需要同时命中该数组和版本资源锁。 |
 
 字段级接口与执行步骤见[装配模块说明](../assembly/README.md)。
+
+## 根据测试反馈优化（迁移 0014）
+
+`assembly_operations.optimization_run_id` 是指向 `assembly_runs.id` 的可空外键。优化沿用 generate 作业。按试跑编号和请求键建立的唯一索引约束重复提交，普通作业及历史记录沿用原有结构。来源草稿串行处理同一请求键，相同请求取回原作业，变更测试或参数会返回冲突。升级草稿的创建、冻结快照、聊天意见和作业入队在同一事务中完成。
+
+作业快照中的 `priorCandidateId`、`priorPackageDigest` 和 `priorRunId` 标识所选测试的封存包和工单。`priorReviewId` 保存提交时看到的验收轮次，可以为空。`optimizationReview` 保存当时的验收条件、逐项发现、工单状态、轮次、人工决定和已有的样例认可意见。`optimizationFeedback` 单独保存本次优化意见，空字符串表示使用系统发现。固定回归用例取自本次被测包。优化使用原始工单的权限读取归档，操作本身不写入该工单的认可、审批或发布记录。
+
+优化已登记候选时，来源测试始终留在原草稿，作业的 `draft_id` 指向新草稿。新草稿的 `base_release.runId` 指向正式发布时认可的测试，可与 `optimization_run_id` 不同。作业恢复继续沿用这两个已保存的引用。
 
 ## 独立程序包升级的记录
 

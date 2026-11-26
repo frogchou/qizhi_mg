@@ -2,6 +2,14 @@ import type { EntityManager } from 'typeorm';
 import type { DraftConfig } from './rules.js';
 import { publishedAssembly } from './upgrade.js';
 
+/** A failed generator can explain what to repair on retry. Bind it to the same editable specification. */
+export async function latestGenerationFailure(m:EntityManager,draftId:string,config:DraftConfig) {
+  const [latest]=await m.query(`SELECT o.id,o.state FROM assembly_operations o JOIN assembly_drafts d ON d.id=o.draft_id
+    WHERE o.draft_id=$1 AND o.revision=d.revision AND o.kind='generate' AND o.snapshot->'config'=$2::jsonb
+    ORDER BY o.created_at DESC,o.id DESC LIMIT 1`,[draftId,JSON.stringify(config)]);
+  return latest?.state==='failed'?{repairOperationId:latest.id}:{};
+}
+
 /** Resolve the exact predecessor, evidence and fixed examples for either a manual or conversational generation. */
 export async function generationHistory(m:EntityManager,id:string,config:DraftConfig,baseRelease:unknown) {
   let prior,regression;
@@ -17,6 +25,7 @@ export async function generationHistory(m:EntityManager,id:string,config:DraftCo
       r.assertions @> '[{"required":true,"passed":true}]')
     ORDER BY (c.draft_id=$1) DESC,c.created_at DESC,c.id DESC LIMIT 1`,[id,base?.candidateId??null,base?.runId??null,config.agentId,config.capability,JSON.stringify(config.criteria)]);
   return {
+    ...await latestGenerationFailure(m,id,config),
     ...(prior?{priorCandidateId:prior.id,priorPackageDigest:prior.package_digest,priorRunId:prior.run_id}:{}),
     ...(regression?{regressionCandidateId:regression.id,regressionPackageDigest:regression.package_digest}:{})
   };

@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { DataSource, EntityManager } from 'typeorm';
 import { proposeConfig, generateCandidate } from '../../../../packages/assembled-agent/src/generator.js';
-import { sourceFiles, verifyCandidate, compatibleEnvironment } from '../../../../packages/assembled-agent/src/package.js';
+import { readSnapshot, sourceFiles, verifyCandidate, compatibleEnvironment } from '../../../../packages/assembled-agent/src/package.js';
 import type { CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
 import { FactoryDatasets } from '../factory/factory-resources.js';
 import type { TaskRuntimeConfig } from '../tasks/tasks.service.js';
@@ -12,15 +12,18 @@ import { CapabilityCatalogService } from '../planning/capability-catalog.service
 import type { RegistryService } from '../registry/registry.service.js';
 import type { AssemblyResourcesService } from './resources.service.js';
 import { AssemblyOperations, enqueue, type Operation } from './operations.js';
+import { enqueueRunOptimization } from './run-optimization.js';
 import { AssemblyTrials, runView, trialReport, verifyBusinessCriteria } from './trials.js';
 import { assertPublishable, completeConfig, field, fingerprint, normalizeDraft, record, required } from './rules.js';
+import { previousTrial } from './previous-inspection.js';
+import { retryProposal } from './retry-proposal.js';
 import { generationHistory } from './generation-history.js';
 import { completeAssistantTurn } from './assistant-turn.js';
 import { candidateSource, checkAssemblyTarget, matchesRelease, publishedAssembly, upgradeDraft } from './upgrade.js';
 
 const draftFields='id,revision,description,config,suggestions,messages,base_release AS "baseRelease",updated_at AS "updatedAt"';
 const candView=`SELECT c.id,c.revision,c.config,c.config->>'agentId' AS "agentId",c.config->>'version' AS version,c.package_digest AS "packageDigest",
-  c.created_at AS "createdAt",c.build_environment AS "buildEnvironment",coalesce(v.status,rel.state) AS "releaseStatus",rel.run_id AS "publishedRunId"
+  c.created_at AS "createdAt",c.build_environment AS "buildEnvironment",c.trial_concerns AS "trialConcerns",coalesce(v.status,rel.state) AS "releaseStatus",rel.run_id AS "publishedRunId"
   FROM assembly_candidates c LEFT JOIN assembly_releases rel ON rel.candidate_id=c.id LEFT JOIN agent_versions v ON v.agent_id=rel.agent_id AND v.version=rel.version`;
 const emptyPath=(error:unknown)=>Boolean(error&&typeof error==='object'&&'code' in error&&error.code==='ENOENT');
 async function exists(path:string) {try{return (await stat(path)).isDirectory();}catch(e){if(emptyPath(e))return false;throw e;}}
@@ -61,7 +64,11 @@ export class AssemblyService {
     const [draft]=await this.db.query('SELECT '+draftFields+',deleted_at AS "deletedAt" FROM assembly_drafts WHERE id=$1',[id]);
     if(!draft)throw new NotFoundException('未找到该装配草稿。');
     const [ops,candidates,runs]=await Promise.all([
-      this.db.query('SELECT id,revision,kind,state,message,created_at AS "createdAt",updated_at AS "updatedAt" FROM assembly_operations WHERE draft_id=$1 ORDER BY created_at DESC',[id]),
+      this.db.query(`SELECT o.id,o.revision,o.kind,o.state,o.message,o.created_at AS "createdAt",o.updated_at AS "updatedAt",
+        CASE WHEN r.id IS NOT NULL THEN jsonb_build_object('draftId',c.draft_id,'candidateId',r.candidate_id,'runId',r.id,
+          'packageDigest',r.package_digest) END AS "optimizationSource"
+        FROM assembly_operations o LEFT JOIN assembly_runs r ON r.id=o.optimization_run_id LEFT JOIN assembly_candidates c ON c.id=r.candidate_id
+        WHERE o.draft_id=$1 ORDER BY o.created_at DESC`,[id]),
       this.db.query(candView+' WHERE c.draft_id=$1 ORDER BY c.created_at DESC',[id]),this.db.query(runView+' WHERE c.draft_id=$1 ORDER BY r.created_at DESC',[id])]);
     return {...draft,operations:ops,candidates,runs:runs.map(trialReport)};
   }
@@ -123,6 +130,12 @@ export class AssemblyService {
     await Promise.all(rows.map((r:{id:string})=>this.jobs.stop(r.id)));
   }
   async trial(id:string,raw:unknown){const result=await this.trials.create(id,raw);this.jobs.kick();return result;}
+  async optimize(id:string,runId:string,raw:unknown) {
+    const body=record(raw),expected=revision(body.revision);
+    const result=await this.db.transaction(m=>enqueueRunOptimization(m,id,runId,body,expected));
+    this.jobs.kick();
+    return result;
+  }
   private async execute(op:Operation,signal:AbortSignal,progress:(m:string)=>Promise<void>) {
     if(op.kind==='trial') return this.trials.prepare(op,signal,progress);
     const workspacePath=join(this.root,'operations',op.id);
@@ -152,20 +165,18 @@ export class AssemblyService {
         ||fingerprint(JSON.parse(files.find(f=>f.path==='resources.lock.json')!.content))!==fingerprint(resources)) throw new ConflictException('恢复时发现资源或工作说明与候选不一致。');
       sealed={packageDigest:seal.packageDigest,buildEnvironment:JSON.parse(files.find(f=>f.path==='build.json')!.content).id};
     } else {
+      const repairId=op.snapshot.repairOperationId;
+      const [rejected]=repairId?await this.db.query(`SELECT left(message,1200) AS reason,snapshot FROM assembly_operations
+        WHERE id=$1 AND draft_id=$2 AND revision=$3 AND snapshot->'config'=$4::jsonb AND kind='generate' AND state='failed'`,
+        [repairId,op.draft_id,op.revision,JSON.stringify(config)]):[];
+      const resumedAuthor=rejected&&repairId?await retryProposal(this.root,repairId,rejected,op.snapshot):undefined;
       let previous;
       if(op.snapshot.priorCandidateId) {
         const files=await candidateSource(this.db.manager,op.snapshot.priorCandidateId,op.snapshot.priorPackageDigest);
-        const [r]=op.snapshot.priorRunId?await this.db.query(runView+' WHERE r.id=$1 AND c.id=$2',[op.snapshot.priorRunId,op.snapshot.priorCandidateId]):[];
-        const failedNodes=r?await this.db.query(`SELECT n.node_key AS node,n.capability,left(n.output->'output'->>'message',1200) AS message
-          FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND n.state='failed' ORDER BY n.created_at LIMIT 8`,[r.taskId]):[];
-        const childReturns=r?await this.db.query(`SELECT n.capability,n.state,
-            CASE WHEN jsonb_typeof(n.output->'evidence')='array' THEN jsonb_array_length(n.output->'evidence') ELSE 0 END AS "evidenceCount",
-            CASE WHEN jsonb_typeof(n.output->'artifacts')='array' THEN jsonb_array_length(n.output->'artifacts') ELSE 0 END AS "artifactCount"
-          FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
-          WHERE p.task_id=$1 AND n.node_key<>'candidate' AND n.output IS NOT NULL ORDER BY n.created_at LIMIT 24`,[r.taskId]):[];
-        previous={source:files.find(f=>f.path==='src/business.ts')!.content,cases:files.find(f=>f.path==='tests/cases.json')!.content,
+        const diagnostics=await previousTrial(this.db,this.runtime.workspaceRoot,op.snapshot,op.snapshot.priorPackageDigest);
+        previous={repairHint:resumedAuthor?undefined:rejected?.reason,version:JSON.parse(files.find(f=>f.path==='assembly.json')!.content).version,packageDigest:op.snapshot.priorPackageDigest,runId:op.snapshot.priorRunId,source:files.find(f=>f.path==='src/business.ts')!.content,cases:files.find(f=>f.path==='tests/cases.json')!.content,
           inputSchema:files.find(f=>f.path==='schemas/input.schema.json')!.content,resultSchema:files.find(f=>f.path==='schemas/result.schema.json')!.content,
-          assertions:r?.assertions??[],findings:{review:r?.findings??[],failedNodes,childReturns,receipts:r?.receipts??[]},feedback:r?.feedback??''};
+          ...diagnostics};
       }
       let regressionCases;
       if(op.snapshot.regressionCandidateId){
@@ -174,15 +185,18 @@ export class AssemblyService {
       }
       const ready=await new CapabilityCatalogService(this.db).listReady();
       const capabilityCatalog=ready.filter(c=>config.capabilities.includes(c.capability)).map(({capability,description,effect,inputSchema,resultSchema})=>({capability,description,effect,inputSchema,resultSchema}));
-      sealed=await generateCandidate({config,resources,workspacePath,packagePath,signal,runner:this.model,onProgress:progress,previous,regressionCases,capabilityCatalog});
+      sealed=await generateCandidate({config,resources,workspacePath,packagePath,signal,runner:this.model,onProgress:progress,previous,regressionCases,capabilityCatalog,resumedAuthor,
+        optimizeFromTrial:op.snapshot.optimizationFeedback!==undefined});
     }
-    await verifyCandidate(packagePath,sealed.packageDigest);signal.throwIfAborted();
+    const snapshot=await readSnapshot(packagePath,sealed.packageDigest);
+    const trialConcerns=JSON.parse(snapshot.get('build.json')!.toString('utf8')).generality?.trialConcerns??[];
+    signal.throwIfAborted();
     await this.db.transaction(async m=>{
       const [locked]=await m.query('SELECT state FROM assembly_operations WHERE id=$1 FOR UPDATE',[op.id]);
       if(locked.state!=='running') return;
-      await m.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
-        VALUES($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8) ON CONFLICT(id) DO NOTHING`,[op.id,op.draft_id,op.revision,JSON.stringify(config),packagePath,sealed.packageDigest,JSON.stringify(resources),sealed.buildEnvironment]);
-      if(op.snapshot.assistantTurnId) {
+      await m.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment,trial_concerns)
+        VALUES($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8,$9::jsonb) ON CONFLICT(id) DO NOTHING`,[op.id,op.draft_id,op.revision,JSON.stringify(config),packagePath,sealed.packageDigest,JSON.stringify(resources),sealed.buildEnvironment,JSON.stringify(trialConcerns)]);
+      if(op.snapshot.assistantTurnId || op.snapshot.optimizationFeedback!==undefined) {
         const message={role:'assistant',content:`《${config.displayName}》v${config.version} 已生成，可以测试这个版本。`,operationId:op.id,candidateId:op.id};
         await m.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([message])]);
       }

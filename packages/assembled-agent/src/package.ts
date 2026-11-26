@@ -10,6 +10,7 @@ import { toTypeBoxSchema } from '../../../apps/control-plane/src/planning/capabi
 import { skillBundleDigest } from '../../codex-runtime/src/assembly-resources-skill.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts } from './business-contracts.js';
+import type { GeneralityAudit } from './generality.js';
 import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
 import { containerProgram, pinnedImage } from './isolation.js';
@@ -104,7 +105,7 @@ export function trustedCommand() {
   return [resolve(__dirname,'../../../node_modules/.bin/tsx'),resolve(__dirname,'main.ts')];
 }
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
-  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated)) {
+  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
@@ -114,7 +115,7 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
   const {inputSchema,resultSchema}=contracts;
   const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
-    'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,locks:{
+    'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
     'dist/business.mjs':code,'schemas/input.schema.json':json(inputSchema),'schemas/result.schema.json':json(resultSchema),'tests/cases.json':json(generated.cases)};
   const dest = resolve(packagePath);
@@ -192,7 +193,9 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
     throw new Error('当前 SDK、编译器或执行镜像与候选封存的构建环境不一致。');
   const config=checkedConfig(parse('assembly.json'));
   const resources=checkedResources(config,parse('resources.lock.json'));
-  return {image:env.image,code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
+  const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
+  const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
+  return {image:env.image,code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
     capabilityCatalog:publicCapabilityCatalog(build.capabilityCatalog,config.capabilities),
     inputSchema:toTypeBoxSchema(parse('schemas/input.schema.json')),resultSchema:toTypeBoxSchema(parse('schemas/result.schema.json'))};
 }

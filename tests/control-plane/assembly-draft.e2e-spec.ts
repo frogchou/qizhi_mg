@@ -1,3 +1,4 @@
+import { withFixtureReviewer } from './assembly-review-fixture.js';
 import { createHash } from 'node:crypto';
 import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,13 +16,14 @@ const B='/v1/factory/assemblies',headers={authorization:'Bearer assembly-test'};
 const post=(path:string,payload:Record<string,unknown>)=>app.inject({method:'POST',url:path,headers,payload});
 let app:NestFastifyApplication,root:string;
 const runner=vi.fn<(input:CodexRunInput)=>Promise<{lastMessage:string}>>();
+const reviewing=withFixtureReviewer(runner);
 describe('durable operator assembly drafts',()=>{
   beforeAll(async()=>{
     root=await mkdtemp(join(tmpdir(),'assembly-draft-'));
     vi.stubEnv('MG_ASSEMBLY_ROOT',join(root,'assembly'));
     await db.initialize();await db.dropDatabase();await db.runMigrations();
     app=await NestFactory.create(AppModule.register({dataSource:db,adminTokenHash:createHash('sha256').update('assembly-test').digest('hex'),
-      assemblyRunner:{run:runner},taskRuntime:{workspaceRoot:join(root,'tasks'),agentPackageRoot:join(root,'packages'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
+      assemblyRunner:reviewing,taskRuntime:{workspaceRoot:join(root,'tasks'),agentPackageRoot:join(root,'packages'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
       nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn()}}),new FastifyAdapter(),{logger:false});
     await app.init();app.get(AssemblyService).start();
   });
@@ -115,6 +117,7 @@ describe('durable operator assembly drafts',()=>{
     await vi.waitFor(async()=>expect((await detail()).candidates).toHaveLength(1),{timeout:15000});
     const after=await detail(),candidate=after.candidates[0];
     expect(after.config).toEqual(config);
+    expect(candidate.trialConcerns).toEqual([{line:1,reason:'需从工单确认交付。',verification:'用另一份输入查看工单。'}]);
     expect(after.messages).toContainEqual(expect.objectContaining({operationId:second.id,generationId:candidate.id,content:expect.stringContaining('已按一次提交')}));
     expect(after.messages.at(-1)).toMatchObject({candidateId:candidate.id});
     expect(after.operations.filter((o:{kind:string})=>o.kind==='generate')).toHaveLength(1);
