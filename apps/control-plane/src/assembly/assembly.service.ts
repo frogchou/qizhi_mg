@@ -12,8 +12,10 @@ import { CapabilityCatalogService } from '../planning/capability-catalog.service
 import type { RegistryService } from '../registry/registry.service.js';
 import type { AssemblyResourcesService } from './resources.service.js';
 import { AssemblyOperations, enqueue, type Operation } from './operations.js';
-import { AssemblyTrials, runView, verifyBusinessCriteria } from './trials.js';
-import { assertPublishable, completeConfig, confirmedProposal, field, fingerprint, normalizeDraft, record, required } from './rules.js';
+import { AssemblyTrials, runView, trialReport, verifyBusinessCriteria } from './trials.js';
+import { assertPublishable, completeConfig, field, fingerprint, normalizeDraft, record, required } from './rules.js';
+import { generationHistory } from './generation-history.js';
+import { completeAssistantTurn } from './assistant-turn.js';
 import { candidateSource, checkAssemblyTarget, matchesRelease, publishedAssembly, upgradeDraft } from './upgrade.js';
 
 const draftFields='id,revision,description,config,suggestions,messages,base_release AS "baseRelease",updated_at AS "updatedAt"';
@@ -61,7 +63,7 @@ export class AssemblyService {
     const [ops,candidates,runs]=await Promise.all([
       this.db.query('SELECT id,revision,kind,state,message,created_at AS "createdAt",updated_at AS "updatedAt" FROM assembly_operations WHERE draft_id=$1 ORDER BY created_at DESC',[id]),
       this.db.query(candView+' WHERE c.draft_id=$1 ORDER BY c.created_at DESC',[id]),this.db.query(runView+' WHERE c.draft_id=$1 ORDER BY r.created_at DESC',[id])]);
-    return {...draft,operations:ops,candidates,runs};
+    return {...draft,operations:ops,candidates,runs:runs.map(trialReport)};
   }
   async save(id:string,raw:unknown) {
     const body=record(raw),expected=revision(body.revision),config=normalizeDraft(body.config),description=field(body.description,'原始需求');
@@ -87,7 +89,10 @@ export class AssemblyService {
   async request(id:string,kind:'suggest'|'generate',raw:unknown) {
     const body=record(raw),expected=revision(body.revision),key=required(body.requestId,'请求编号',160);
     const message=kind==='suggest'?field(body.message,'补充说明'):'';
-    const payload={revision:expected,message};
+    if (body.generateWhenReady!==undefined && (kind!=='suggest' || typeof body.generateWhenReady!=='boolean'))
+      throw new BadRequestException('一键装配选项无效。');
+    const generateWhenReady=body.generateWhenReady===true;
+    const payload={revision:expected,message,...(generateWhenReady&&{generateWhenReady})};
     const op=await this.db.transaction(async m=>{
       const draft=await this.draft(id,m);
       const [existing]=await m.query('SELECT id,state,fingerprint FROM assembly_operations WHERE draft_id=$1 AND kind=$2 AND request_key=$3',[id,kind,key]);
@@ -100,24 +105,10 @@ export class AssemblyService {
       if(kind==='suggest'&&!draft.description&&!message) throw new BadRequestException('请描述智能体要做的工作。');
       const messages=message?[...draft.messages,{role:'user',content:message,requestId:key}]:draft.messages;
       if(message) await m.query('UPDATE assembly_drafts SET messages=$2::jsonb,updated_at=now() WHERE id=$1',[id,JSON.stringify(messages)]);
-      let prior,regression;
-      if(kind==='generate'){
-        await checkAssemblyTarget(m,draft.config,draft.baseRelease,true);
-        const base=draft.baseRelease?await publishedAssembly(m,draft.baseRelease):null;
-        [prior]=await m.query(`SELECT c.id,c.package_digest,r.id AS run_id FROM assembly_candidates c
-          LEFT JOIN LATERAL (SELECT id FROM assembly_runs WHERE candidate_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1) r ON true
-          WHERE c.draft_id=$1 ORDER BY c.created_at DESC,c.id DESC LIMIT 1`,[id]);
-        if(!prior && base) prior={id:base.candidateId,package_digest:base.packageDigest,run_id:base.runId};
-        [regression]=await m.query(`SELECT c.id,c.package_digest FROM assembly_candidates c
-          WHERE (c.draft_id=$1 OR c.id=$2)
-          AND c.config->>'agentId'=$4 AND c.config->>'capability'=$5 AND c.config->'criteria' <@ $6::jsonb
-          AND EXISTS(SELECT 1 FROM assembly_runs r WHERE r.candidate_id=c.id AND (c.draft_id=$1 OR r.id=$3) AND
-            r.assertions @> '[{"required":true,"passed":true}]')
-          ORDER BY (c.draft_id=$1) DESC,c.created_at DESC,c.id DESC LIMIT 1`,[id,base?.candidateId??null,base?.runId??null,draft.config.agentId,draft.config.capability,JSON.stringify(draft.config.criteria)]);
-      }
-      return enqueue(m,id,expected,kind,key,payload,{config:draft.config,description:draft.description,messages,
-        ...(prior?{priorCandidateId:prior.id,priorPackageDigest:prior.package_digest,priorRunId:prior.run_id}:{}),
-        ...(regression?{regressionCandidateId:regression.id,regressionPackageDigest:regression.package_digest}:{})});
+      const snapshot={config:draft.config,description:draft.description,messages};
+      if(kind==='suggest') return enqueue(m,id,expected,kind,key,payload,{...snapshot,...(generateWhenReady&&{generateWhenReady})});
+      await checkAssemblyTarget(m,draft.config,draft.baseRelease,true);
+      return enqueue(m,id,expected,kind,key,payload,{...snapshot,...await generationHistory(m,id,draft.config,draft.baseRelease)});
     });this.jobs.kick();return op;
   }
   async stop(id:string,opId:string) {
@@ -143,17 +134,7 @@ export class AssemblyService {
         const current=await this.draft(op.draft_id,m);
         const [job]=await m.query('SELECT state FROM assembly_operations WHERE id=$1 FOR UPDATE',[op.id]);
         if(job.state!=='running')return;
-        const userMessages=(list:{role:string;content:string}[])=>list.filter(m=>m.role==='user');
-        const stale=current.revision!==op.revision || fingerprint(userMessages(current.messages))!==fingerprint(userMessages(messages));
-        const response=result.kind==='clarification'?result.question:stale?'此建议属于之前的草稿修订，已保留在记录中。':'工作说明已整理，可编辑流程、验收标准与资源选择。';
-        const entry={role:'assistant',content:response,operationId:op.id,...(stale&&result.kind==='draft'?{proposal:result.config}:{})};
-        if(result.kind==='draft'&&!stale) {
-          const proposed=confirmedProposal(config,result.config,!!current.baseRelease);
-          await checkAssemblyTarget(m,proposed.config,current.baseRelease);
-          await m.query('UPDATE assembly_drafts SET config=$2::jsonb,suggestions=$3::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify(proposed.config),JSON.stringify(proposed.suggestions)]);
-        }
-        await m.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([entry])]);
-        await m.query("UPDATE assembly_operations SET state='completed',message=$2,updated_at=now() WHERE id=$1",[op.id,response]);
+        await completeAssistantTurn(m,op,current,result);
       });return;
     }
     const packagePath=join(this.root,'candidates',op.id);
@@ -201,6 +182,10 @@ export class AssemblyService {
       if(locked.state!=='running') return;
       await m.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
         VALUES($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8) ON CONFLICT(id) DO NOTHING`,[op.id,op.draft_id,op.revision,JSON.stringify(config),packagePath,sealed.packageDigest,JSON.stringify(resources),sealed.buildEnvironment]);
+      if(op.snapshot.assistantTurnId) {
+        const message={role:'assistant',content:`《${config.displayName}》v${config.version} 已生成，可以测试这个版本。`,operationId:op.id,candidateId:op.id};
+        await m.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([message])]);
+      }
       await m.query("UPDATE assembly_operations SET state='completed',message='智能体已生成，代码、资源和测试用例已保存。',updated_at=now() WHERE id=$1",[op.id]);
     });
   }
@@ -233,7 +218,7 @@ export class AssemblyService {
         if(existing.candidate_id!==candidateId||existing.run_id!==runId)throw new ConflictException('该版本已绑定其他候选或试跑。');
         return existing;
       }
-      requireCurrent(draft,c.revision);
+      if(draft.revision!==c.revision) throw new ConflictException('草稿在此次生成后已有修改，请选用当前草稿的生成记录并重新测试。');
       const [identity]=await m.query('SELECT lifecycle FROM agents WHERE id=$1 FOR SHARE',[agentId]);
       if(identity?.lifecycle==='deleting') throw new ConflictException('该智能体正在删除，请稍后重新发布。');
       if(draft.baseRelease) await publishedAssembly(m,draft.baseRelease);

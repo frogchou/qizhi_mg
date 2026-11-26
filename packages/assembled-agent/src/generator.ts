@@ -12,8 +12,9 @@ import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts } from './business-contracts.js';
 import { Config, Generated, object, type AssemblyConfig, type AssemblyResources, type PreviousCandidate, type Progress } from './types.js';
 
-const draftResponse=Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('draft')]),
-  question:Type.Union([Type.String(),Type.Null()]),config:Type.Union([Config,Type.Null()])},{additionalProperties:false});
+export type AssistantResponse = {kind:'clarification';question:string} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
+const draftResponse=Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('answer'),Type.Literal('draft')]),
+  reply:Type.Union([Type.String(),Type.Null()]),question:Type.Union([Type.String(),Type.Null()]),config:Type.Union([Config,Type.Null()])},{additionalProperties:false});
 // Keep provider structured output in the portable subset. Platform-side validation enforces the tighter bounds.
 function providerSchema(value:unknown):unknown {
   if (Array.isArray(value)) return value.map(providerSchema);
@@ -69,10 +70,13 @@ function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfi
   return draft;
 }
 export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;options?:unknown;workspacePath:string;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
-  Promise<{kind:'clarification';question:string}|{kind:'draft';config:AssemblyConfig}> {
-  const brief=boundedJson({description:input.description,config:input.config,messages:input.messages,options:input.options},512*1024,'工作说明及可选资源');
+  Promise<AssistantResponse> {
+  const messages=Array.isArray(input.messages)?input.messages.filter(object).map(({role,content})=>({role,content})):input.messages;
+  const brief=boundedJson({description:input.description,config:input.config,messages,options:input.options},512*1024,'工作说明及可选资源');
   const prompt=['你是栖知中台的智能体装配助手。根据用户委托、已有草稿与对话整理可编辑的工作说明，以中文撰写流程、验收条件。',
-    '若尚有会改变业务结果且无法合理推断的歧义，kind=clarification，仅给一条具体 question，config=null。已有答案时不要重复询问。',
+    '阅读原始需求、当前配置和历次对话，优先处理最后一条用户消息。用户询问当前配置、能力或操作且未请求修改时，kind=answer，在 reply 中简短答复，question 与 config 设为 null。',
+    '若仍有会改变业务结果且无法合理推断的歧义，kind=clarification，question 填一个具体问题，reply 和 config 为 null。已有答案时不要重复询问。',
+    '创建或调整时，结合当前配置给出完整新稿，同时在 reply 中面向用户具体说明本轮确定或改变的内容。需要资源时可指出建议及原因。程序生成、测试和发布状态由中台报告。',
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
     'resources 相关字段只能建议候选目录中存在的精确标识（精选资源 id@version）；未选知识库数组为空。保留已有手工决定。工作流程应说明输入、决策、交付和验收。',
@@ -85,7 +89,10 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       if (!object(response)) throw new Error('装配助手未返回工作说明。');
       if (response.kind==='clarification' && typeof response.question==='string' && response.question.trim() && response.question.length<=4_000)
         return {kind:'clarification',question:response.question.trim()};
-      if (response.kind==='draft') return {kind:'draft',config:catalogSuggestions(checkedConfig(response.config),input.options)};
+      const reply=typeof response.reply==='string'?response.reply.trim():'';
+      if (reply.length>4000) throw new Error('请将装配答复控制在 4000 字以内。');
+      if (response.kind==='answer' && reply && response.config==null && response.question==null) return {kind:'answer',reply};
+      if (response.kind==='draft') return {kind:'draft',config:catalogSuggestions(checkedConfig(response.config),input.options),...(reply&&{reply})};
       throw new Error('装配助手未返回有效的澄清或草稿。');
     } catch(error) {
       if (attempt===1) throw error;
@@ -141,6 +148,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     'MCP 的 reply.value 通常是标准 MCP 调用结果 {content:[{type:"text",text:"..."}],structuredContent?:{...},isError?:true}。遵循已登记的输入与输出 Schema。有 structuredContent 时取实际结构化值，否则按协议检查 content[].text 并在适用时解析 JSON。缺字段、错误或未验证时记录缺项或补问，不得自报成功。Skill 附件的完整字节可从 job.resources.skills[].files[].contentBase64 读取。下方仅列附件路径、摘要和短文本摘录，模板与示例属于工作规范。',
     '需要传递文件给子能力时 action.files=[{target,name,content}]，input[target] 必须是空数组。子调用回执及真实核验文件分别在 job.reply 与 job.files。最终把业务制品写入 action.artifacts（单文件名），output 是简明的结构化对象。明示模拟和未验证事项。',
     'inputFields/resultFields 描述真实业务数据。输入已有 brief 与 referenceMaterials，只声明额外字段。每个字段填写 name、description。简单字段另填 type（string、integer、number、boolean、strings 表示字符串数组、object 表示开放的对象）。数组和有固定成员的对象使用 schemaJson，填写 JSON Schema 字符串，例如 {"type":"array","items":{"type":"object","properties":{"count":{"type":"integer","minimum":0}},"required":["count"],"additionalProperties":false}}。数组可以嵌套数组。按业务约束声明 items、minItems/maxItems、minimum/maximum、minLength/maxLength、properties、required 与 additionalProperties。/output 断言涉及的所有顶层字段都要列入 resultFields。逐项核对与 finish.output、固定输入及断言的值、数组层级和元素类型。保留真实断言，补全字段契约。',
+    '工作说明要求在答复里直接展示正文、列表或结论时，finish.output.answer 使用字符串保存面向用户的完整正文，并在 resultFields 声明 answer，保留其他承诺的业务字段。桌面与验收共同读取此字段。仅要求文件时按原约定交付。',
     'cases 是独立的固定输入与预期结果，覆盖已确认的必需标准、正常样例和关键边界/失败。每个用例有非空 brief 的 JSON 对象字符串 inputJson，文本文件数组 files=[{name,content}]，required 事先指定。expect=[{path,operator,valueJson}] 用 JSON Pointer 检查最终那一轮的实际 Action，例如 /artifacts/0/content、/output/数字字段、/question、/input/query。operator=equals 或 contains。valueJson 为有效 JSON 字面值的字符串。至少一个必需用例验证真实的业务值，不能只验证 kind；测试使用的样例和预期常量不能抄进业务程序。',
     '试跑中上传的资料、知识库实际检索、用户答复、真实只读 MCP 仍按真实资料处理。job.trial 只是执行范围标识，不能用它把所有资料统称 simulated。每个工具步骤使用平台单独返回的 mode。模拟发布的回执标为模拟，缺失的回执标为未验证。',
     '自动用例不用在线服务。若需要跨轮，每个预设 replies=[{kind,valueJson}] 对应实际 Action。model 的 JSON 值是字符串，user 是 {"answer":"..."}。只读 MCP 可以用真实结构的固定回执 {"mode":"real","value":{"content":[{"type":"text","text":"..."}]}}，模拟工具用 mode=simulated。capability 是 {"status":"succeeded","output":{...},"evidence":[],"risks":[]}。自动用例报告会标明预设回执。省略步骤就用 []，断言对当前决策。',sdkText,

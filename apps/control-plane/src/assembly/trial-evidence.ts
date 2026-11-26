@@ -4,16 +4,31 @@ import { resolve } from 'node:path';
 import type { DataSource } from 'typeorm';
 import type { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import type { ExecutionProof } from '../tasks/delivery-acceptance.js';
-import type { Assertion } from './rules.js';
+import { trialAgent, type Assertion } from './rules.js';
+
+export function trialOutputProofs(output:unknown):ExecutionProof[] {
+  if(!output || typeof output!=='object' || Array.isArray(output)) return [];
+  return Object.entries(output).slice(0,24).map(([key,value])=>{
+    const encoded=JSON.stringify(value);
+    const description=encoded.length>480 ? '值节选 '+encoded.slice(0,480) : '完整值 '+encoded;
+    return {node:'candidate',source:'trial-output:'+key.slice(0,160),
+      text:'本次样例实际返回的结构化业务字段 '+key.slice(0,100)+'。'+description};
+  });
+}
 
 /** The evaluator can compare frozen input with the archived output, including structured text without a narrative answer. */
 export async function assemblyEvidence(db:DataSource,workspaces:TaskWorkspaceService,taskId:string) {
-  const [run]=await db.query(`SELECT c.config->'criteria' AS criteria,r.assertions,c.package_digest FROM assembly_runs r JOIN assembly_candidates c ON c.id=r.candidate_id WHERE r.task_id=$1`,[taskId]);
+  const [run]=await db.query(`SELECT c.config->'criteria' AS criteria,r.assertions,
+    (SELECT n.output->'output' FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
+      WHERE p.task_id=t.id AND p.version=1 AND t.revision_number=0 AND c.package_digest=r.package_digest
+        AND n.node_key='candidate' AND n.agent_id=$2 AND n.state='completed' AND n.output->>'status'='succeeded'
+      LIMIT 1) AS "businessOutput"
+    FROM assembly_runs r JOIN assembly_candidates c ON c.id=r.candidate_id JOIN tasks t ON t.id=r.task_id WHERE r.task_id=$1`,[taskId,trialAgent]);
   const versions=run?[]:await db.query(`SELECT DISTINCT rel.agent_id,rel.version,c.config->'criteria' AS criteria
     FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id JOIN assembly_releases rel ON rel.agent_id=n.agent_id AND rel.version=n.agent_version
     JOIN assembly_candidates c ON c.id=rel.candidate_id WHERE p.task_id=$1 AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1)`,[taskId]);
   if(!run&&!versions.length)return;
-  const proofs:ExecutionProof[]=[];
+  const proofs=trialOutputProofs(run?.businessOutput);
   const [dialogs,receipts]=await Promise.all([
     db.query(`SELECT q.id,q.title,q.answer FROM task_interactions q JOIN task_nodes n ON n.id=q.task_node_id JOIN task_plans p ON p.id=n.plan_id
       WHERE q.task_id=$1 AND q.state='resumed' AND p.version=(SELECT max(version) FROM task_plans WHERE task_id=$1) ORDER BY q.requested_at LIMIT 16`,[taskId]),

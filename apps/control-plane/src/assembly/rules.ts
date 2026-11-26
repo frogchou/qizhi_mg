@@ -53,10 +53,14 @@ export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgradin
   return {config,suggestions};
 }
 export type Assertion={name:string;required:boolean;passed:boolean;message:string};
-export function assertPublishable(c:{id:string;packageDigest:string},run:{candidateId:string;packageDigest:string;state:string;accepted:boolean;assertions:{required:boolean;passed:boolean}[]}) {
+type TestedRun = {candidateId:string;packageDigest:string;assertions:{required:boolean;passed:boolean}[]};
+export function assertTestedSnapshot(c:{id:string;packageDigest:string},run:TestedRun) {
   if(c.id!==run.candidateId||c.packageDigest!==run.packageDigest) throw new ConflictException('试跑记录与所选候选快照不匹配。');
-  if(run.state!=='accepted'||!run.accepted) throw new ConflictException('样例工单需完成验收，并由装配者认可此次试跑。');
   if(!run.assertions.some(a=>a.required)||run.assertions.some(a=>a.required&&!a.passed)) throw new ConflictException('仍有必需的自动测试未通过。');
+}
+export function assertPublishable(c:{id:string;packageDigest:string},run:TestedRun & {state:string;accepted:boolean}) {
+  assertTestedSnapshot(c,run);
+  if(run.state!=='accepted'||!run.accepted) throw new ConflictException('样例工单需完成验收，并由装配者认可此次试跑。');
 }
 export function intersectDatasets(factory:string[],task:string[]|null,selections:string[][]) {
   return factory.filter(id=>task?.includes(id)&&selections.every(list=>list.includes(id)));

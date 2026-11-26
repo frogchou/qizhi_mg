@@ -82,6 +82,13 @@ it('keeps a consequential ambiguity as a question and accepts a distinct non-wri
   await expect(proposeConfig({...request,runner:inertRunner({kind:'draft',question:null,config})}))
     .resolves.toEqual({kind:'draft',config});
 });
+it('answers a consultation without producing a draft and explains concrete changes in a follow-up',async()=>{
+  const request={description:'核对库存',workspacePath};
+  await expect(proposeConfig({...request,runner:inertRunner({kind:'answer',reply:'目前按仓库编号汇总，还可以改用 SKU。',question:null,config:null})}))
+    .resolves.toEqual({kind:'answer',reply:'目前按仓库编号汇总，还可以改用 SKU。'});
+  await expect(proposeConfig({...request,runner:inertRunner({kind:'draft',reply:'已按 SKU 汇总，交付表增加库存数量。',question:null,config})}))
+    .resolves.toEqual({kind:'draft',reply:'已按 SKU 汇总，交付表增加库存数量。',config});
+});
 it('corrects a display label returned in the capability field before accepting a real-language draft',async()=>{
   const responses=[{...config,capability:'库存核对'},config];
   const runner={async run(input:CodexRunInput) {

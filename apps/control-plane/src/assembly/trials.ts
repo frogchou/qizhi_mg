@@ -8,25 +8,78 @@ import { runAssertions } from '../../../../packages/assembled-agent/src/index.js
 import { sourceFiles, verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 import { toTypeBoxSchema } from '../planning/capability-schema.js';
 import { authorizeIntake, lockAuthorizedPins } from '../tasks/capability-scope.js';
+import type { Criterion, Finding } from '../tasks/delivery-acceptance.js';
 import { TASK_INPUT_OWNER, type TaskInputService } from '../tasks/task-input.service.js';
 import type { TaskActivityService } from '../observability/task-activity.service.js';
 import type { TaskSchedulerService } from '../tasks/task-scheduler.service.js';
 import type { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import type { TaskSessionService } from '../tasks/task-session.service.js';
 import { enqueue, type Operation } from './operations.js';
-import { assertPublishable, field, fingerprint, record, required, stringList, trialAgent, trialCapability, trialVersion, type DraftConfig } from './rules.js';
+import { assertTestedSnapshot, field, fingerprint, record, required, stringList, trialAgent, trialCapability, trialVersion, type Assertion, type DraftConfig } from './rules.js';
 
-export const runView=`SELECT r.id,r.candidate_id AS "candidateId",r.task_id AS "taskId",r.package_digest AS "packageDigest",t.state,r.feedback,r.accepted,
-  r.assertions,r.created_at AS "createdAt",coalesce(latest.criteria,'[]') AS criteria,coalesce(latest.assessment->'items','[]') AS findings,
+// Historical assessments can omit a collection or store JSON null. Empty collections
+// supply no evidence and must not prevent the other trials in a draft from loading.
+const jsonArray=(column:string)=>`CASE WHEN jsonb_typeof(${column})='array' THEN ${column} ELSE '[]'::jsonb END`;
+export const runView=`SELECT r.id,r.candidate_id AS "candidateId",r.task_id AS "taskId",r.package_digest AS "packageDigest",c.package_digest AS "candidateDigest",t.state,r.feedback,r.accepted,
+  ${jsonArray('r.assertions')} AS assertions,r.created_at AS "createdAt",${jsonArray('latest.criteria')} AS criteria,${jsonArray("latest.assessment->'items'")} AS findings,
+  latest.id AS "reviewId",latest.round AS "reviewRound",latest.decision AS "reviewDecision",latest.decided_at AS "reviewDecidedAt",
+  ARRAY(SELECT e->>'id' FROM jsonb_array_elements(${jsonArray("latest.assessment->'evidence'")}) e
+    WHERE e->>'source' <> '' AND e->>'source' !~ '^(trial-assertion|input|approved-config):') AS "reviewEvidenceIds",
+  (EXISTS (SELECT 1 FROM task_artifacts a WHERE a.task_id=t.id AND a.task_node_id=sample.id AND
+      sample.output->'artifacts' @> jsonb_build_array(jsonb_build_object('path',a.original_path,'sha256',a.sha256)))
+    OR EXISTS (SELECT 1 FROM jsonb_array_elements(${jsonArray("latest.assessment->'deliveries'")}) d
+      WHERE d->>'node'='candidate' AND jsonb_typeof(d->'answer')='string' AND btrim(d->>'answer')<>'')) AS "hasReviewableDelivery",
   coalesce((SELECT jsonb_agg((coalesce(log.receipt,'{}'::jsonb)-'result') || jsonb_build_object('status',log.status,'requestKey',log.request_key) ORDER BY log.created_at)
     FROM assembly_tool_receipts log WHERE log.task_id=t.id),'[]'::jsonb) AS receipts,
-  (t.revision_number=0 AND EXISTS(SELECT 1 FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
-    WHERE p.task_id=t.id AND p.version=1 AND n.node_key='candidate' AND n.agent_id='mg-assembly-trial' AND n.state='completed' AND n.output->>'status'='succeeded')) AS "candidateCompleted"
+  (t.revision_number=0 AND sample.id IS NOT NULL) AS "candidateCompleted"
   FROM assembly_runs r JOIN tasks t ON t.id=r.task_id JOIN assembly_candidates c ON c.id=r.candidate_id
-  LEFT JOIN LATERAL (SELECT criteria,assessment FROM task_acceptance_rounds WHERE task_id=t.id AND revision_number=t.revision_number ORDER BY round DESC LIMIT 1) latest ON true`;
-export function verifyBusinessCriteria(run:{candidateCompleted:boolean;criteria:{id:string;priority:string}[];findings:{id:string;status:string}[]}) {
-  if(!run.candidateCompleted||!run.criteria.some(v=>v.priority==='required') || run.criteria.some(v=>v.priority==='required' && !run.findings.some(f=>f.id===v.id && f.status==='met')))
-    throw new ConflictException('样例仍有未获证实的必需条件，请查看工单逐项验收并重新试跑。');
+  LEFT JOIN LATERAL (SELECT n.id,n.output FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
+    WHERE p.task_id=t.id AND p.version=1 AND n.node_key='candidate' AND n.agent_id='mg-assembly-trial'
+      AND n.state='completed' AND n.output->>'status'='succeeded' LIMIT 1) sample ON true
+  LEFT JOIN LATERAL (SELECT id,round,criteria,assessment,decision,decided_at FROM task_acceptance_rounds
+    WHERE task_id=t.id AND revision_number=t.revision_number ORDER BY round DESC LIMIT 1) latest ON true`;
+
+type TrialAssessment = {
+  state:string;candidateCompleted:boolean;reviewDecision:string|null;reviewEvidenceIds:string[];hasReviewableDelivery:boolean;
+  criteria:{id:string;priority:string}[];findings:{id:string;status:string;evidenceIds?:string[]}[];
+};
+type TrialRow = Omit<TrialAssessment,'criteria'|'findings'> & {
+  id:string;candidateId:string;taskId:string;packageDigest:string;candidateDigest:string;feedback:string|null;accepted:boolean;
+  criteria:Criterion[];findings:Finding[];assertions:Assertion[];createdAt:Date;
+  reviewId:string|null;reviewRound:number|null;reviewDecidedAt:Date|null;receipts:unknown[];
+};
+const reviewErrors = {
+  candidate_incomplete:'没有本次生成版本执行成功的记录，请重新测试。',
+  no_criteria:'缺少必需的样例验收条件，请核对工作说明后重新测试。',
+  missing:'样例缺少必需的交付内容，请按逐项意见修正后重新测试。',
+  unassessed:'样例缺少必需条件的核验记录，请核对工单后重新测试。',
+  no_evidence:'本次样例缺少可供人工核对的交付或证据，请补充样例后重新测试。',
+  needs_review:'必需项待人工核实，请查看交付成果，在本轮工单确认验收后再认可测试结果。',
+} as const;
+type BusinessStatus = keyof typeof reviewErrors | 'met' | 'human_confirmed';
+export function businessReview(run:TrialAssessment): {status:BusinessStatus;criteriaIds:string[]} {
+  if(!run.candidateCompleted) return {status:'candidate_incomplete',criteriaIds:[]};
+  const required=run.criteria.filter(c=>c.priority==='required');
+  if(!required.length) return {status:'no_criteria',criteriaIds:[]};
+  const findings=new Map(run.findings.map(f=>[f.id,f]));
+  const unresolved=required.filter(c=>findings.get(c.id)?.status!=='met').map(c=>c.id);
+  if(!unresolved.length) return {status:'met',criteriaIds:[]};
+  const missing=unresolved.filter(id=>findings.get(id)?.status==='missing');
+  if(missing.length) return {status:'missing',criteriaIds:missing};
+  const unassessed=unresolved.filter(id=>findings.get(id)?.status!=='uncertain');
+  if(unassessed.length) return {status:'unassessed',criteriaIds:unassessed};
+  const withoutEvidence=unresolved.filter(id=>!run.hasReviewableDelivery &&
+    !findings.get(id)?.evidenceIds?.some(e=>run.reviewEvidenceIds.includes(e)));
+  if(withoutEvidence.length) return {status:'no_evidence',criteriaIds:withoutEvidence};
+  return {status:run.state==='accepted' && run.reviewDecision==='accept'?'human_confirmed':'needs_review',criteriaIds:unresolved};
+}
+export function verifyBusinessCriteria(run:TrialAssessment) {
+  const {status}=businessReview(run);
+  if(status!=='met' && status!=='human_confirmed') throw new ConflictException(reviewErrors[status]);
+}
+export function trialReport(row:TrialRow) {
+  const {candidateDigest,reviewEvidenceIds,hasReviewableDelivery,...result}=row;
+  return {...result,businessReview:businessReview(row)};
 }
 export class AssemblyTrials {
   constructor(private db:DataSource,private workspaces:TaskWorkspaceService,private inputs:TaskInputService,private sessions:TaskSessionService,
@@ -125,21 +178,29 @@ export class AssemblyTrials {
     await this.scheduler.advance(taskId);
   }
   async accept(draft:string,id:string,raw:unknown) {
-    const feedback=field(record(raw??{}).feedback,'验收意见',4000);
+    const body=record(raw??{}),feedback=field(body.feedback,'验收意见',4000);
     return this.db.transaction(async manager=>{
+      const [editable]=await manager.query('SELECT id FROM assembly_drafts WHERE id=$1 AND deleted_at IS NULL FOR SHARE',[draft]);
+      if(!editable) throw new NotFoundException('未找到该装配草稿。');
       const [r]=await manager.query(runView+' WHERE c.draft_id=$1 AND r.id=$2 FOR UPDATE OF r,t',[draft,id]);
       if(!r) throw new NotFoundException('未找到该工单。');
-      if(r.accepted) return {accepted:true,state:r.state};
+      if((body.candidateId!==undefined && body.candidateId!==r.candidateId) ||
+        (body.packageDigest!==undefined && body.packageDigest!==r.packageDigest))
+        throw new ConflictException('试跑记录与所选候选快照不匹配。');
+      if(body.reviewId!==undefined && body.reviewId!==r.reviewId)
+        throw new ConflictException('验收轮次已变化，请刷新测试记录后重试。');
+      assertTestedSnapshot({id:r.candidateId,packageDigest:r.candidateDigest},r);
       if(!['accepted','awaiting_review'].includes(r.state)) throw new ConflictException('试跑尚未完成。');
       verifyBusinessCriteria(r);
-      assertPublishable({id:r.candidateId,packageDigest:r.packageDigest},{...r,state:'accepted',accepted:true});
+      if(r.accepted && r.state==='accepted') return {accepted:true,state:r.state,feedback:r.feedback};
       if(r.state==='awaiting_review') {
-        await manager.query("UPDATE task_acceptance_rounds SET decision='accept' WHERE id=(SELECT id FROM task_acceptance_rounds WHERE task_id=$1 ORDER BY round DESC LIMIT 1) AND decision IS NULL",[r.taskId]);
+        const [,changed]=await manager.query("UPDATE task_acceptance_rounds SET decision='accept',decided_at=now() WHERE id=$1 AND task_id=$2 AND decision IS NULL",[r.reviewId,r.taskId]);
+        if(!changed) throw new ConflictException('验收轮次已变化，请刷新测试记录后重试。');
         await manager.query("UPDATE tasks SET state='accepted',updated_at=now() WHERE id=$1",[r.taskId]);
       }
       await manager.query('UPDATE assembly_runs SET accepted=true,feedback=$2 WHERE id=$1',[id,feedback]);
       await manager.query("INSERT INTO task_activity_events(task_id,kind,state,message,source) VALUES($1,'trial_user_accepted','accepted','装配者认可了本次样例交付。','control_plane')",[r.taskId]);
-      return {accepted:true,state:'accepted'};
+      return {accepted:true,state:'accepted',feedback};
     });
   }
 }

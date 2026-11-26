@@ -203,4 +203,77 @@ describe('upgrading an exact published assembly', () => {
     await registry.approve(agentId,version);
     expect((await post(route,{config:baseConfig(agentId,'2.0.0')})).statusCode).toBe(409);
   });
+
+  it('uses the current work order decision for uncertain delivery, then recognizes and publishes the sealed run exactly once', async () => {
+    const draft=(await post(route,{config:baseConfig('reviewed-artwork')})).json();
+    const id=randomUUID();
+    const digest=await saveCandidate(id,draft.id,1,draft.config,join(root,'assembly','candidates',id));
+    const runId=await acceptedRun(id,digest);
+    const path=route+'/'+draft.id;
+    const [{task_id:taskId}]=await db.query('SELECT task_id FROM assembly_runs WHERE id=$1',[runId]);
+    const [previous]=await db.query('SELECT id FROM task_acceptance_rounds WHERE task_id=$1',[taskId]);
+    const reviewId=randomUUID();
+    const criteria=[{id:'R1',priority:'required',requirement:'画面能体现诗意'}];
+    const assessment={items:[{id:'R1',status:'uncertain',reason:'需要核对画面',evidenceIds:['E12']}],
+      evidence:[{id:'E12',node:'candidate',source:'artifact:painting.png',text:'该工单的已归档图片'}],deliveries:null};
+    await db.query('UPDATE assembly_runs SET accepted=false,feedback=NULL WHERE id=$1',[runId]);
+    await db.query("UPDATE tasks SET state='awaiting_review' WHERE id=$1",[taskId]);
+    await db.query("UPDATE task_acceptance_rounds SET decision='accept',decided_at=now() WHERE id=$1",[previous.id]);
+    await db.query('INSERT INTO task_acceptance_rounds(id,task_id,round,criteria,assessment) VALUES($1,$2,2,$3,$4)',
+      [reviewId,taskId,JSON.stringify(criteria),assessment]);
+    const read=async()=>(await app.inject({method:'GET',url:path,headers})).json().runs[0];
+    const recognize=(body:Record<string,unknown>)=>post(path+'/runs/'+runId+'/accept',body);
+    const submit=()=>post(path+'/publish',{candidateId:id,runId,requestId:'submit-reviewed'});
+    expect(await read()).toMatchObject({state:'awaiting_review',accepted:false,reviewId,reviewDecision:null,
+      reviewRound:2,businessReview:{status:'needs_review',criteriaIds:['R1']}});
+    expect((await recognize({feedback:'通过'})).statusCode).toBe(409);
+    expect((await submit()).statusCode).toBe(409);
+    expect((await post('/v1/tasks/'+taskId+'/review',{decision:'accept',reviewId})).statusCode).toBe(201);
+    expect(await read()).toMatchObject({state:'accepted',accepted:false,reviewDecision:'accept',reviewDecidedAt:expect.any(String),
+      businessReview:{status:'human_confirmed',criteriaIds:['R1']},findings:assessment.items});
+    expect((await submit()).statusCode).toBe(409);
+    for (const mismatch of [{candidateId:'other'},{packageDigest:'other'},{reviewId:previous.id}])
+      expect((await recognize({feedback:'通过',...mismatch})).statusCode).toBe(409);
+    const body={candidateId:id,packageDigest:digest,reviewId,feedback:'已查看图片，画面体现诗意。'};
+    const recognized=await Promise.all([recognize(body),recognize(body)]);
+    expect(recognized.map(r=>r.statusCode)).toEqual([201,201]);
+    expect(await read()).toMatchObject({accepted:true,feedback:body.feedback,findings:assessment.items});
+    expect(await db.query("SELECT kind FROM task_activity_events WHERE task_id=$1 AND kind='trial_user_accepted'",[taskId]))
+      .toEqual([{kind:'trial_user_accepted'}]);
+    expect((await submit()).json()).toMatchObject({candidateId:id,packageDigest:digest,state:'pending_review'});
+    expect(await db.query('SELECT run_id FROM assembly_releases WHERE candidate_id=$1',[id])).toEqual([{run_id:runId}]);
+  });
+
+  it('keeps historical null assessments readable and blocks recognition of stale evidence or broken fixed checks', async () => {
+    const draft=(await post(route,{config:baseConfig('incomplete-artwork')})).json(), id=randomUUID();
+    const digest=await saveCandidate(id,draft.id,1,draft.config,join(root,'assembly','candidates',id));
+    const runId=await acceptedRun(id,digest), path=route+'/'+draft.id;
+    const [{task_id:taskId}]=await db.query('SELECT task_id FROM assembly_runs WHERE id=$1',[runId]);
+    const read=async()=>(await app.inject({method:'GET',url:path,headers})).json().runs[0];
+    const accept=()=>post(path+'/runs/'+runId+'/accept',{feedback:'通过'});
+    await db.query('UPDATE assembly_runs SET accepted=false WHERE id=$1',[runId]);
+    const setAssessment=(assessment:unknown)=>db.query("UPDATE task_acceptance_rounds SET decision='accept',assessment=$2 WHERE task_id=$1",[taskId,assessment]);
+    const uncertain={id:'diff',status:'uncertain',evidenceIds:['E1']};
+    await setAssessment({items:[uncertain],evidence:null,deliveries:{}});
+    expect((await read()).businessReview.status).toBe('no_evidence');
+    expect((await accept()).statusCode).toBe(409);
+    await setAssessment({items:[uncertain],evidence:[{id:'E1',source:'trial-assertion:numeric',node:'candidate'}],
+      deliveries:[{node:'someone-else',answer:'另一节点的内容'}]});
+    expect((await read()).businessReview.status).toBe('no_evidence');
+    await setAssessment({items:[{...uncertain,status:'missing'}],deliveries:[{node:'candidate',answer:'不完整的交付'}]});
+    expect((await read()).businessReview.status).toBe('missing');
+    expect((await accept()).statusCode).toBe(409);
+    await setAssessment({items:[uncertain],deliveries:[{node:'candidate',answer:'可人工核对的交付'}]});
+    await db.query("UPDATE tasks SET revision_number=1 WHERE id=$1",[taskId]);
+    expect((await read()).businessReview.status).toBe('candidate_incomplete');
+    expect((await accept()).statusCode).toBe(409);
+    await db.query("UPDATE tasks SET revision_number=0 WHERE id=$1",[taskId]);
+    await db.query("UPDATE assembly_runs SET package_digest='another-package' WHERE id=$1",[runId]);
+    expect((await accept()).statusCode).toBe(409);
+    await db.query('UPDATE assembly_runs SET package_digest=$2,assertions=$3 WHERE id=$1',
+      [runId,digest,JSON.stringify([{name:'留白比例',required:true,passed:false,message:'/blankRegions 不符'}])]);
+    expect((await accept()).statusCode).toBe(409);
+    expect((await post(path+'/publish',{candidateId:id,runId,requestId:'wrong'})).statusCode).toBe(409);
+    expect((await read()).accepted).toBe(false);
+  });
 });

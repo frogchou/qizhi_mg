@@ -6,8 +6,8 @@
 
 | 表 | 字段与约束 |
 | --- | --- |
-| `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 保存澄清记录。`base_release` 记录来源快照，新建升级存储 `agentId`、`version`、`candidateId`、`runId` 和 `packageDigest`，历史记录支持仅有标识及版本，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
-| `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
+| `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 依次保存用户与助手的消息。用户消息的 `requestId` 标识提交，助手消息的 `operationId` 标识答复作业，`generationId` 指向自动排入的生成作业，生成完成消息的 `candidateId` 对应实际可测试的程序。`base_release` 记录来源快照，新建升级存储 `agentId`、`version`、`candidateId`、`runId` 和 `packageDigest`，历史记录支持仅有标识及版本，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
+| `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。对话作业的 `generateWhenReady` 表示本轮可以自动生成，子作业的 `assistantTurnId` 关联发起它的对话作业。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
 | `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识，`created_at` 为封存时间。 |
 | `assembly_runs` | `id` 为试跑编号，`candidate_id/package_digest` 是被测快照，`task_id` 唯一引用执行工单。`request_key/fingerprint` 保护样例的重复提交，`assertions` 保存必需标记、期望比较结果和说明，`accepted/feedback` 保存装配者决定，`created_at` 为受理时间。 |
 | `assembly_releases` | `agent_id/version` 联合主键，`candidate_id` 唯一，`run_id` 指向对应的已认可试跑。`package_digest/package_path` 固定发布内容及唯一目录，`state` 区分登记中和已登记，`request_key/created_at` 记录提交。正式审批状态以 `agent_versions.status` 为准。 |
