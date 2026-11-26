@@ -18,6 +18,8 @@
 
 ## 栖知生产线管理
 
+从历史安装版本复制独立程序、修改能力说明和托管写作职责，以及登记新版实现的接口见[已安装智能体的版本升级](INSTALLED_UPGRADES.md)。
+
 管理员通过 `GET /v1/factory/packages` 查看服务端已部署的声明包。使用 `POST /v1/factory/releases` 传入 `intent=create|upgrade` 和 `packageName` 可登记已有包，也可传 `template=codex-text`、`agentId`、`displayName`、`version`、`description`、`instructions` 创建文本智能体。每个新版本先进入 pending_review；版本的首次运行由已有的 approve 接口触发。模板细节见 [文本智能体](../../../../packages/managed-text/README.md)。
 
 `POST /v1/factory/agents/:agentId/versions/:version/offline` 将 ready 版本置为 draining，随后撤销节点管理器的启动记录并置为 offline。已取得执行资格的任务可继续完成。可重试中断的下线；服务启动时会恢复中断的下线并将中断的审核退回待审核。已下线版本通过 approve 重新自检后才可用于新任务。升级创建独立待审版本，操作员可选择旧版本的下线时机。

@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { DataSource, EntityManager } from 'typeorm';
 import { fingerprint, type DraftConfig } from './rules.js';
 
-export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string}[];taskId?:string;candidateId?:string;priorCandidateId?:string;priorRunId?:string;regressionCandidateId?:string;inputIds?:string[];input?:Record<string,unknown>;goal?:string};
+export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string}[];taskId?:string;candidateId?:string;
+  priorCandidateId?:string;priorPackageDigest?:string;priorRunId?:string;regressionCandidateId?:string;regressionPackageDigest?:string;
+  inputIds?:string[];input?:Record<string,unknown>;goal?:string};
 export type Operation={id:string;draft_id:string;revision:number;kind:'suggest'|'generate'|'trial';snapshot:Snapshot};
 type Handler=(op:Operation,signal:AbortSignal,progress:(text:string)=>Promise<void>)=>Promise<void>;
 export async function enqueue(manager:EntityManager,draftId:string,revision:number,kind:Operation['kind'],key:string,payload:unknown,snapshot:Snapshot,id=randomUUID()) {
@@ -69,12 +71,14 @@ export class AssemblyOperations {
       } catch(e) {
         if(this.closing&&controller.signal.aborted) return;
         const message=errorText(e);
-        const [,changed]=await this.db.query("UPDATE assembly_operations SET state='failed',message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message]);
-        if(changed && op.kind==='trial') {
-          await this.db.query("UPDATE tasks SET state='failed', updated_at=now() WHERE id=$1 AND state='assembly_preparing'",[op.snapshot.taskId]);
-          await this.db.query(`INSERT INTO task_activity_events(task_id,kind,state,source,message,detail)
+        // A failed test must become visible together with its task state and the reason shown in the timeline.
+        await lock.manager.transaction(async tx=>{
+          const [,changed]=await tx.query("UPDATE assembly_operations SET state='failed',message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message]);
+          if(!changed || op.kind!=='trial') return;
+          await tx.query("UPDATE tasks SET state='failed', updated_at=now() WHERE id=$1 AND state='assembly_preparing'",[op.snapshot.taskId]);
+          await tx.query(`INSERT INTO task_activity_events(task_id,kind,state,source,message,detail)
             SELECT id,'assembly_trial_failed','failed','control_plane',$2,'{}'::jsonb FROM tasks WHERE id=$1 AND state='failed'`,[op.snapshot.taskId,message]);
-        }
+        });
         console.error('[assembly]',op.kind,op.id,message);
       }
     } finally {

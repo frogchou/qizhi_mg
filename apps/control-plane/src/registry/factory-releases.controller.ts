@@ -14,7 +14,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AdminAuthGuard } from '../config/auth.guard.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
@@ -32,6 +32,7 @@ import {
   type ReleaseRequest,
 } from './managed-release.js';
 import { RegistryService } from './registry.service.js';
+import { installedUpgradePrefix } from './installed-package-files.js';
 
 @Controller('/v1/factory')
 @UseGuards(AdminAuthGuard)
@@ -58,7 +59,7 @@ export class FactoryReleaseController {
 
   @Get('assembly-options')
   async assemblyOptions() {
-    const [catalog, capabilities, versions] = await Promise.all([loadWritingCatalog(), this.capabilities.listReady(), this.registry.list()]);
+    const [catalog, capabilities, versions] = await Promise.all([loadWritingCatalog(), this.capabilities.listReady(), this.registry.list(false,true)]);
     const latest = new Map<string, (typeof versions)[number]>();
     for (const row of versions) {
       if (['deleted', 'deleting'].includes(row.status)) continue;
@@ -66,7 +67,7 @@ export class FactoryReleaseController {
       if (!prior || newer(row.version, prior.version)) latest.set(row.agentId, row);
     }
     const profiles = await Promise.all([...latest.values()].map(async row => {
-      try { return { ...(await publishedTextProfile(this.root, row.agentId, row.version)), status: row.status }; }
+      try { return { ...(await publishedTextProfile(this.root, row.agentId, row.version, row.packagePath)), status: row.status }; }
       catch { return null; } // Native packages do not have a managed writing profile.
     }));
     return {
@@ -80,12 +81,14 @@ export class FactoryReleaseController {
   }
   @Get('packages')
   async catalog() {
-    const versions = await this.registry.list(true);
+    const versions = await this.registry.list(true,true);
     const statuses = new Map(versions.map((row) => [row.agentId + '@' + row.version, row.status]));
-    const entries = await readdir(this.root, { withFileTypes: true });
+    const registeredPaths = new Set(versions.map(row => row.packagePath));
+    const root = await realpath(this.root);
+    const entries = await readdir(root, { withFileTypes: true });
     const found = await Promise.all(
       entries
-        .filter((e) => e.isDirectory() && packageKey.test(e.name))
+        .filter((e) => e.isDirectory() && packageKey.test(e.name) && (!e.name.startsWith(installedUpgradePrefix) || registeredPaths.has(join(root,e.name))))
         .map(async (e) => {
           try {
             const { manifest: m } = await declaredPackage(this.root, e.name);
@@ -121,7 +124,9 @@ export class FactoryReleaseController {
   }
 
   private async publish(body: ReleaseRequest) {
+    if (Object.hasOwn(body, 'baseVersion') || Object.hasOwn(body, 'capabilities')) return this.registry.upgradeInstalled(this.root, body);
     let packageName = body.packageName;
+    let installedPath: string | undefined;
     let id: string, version: string;
     const draft = body.template === 'codex-text' ? templateDeclaration(body) : undefined;
     if (draft) {
@@ -135,8 +140,8 @@ export class FactoryReleaseController {
       }
       ({ agentId: id, version } = draft);
     } else {
-      if (body.resources !== undefined) throw new BadRequestException('已部署包的资源由版本声明确定。');
-      if (body.template !== undefined || typeof packageName !== 'string' || !packageKey.test(packageName))
+      if (Object.keys(body).some(key => !['intent','packageName','agentId'].includes(key))) throw new BadRequestException('已部署包只接受目录和对应的智能体标识。');
+      if (typeof packageName !== 'string' || !packageKey.test(packageName))
         throw new BadRequestException('请选择有效的包目录');
       let pkg;
       try {
@@ -146,34 +151,45 @@ export class FactoryReleaseController {
       }
       id = pkg.manifest.agentId;
       version = pkg.manifest.version;
+      installedPath = pkg.dir;
       if (body.agentId !== undefined && body.agentId !== id)
         throw new BadRequestException('包的智能体标识与所选智能体不一致');
     }
-    const history = (await this.registry.list(true)).filter((r) => r.agentId === id);
+    const history = (await this.registry.list(true,true)).filter((r) => r.agentId === id);
     if (history.some(r=>r.status==='deleting') && (await this.registry.status(id)).status==='deleting')
       throw new ConflictException({code:'agent_busy',message:'当前智能体正在删除。'});
     if(history.some(r=>r.status==='deleting' && r.version===version))throw new ConflictException('此版本正在删除。');
     const retired = history.filter(r=>r.status==='deleted');
     const versions = history.filter(r=>r.status!=='deleted');
-    const same = versions.find((r) => r.version === version);
-    // Manual registration may follow the directory watcher. Report the existing version without rerunning checks.
-    if (same && !draft) {
-      await this.registry.verifyPublishedPath(id,version,join(this.root,packageName!));
-      return {agentId:id,version,status:same.status};
+    const restore = body.intent === 'create' && retired.length > 0 && !versions.length;
+    // The same locked registration can reconcile a watcher discovery without executing the package.
+    if (installedPath) {
+      const record = await this.registry.discover(installedPath, 'admin', restore, { intent:body.intent, agentId:id, version });
+      return {agentId:record.agentId,version:record.version,status:record.status};
     }
+    const same = versions.find((r) => r.version === version);
     if (retired.some(r=>!newer(version,r.version))) throw new ConflictException('历史版本已删除，请发布严格高于所有已删除版本的新版本。');
     if (same) throw new ConflictException('该版本已登记，请选择新版本号');
     if (body.intent === 'create' && versions.length)
       throw new ConflictException('该智能体已存在，请使用升级');
     if (body.intent === 'upgrade' && (!versions.length || versions.some((r) => !newer(version, r.version))))
       throw new ConflictException('升级需选择已有智能体，并发布更高版本');
+    if (draft && body.intent === 'upgrade') {
+      const latest = versions.reduce((a,b) => newer(a.version,b.version) ? a : b);
+      try { await publishedTextProfile(this.root,id,latest.version,latest.packagePath); }
+      catch { throw new ConflictException('该智能体需要从所选安装版本或同身份的新版实现包升级。'); }
+    }
     if (draft) packageName = await publishTextPackage(this.root, draft);
-    const record = await this.registry.discover(join(this.root, packageName!), 'admin', body.intent==='create' && retired.length>0 && !versions.length);
+    const record = await this.registry.discover(join(await realpath(this.root), packageName!), 'admin', restore,
+      {intent:body.intent,agentId:id,version});
     return { agentId: record.agentId, version: record.version, status: record.status };
   }
 
   @Get('agents/:agentId/status')
   status(@Param('agentId') id: string) { return this.registry.status(id); }
+
+  @Get('agents/:agentId/versions/:version/upgrade')
+  upgradeEditor(@Param('agentId') id: string, @Param('version') version: string) { return this.registry.upgradeEditor(this.root,id,version); }
 
   @Post('agents/:agentId/delete') @HttpCode(200)
   delete(@Param('agentId') id: string) { return this.registry.deleteAgent(id); }

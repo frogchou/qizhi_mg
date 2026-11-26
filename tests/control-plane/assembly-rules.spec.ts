@@ -8,6 +8,11 @@ describe('装配快照与权限', () => {
     expect(config).toMatchObject({displayName:'报价核对',datasetIds:['a'],skills:['style@1.0.0']});
     expect(suggestions.datasetIds).toEqual(['b']);
   });
+  it('retains the selected agent and target version when a model revises an upgrade', () => {
+    const existing = normalizeDraft({agentId:'quote-check', version:'2.1.4', workflow:'核对金额'});
+    const {config} = confirmedProposal(existing, {...existing, agentId:'another-agent', version:'1.0.0', workflow:'核对税额'}, true);
+    expect(config).toMatchObject({agentId:'quote-check', version:'2.1.4', workflow:'核对税额'});
+  });
   it('requires a test of precisely this digest and blocking assertions plus human acceptance', () => {
     const run={candidateId:'c',packageDigest:'hash',state:'accepted',accepted:true,assertions:[{required:true,passed:true}]};
     expect(()=>assertPublishable({id:'c',packageDigest:'hash'},run)).not.toThrow();

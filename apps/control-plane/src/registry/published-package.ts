@@ -6,32 +6,36 @@ import type { EntityManager } from 'typeorm';
 import { parse } from 'yaml';
 import { readSnapshot, verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 import { registryAudit } from './agent-retirement.js';
+import { checkInstalledPublication } from './installed-publication.js';
 import type { NodeManagerClient } from './registry.service.js';
 
 type Identity={agentId:string;version:string};
 type Release=Identity & {packagePath:string;packageDigest:string};
+type Origin = 'assembly' | 'package';
 export class PublicationMismatch extends ConflictException {
-  constructor() {super({code:'assembly_digest_mismatch',message:'装配包与发布时封存的内容不一致，请保存新的候选并重新试跑。'});}
+  constructor(origin: Origin = 'assembly') {super({code:`${origin}_digest_mismatch`,message:origin === 'assembly'
+    ? '装配包与发布时封存的内容不一致，请保存新的候选并重新试跑。' : '升级包与登记的版本、目录或文件摘要不一致。'});}
 }
 
-async function quarantine(db:EntityManager,nodes:NodeManagerClient,target:Identity,packageDigest?:string) {
+async function quarantine(db:EntityManager,nodes:NodeManagerClient,target:Identity,packageDigest?:string,origin: Origin = 'assembly') {
   const {agentId,version}=target;
+  const mismatch = `agent.${origin}_digest_mismatch`;
   const changed=await db.transaction(async tx=>{
     const [,count]=await tx.query(`UPDATE agent_versions SET status='self_check_failed'
       WHERE agent_id=$1 AND version=$2 AND (status IN ('pending_review','ready','self_checking','offline') OR
-        (status='self_check_failed' AND (SELECT action FROM audit_events WHERE action IN ('agent.assembly_digest_mismatch','agent.self_check_finished')
-          AND payload->>'agentId'=$1 AND payload->>'version'=$2 ORDER BY id DESC LIMIT 1) IS DISTINCT FROM 'agent.assembly_digest_mismatch'))`,
-      [agentId,version]);
+        (status='self_check_failed' AND (SELECT action FROM audit_events WHERE action IN ($3,'agent.self_check_finished')
+          AND payload->>'agentId'=$1 AND payload->>'version'=$2 ORDER BY id DESC LIMIT 1) IS DISTINCT FROM $3))`,
+      [agentId,version,mismatch]);
     if(count) {
-      await registryAudit(tx,'system','agent.assembly_digest_mismatch',{agentId,version,packageDigest});
-      await registryAudit(tx,'system','agent.assembly_revoke_retry_required',{agentId,version});
+      await registryAudit(tx,'system',mismatch,{agentId,version,packageDigest});
+      await registryAudit(tx,'system',`agent.${origin}_revoke_retry_required`,{agentId,version});
     }
     return count;
   });
-  if(changed)await revokeQuarantined(db,nodes,target);
+  if(changed)await revokeQuarantined(db,nodes,target,origin);
 }
 
-async function revokeQuarantined(db:EntityManager,nodes:NodeManagerClient,id:Identity) {
+async function revokeQuarantined(db:EntityManager,nodes:NodeManagerClient,id:Identity,origin: Origin) {
   if(!nodes.revokeVersion)return;
   const revoke=nodes.revokeVersion.bind(nodes);
   await db.transaction(async tx=>{
@@ -39,15 +43,15 @@ async function revokeQuarantined(db:EntityManager,nodes:NodeManagerClient,id:Ide
     if(!row)return;
     try {await revoke(id.agentId,id.version);}
     catch {return;}
-    await registryAudit(tx,'system','agent.assembly_revoked',id);
+    await registryAudit(tx,'system',`agent.${origin}_revoked`,id);
   });
 }
 export async function recoverQuarantinedLaunches(db:EntityManager,nodes:NodeManagerClient) {
-  const pending=await db.query<Identity[]>(`SELECT v.agent_id AS "agentId",v.version FROM agent_versions v
+  const pending=await db.query<Array<Identity & {installed:boolean}>>(`SELECT v.agent_id AS "agentId",v.version,(v.manifest ? 'installedUpgrade' OR v.manifest ? 'installedSourceDigest') AS installed FROM agent_versions v
     WHERE v.status='self_check_failed' AND (SELECT ev.action FROM audit_events ev WHERE ev.payload->>'agentId'=v.agent_id
-      AND ev.payload->>'version'=v.version AND ev.action IN ('agent.assembly_revoke_retry_required','agent.assembly_revoked','agent.self_check_finished')
-      ORDER BY ev.id DESC LIMIT 1)='agent.assembly_revoke_retry_required'`);
-  for(const id of pending)await revokeQuarantined(db,nodes,id);
+      AND ev.payload->>'version'=v.version AND ev.action IN ('agent.assembly_revoke_retry_required','agent.assembly_revoked','agent.package_revoke_retry_required','agent.package_revoked','agent.self_check_finished')
+      ORDER BY ev.id DESC LIMIT 1) IN ('agent.assembly_revoke_retry_required','agent.package_revoke_retry_required')`);
+  for(const {agentId,version,installed} of pending)await revokeQuarantined(db,nodes,{agentId,version},installed ? 'package' : 'assembly');
 }
 
 /** The release table is the authority even if the package manifest, directory name or persisted launch record was replaced. */
@@ -65,6 +69,11 @@ export async function verifiedPublication(db:EntityManager,nodes:NodeManagerClie
     if(snapshot?.packageDigest || basename(canonical).startsWith('mg-assembled-') || candidate || markers.every(Boolean)) {
       if(reviewed && expected)await quarantine(db,nodes,expected);
       throw new PublicationMismatch();
+    }
+    const installed = await checkInstalledPublication(db,canonical,expected,reviewed,snapshot);
+    if(installed && !installed.valid) {
+      if(installed.damaged) await quarantine(db,nodes,installed.damaged,undefined,'package');
+      throw new PublicationMismatch('package');
     }
     return;
   }

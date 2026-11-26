@@ -149,4 +149,37 @@ describe('authenticated factory projections', () => {
     expect((await get('overview')).areas.line.metrics.runningInstances).toBe(2);
     expect(await get('runtimes?area=line&state=active&offset=5')).toMatchObject({total:2,items:[]});
   });
+
+  it('searches the full version registry by public fields before counting and paging the combined filters', async () => {
+    await db.query(`INSERT INTO agents(id,display_name) VALUES ('zz-catalog-index','历史索引');
+      INSERT INTO agent_versions(id,agent_id,version,status,manifest)
+      SELECT 'zz-catalog-index@1.0.'||i,'zz-catalog-index','1.0.'||i,'offline',
+        '{"runtime":"pi","displayName":"常规索引","capabilities":null}' FROM generate_series(1,220) i;
+      INSERT INTO agent_versions(id,agent_id,version,status,manifest,created_at) VALUES
+      ('zz-catalog-index@8.4.7+Preview','zz-catalog-index','8.4.7+Preview','offline',
+        '{"runtime":"native","displayName":"月结 Audit%_Key","capabilities":[{"name":"Ledger.Review","description":"跨境税率核对","token":"invisible-marker"}]}','2020-01-01'),
+      ('zz-catalog-index@8.4.8','zz-catalog-index','8.4.8','pending_review',
+        '{"runtime":"native","capabilities":[{"name":"Ledger.Review","description":"季度核对"}]}','2020-01-02'),
+      ('zz-catalog-index@8.4.9','zz-catalog-index','8.4.9','offline',
+        '{"runtime":"codex","displayName":"海外台账","capabilities":[{"name":"ledger.review","description":"月度核对"}]}','2020-01-03')`);
+    const search = (term: string, filters: Record<string,string> = {}) =>
+      get('agents?' + new URLSearchParams({ search: term, ...filters }));
+
+    expect(await search('CATALOG-InDeX', { limit:'1', offset:'222' })).toMatchObject({
+      total:223, items:[{version:'8.4.7+Preview'}],
+    });
+    expect(await search('ledger.reVIew', { status:'offline', runtime:'native', limit:'1' })).toMatchObject({
+      total:1, items:[{agentId:'zz-catalog-index',version:'8.4.7+Preview'}],
+    });
+    expect(await search(' ledger.reVIEW ', { limit:'1', offset:'1' })).toMatchObject({
+      total:3, items:[{version:'8.4.8'}],
+    });
+    expect(await search('核对', { status:'pending_review', runtime:'native' })).toMatchObject({ total:1, items:[{version:'8.4.8'}] });
+    for (const term of ['月结 auDit', '%', '_', '跨境税率', 'V8.4.7+prE', '8.4.7+PRE']) {
+      expect(await search(term)).toMatchObject({ total:1, items:[{version:'8.4.7+Preview'}] });
+    }
+    expect(await search('历史索引')).toMatchObject({ total:1, items:[{version:'8.4.8'}] });
+    expect(await search('invisible-marker')).toMatchObject({ total:0, items:[] });
+    expect(await search('ledger.review', { status:'pending_review', runtime:'codex' })).toMatchObject({ total:0, items:[] });
+  });
 });

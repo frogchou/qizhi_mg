@@ -14,6 +14,7 @@ import type { AssemblyResourcesService } from './resources.service.js';
 import { AssemblyOperations, enqueue, type Operation } from './operations.js';
 import { AssemblyTrials, runView, verifyBusinessCriteria } from './trials.js';
 import { assertPublishable, completeConfig, confirmedProposal, field, fingerprint, normalizeDraft, record, required } from './rules.js';
+import { candidateSource, checkAssemblyTarget, matchesRelease, publishedAssembly, upgradeDraft } from './upgrade.js';
 
 const draftFields='id,revision,description,config,suggestions,messages,base_release AS "baseRelease",updated_at AS "updatedAt"';
 const candView=`SELECT c.id,c.revision,c.config,c.config->>'agentId' AS "agentId",c.config->>'version' AS version,c.package_digest AS "packageDigest",
@@ -23,7 +24,6 @@ const emptyPath=(error:unknown)=>Boolean(error&&typeof error==='object'&&'code' 
 async function exists(path:string) {try{return (await stat(path)).isDirectory();}catch(e){if(emptyPath(e))return false;throw e;}}
 function revision(input:unknown) {if(!Number.isInteger(input)||Number(input)<1) throw new BadRequestException('需要草稿修订号。');return Number(input);}
 function requireCurrent(draft:{revision:number},expected:number) {if(draft.revision!==expected) throw new ConflictException({message:'草稿已有更新，请刷新后再保存。',revision:draft.revision});}
-function newer(a:string,b:string) {const left=a.split('.').map(Number),right=b.split('.').map(Number);for(let i=0;i<3;i++){if(left[i]!==right[i])return left[i]>right[i];}return false;}
 
 export class AssemblyService {
   private jobs:AssemblyOperations;
@@ -44,16 +44,11 @@ export class AssemblyService {
   async list(){return {items:await this.db.query('SELECT '+draftFields+' FROM assembly_drafts WHERE deleted_at IS NULL ORDER BY updated_at DESC')};}
   async create(raw:unknown){
     const body=record(raw),id=randomUUID();
-    let config=normalizeDraft(body.config),base:null|{agentId:string;version:string}=null;
-    if(body.baseRelease) {
-      const ref=record(body.baseRelease);base={agentId:required(ref.agentId,'智能体标识',100),version:required(ref.version,'版本',60)};
-      const [prior]=await this.db.query('SELECT c.config FROM assembly_releases r JOIN assembly_candidates c ON c.id=r.candidate_id WHERE r.agent_id=$1 AND r.version=$2',[base.agentId,base.version]);
-      if(!prior) throw new ConflictException('该版本没有可复制的装配源码。');
-      const version=base.version.split('.').map(Number);version[2]++;
-      config=normalizeDraft({...prior.config,version:version.join('.'),...(body.config?record(body.config):{})});
-    }
-    const description=field(body.description,'原始需求')||config.description;
-    await this.db.query('INSERT INTO assembly_drafts(id,description,config,base_release) VALUES($1,$2,$3::jsonb,$4::jsonb)',[id,description,JSON.stringify(config),base?JSON.stringify(base):null]);
+    const upgrade=body.baseRelease==null?null:await upgradeDraft(this.db.manager,body.baseRelease,body.config);
+    const config=upgrade?.config??normalizeDraft(body.config);
+    const description=upgrade?.description??(field(body.description,'原始需求')||config.description);
+    if(!upgrade) await checkAssemblyTarget(this.db.manager,config,null);
+    await this.db.query('INSERT INTO assembly_drafts(id,description,config,base_release) VALUES($1,$2,$3::jsonb,$4::jsonb)',[id,description,JSON.stringify(config),upgrade?.baseRelease??null]);
     return this.detail(id);
   }
   private async draft(id:string,manager?:EntityManager){
@@ -72,7 +67,10 @@ export class AssemblyService {
     const body=record(raw),expected=revision(body.revision),config=normalizeDraft(body.config),description=field(body.description,'原始需求');
     await this.db.transaction(async m=>{
       const draft=await this.draft(id,m);requireCurrent(draft,expected);
+      if(body.baseRelease!==undefined && !matchesRelease(body.baseRelease,draft.baseRelease))
+        throw new BadRequestException('草稿的来源版本和发布记录不可更换。');
       if(fingerprint([description,config])===fingerprint([draft.description,draft.config])) return;
+      await checkAssemblyTarget(m,config,draft.baseRelease);
       await m.query('UPDATE assembly_drafts SET config=$2::jsonb,description=$3,revision=revision+1,updated_at=now() WHERE id=$1',[id,JSON.stringify(config),description]);
     });return this.detail(id);
   }
@@ -104,18 +102,22 @@ export class AssemblyService {
       if(message) await m.query('UPDATE assembly_drafts SET messages=$2::jsonb,updated_at=now() WHERE id=$1',[id,JSON.stringify(messages)]);
       let prior,regression;
       if(kind==='generate'){
-        [prior]=await m.query(`SELECT c.id,r.id AS run_id FROM assembly_candidates c
-          LEFT JOIN LATERAL (SELECT id FROM assembly_runs WHERE candidate_id=c.id ORDER BY created_at DESC LIMIT 1) r ON true
-          WHERE c.draft_id=$1 OR c.id=(SELECT candidate_id FROM assembly_releases WHERE agent_id=$2 AND version=$3)
-          ORDER BY (c.draft_id=$1) DESC,c.created_at DESC LIMIT 1`,[id,draft.baseRelease?.agentId??null,draft.baseRelease?.version??null]);
-        [regression]=await m.query(`SELECT c.id FROM assembly_candidates c
-          WHERE (c.draft_id=$1 OR c.id=(SELECT candidate_id FROM assembly_releases WHERE agent_id=$2 AND version=$3))
+        await checkAssemblyTarget(m,draft.config,draft.baseRelease,true);
+        const base=draft.baseRelease?await publishedAssembly(m,draft.baseRelease):null;
+        [prior]=await m.query(`SELECT c.id,c.package_digest,r.id AS run_id FROM assembly_candidates c
+          LEFT JOIN LATERAL (SELECT id FROM assembly_runs WHERE candidate_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1) r ON true
+          WHERE c.draft_id=$1 ORDER BY c.created_at DESC,c.id DESC LIMIT 1`,[id]);
+        if(!prior && base) prior={id:base.candidateId,package_digest:base.packageDigest,run_id:base.runId};
+        [regression]=await m.query(`SELECT c.id,c.package_digest FROM assembly_candidates c
+          WHERE (c.draft_id=$1 OR c.id=$2)
           AND c.config->>'agentId'=$4 AND c.config->>'capability'=$5 AND c.config->'criteria' <@ $6::jsonb
-          AND EXISTS(SELECT 1 FROM assembly_runs r WHERE r.candidate_id=c.id AND
+          AND EXISTS(SELECT 1 FROM assembly_runs r WHERE r.candidate_id=c.id AND (c.draft_id=$1 OR r.id=$3) AND
             r.assertions @> '[{"required":true,"passed":true}]')
-          ORDER BY c.created_at DESC LIMIT 1`,[id,draft.baseRelease?.agentId??null,draft.baseRelease?.version??null,draft.config.agentId,draft.config.capability,JSON.stringify(draft.config.criteria)]);
+          ORDER BY (c.draft_id=$1) DESC,c.created_at DESC,c.id DESC LIMIT 1`,[id,base?.candidateId??null,base?.runId??null,draft.config.agentId,draft.config.capability,JSON.stringify(draft.config.criteria)]);
       }
-      return enqueue(m,id,expected,kind,key,payload,{config:draft.config,description:draft.description,messages,...(prior?{priorCandidateId:prior.id,priorRunId:prior.run_id}: {}),...(regression?{regressionCandidateId:regression.id}:{})});
+      return enqueue(m,id,expected,kind,key,payload,{config:draft.config,description:draft.description,messages,
+        ...(prior?{priorCandidateId:prior.id,priorPackageDigest:prior.package_digest,priorRunId:prior.run_id}:{}),
+        ...(regression?{regressionCandidateId:regression.id,regressionPackageDigest:regression.package_digest}:{})});
     });this.jobs.kick();return op;
   }
   async stop(id:string,opId:string) {
@@ -146,7 +148,8 @@ export class AssemblyService {
         const response=result.kind==='clarification'?result.question:stale?'此建议属于之前的草稿修订，已保留在记录中。':'工作说明已整理，可编辑流程、验收标准与资源选择。';
         const entry={role:'assistant',content:response,operationId:op.id,...(stale&&result.kind==='draft'?{proposal:result.config}:{})};
         if(result.kind==='draft'&&!stale) {
-          const proposed=confirmedProposal(config,result.config);
+          const proposed=confirmedProposal(config,result.config,!!current.baseRelease);
+          await checkAssemblyTarget(m,proposed.config,current.baseRelease);
           await m.query('UPDATE assembly_drafts SET config=$2::jsonb,suggestions=$3::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify(proposed.config),JSON.stringify(proposed.suggestions)]);
         }
         await m.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([entry])]);
@@ -170,8 +173,7 @@ export class AssemblyService {
     } else {
       let previous;
       if(op.snapshot.priorCandidateId) {
-        const [c]=await this.db.query('SELECT package_path,package_digest FROM assembly_candidates WHERE id=$1',[op.snapshot.priorCandidateId]);
-        const files=await sourceFiles(c.package_path,c.package_digest);
+        const files=await candidateSource(this.db.manager,op.snapshot.priorCandidateId,op.snapshot.priorPackageDigest);
         const [r]=op.snapshot.priorRunId?await this.db.query(runView+' WHERE r.id=$1 AND c.id=$2',[op.snapshot.priorRunId,op.snapshot.priorCandidateId]):[];
         const failedNodes=r?await this.db.query(`SELECT n.node_key AS node,n.capability,left(n.output->'output'->>'message',1200) AS message
           FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND n.state='failed' ORDER BY n.created_at LIMIT 8`,[r.taskId]):[];
@@ -186,9 +188,8 @@ export class AssemblyService {
       }
       let regressionCases;
       if(op.snapshot.regressionCandidateId){
-        const [base]=await this.db.query('SELECT package_path,package_digest FROM assembly_candidates WHERE id=$1',[op.snapshot.regressionCandidateId]);
-        const files=await sourceFiles(base.package_path,base.package_digest);
-        regressionCases=files.find(f=>f.path==='tests/cases.json')!.content;
+        regressionCases=op.snapshot.regressionCandidateId===op.snapshot.priorCandidateId?previous?.cases:
+          (await candidateSource(this.db.manager,op.snapshot.regressionCandidateId,op.snapshot.regressionPackageDigest)).find(f=>f.path==='tests/cases.json')!.content;
       }
       const ready=await new CapabilityCatalogService(this.db).listReady();
       const capabilityCatalog=ready.filter(c=>config.capabilities.includes(c.capability)).map(({capability,description,effect,inputSchema,resultSchema})=>({capability,description,effect,inputSchema,resultSchema}));
@@ -204,12 +205,19 @@ export class AssemblyService {
     });
   }
   async source(draft:string,id:string) {
-    const [c]=await this.db.query('SELECT c.*,d.base_release FROM assembly_candidates c JOIN assembly_drafts d ON d.id=c.draft_id WHERE c.draft_id=$1 AND c.id=$2',[draft,id]);
+    const [c]=await this.db.query(`SELECT c.id,c.created_at,d.base_release,op.id AS generation,
+      op.snapshot->>'priorCandidateId' AS prior,op.snapshot->>'priorPackageDigest' AS "priorDigest"
+      FROM assembly_candidates c JOIN assembly_drafts d ON d.id=c.draft_id
+      LEFT JOIN assembly_operations op ON op.id=c.id AND op.draft_id=c.draft_id AND op.kind='generate'
+      WHERE c.draft_id=$1 AND c.id=$2`,[draft,id]);
     if(!c)throw new NotFoundException('不存在该草稿的候选。');
-    let [prior]=await this.db.query('SELECT * FROM assembly_candidates WHERE draft_id=$1 AND (created_at,id)<($2,$3) ORDER BY created_at DESC,id DESC LIMIT 1',[draft,c.created_at,c.id]);
-    if(!prior&&c.base_release) [prior]=await this.db.query('SELECT c.* FROM assembly_releases r JOIN assembly_candidates c ON c.id=r.candidate_id WHERE r.agent_id=$1 AND r.version=$2',[c.base_release.agentId,c.base_release.version]);
-    const files=await sourceFiles(c.package_path,c.package_digest);
-    const previous=prior?await sourceFiles(prior.package_path,prior.package_digest):[];
+    let prior=c.prior;
+    // Legacy candidates may predate generation operation snapshots.
+    if(!c.generation) {
+      const [earlier]=await this.db.query('SELECT id FROM assembly_candidates WHERE draft_id=$1 AND (created_at,id)<($2,$3) ORDER BY created_at DESC,id DESC LIMIT 1',[draft,c.created_at,c.id]);
+      prior=earlier?.id??(c.base_release?(await publishedAssembly(this.db.manager,c.base_release)).candidateId:null);
+    }
+    const [files,previous]=await Promise.all([candidateSource(this.db.manager,id),prior?candidateSource(this.db.manager,prior,c.priorDigest):[]]);
     return {files:[...new Set([...files,...previous].map(f=>f.path))].map(path=>({path,content:files.find(f=>f.path===path)?.content??'',...(prior?{previousContent:previous.find(f=>f.path===path)?.content??''}:{})}))};
   }
   async publish(draftId:string,raw:unknown) {
@@ -226,16 +234,16 @@ export class AssemblyService {
         return existing;
       }
       requireCurrent(draft,c.revision);
+      const [identity]=await m.query('SELECT lifecycle FROM agents WHERE id=$1 FOR SHARE',[agentId]);
+      if(identity?.lifecycle==='deleting') throw new ConflictException('该智能体正在删除，请稍后重新发布。');
+      if(draft.baseRelease) await publishedAssembly(m,draft.baseRelease);
+      await checkAssemblyTarget(m,c.config,draft.baseRelease,true);
       const [run]=await m.query(runView+' WHERE r.id=$1 AND c.draft_id=$2 FOR SHARE OF r,t',[runId,draftId]);
       if(!run) throw new NotFoundException('试跑不属于本草稿。');
       assertPublishable({id:c.id,packageDigest:c.package_digest},run);verifyBusinessCriteria(run);
       if(!compatibleEnvironment(c.build_environment)) throw new ConflictException('运行环境已变化，请重新生成并试跑。');
       await this.resources.assertEnabled(c.resource_lock);
       await verifyCandidate(c.package_path,c.package_digest);
-      // An agent identity previously owned by a native package cannot be superseded by an assembly draft.
-      const versions=await m.query(`SELECT v.version,r.candidate_id FROM agent_versions v LEFT JOIN assembly_releases r ON r.agent_id=v.agent_id AND r.version=v.version WHERE v.agent_id=$1
-        UNION SELECT version,candidate_id FROM assembly_releases WHERE agent_id=$1`,[agentId]);
-      if(versions.some((v:{version:string;candidate_id?:string})=>!v.candidate_id||!newer(version,v.version))) throw new ConflictException('已存在同名智能体，请使用独立标识或更高的装配版本。');
       const packagePath=resolve(this.runtime.agentPackageRoot??join(process.cwd(),'agents'),'mg-assembled-'+candidateId);
       const [row]=await m.query(`INSERT INTO assembly_releases(agent_id,version,candidate_id,run_id,package_digest,package_path,state,request_key)
         VALUES($1,$2,$3,$4,$5,$6,'registering',$7) RETURNING *`,[agentId,version,candidateId,runId,c.package_digest,packagePath,key]);

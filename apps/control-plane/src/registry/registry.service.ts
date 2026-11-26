@@ -1,7 +1,8 @@
 import { ConflictException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parse } from 'yaml';
 import type { DataSource } from 'typeorm';
 
@@ -10,7 +11,10 @@ import { OperationalLogger } from '../observability/operational-logger.js';
 import { assertSupportedCapabilitySchemas } from '../planning/capability-schema.js';
 import { identityStatus, lockedIdentity, registryAudit, retireAgent, retireVersion } from './agent-retirement.js';
 import { PublicationMismatch, recoverQuarantinedLaunches, verifiedPublication } from './published-package.js';
-import { newer } from './managed-release.js';
+import { newer, type ReleaseRequest } from './managed-release.js';
+import { declarationBytes, declarationHashes, packageChanged, packageTree } from './installed-package-files.js';
+import { installedUpgradeEditor, publishInstalledUpgrade } from './installed-upgrade.js';
+import { registerPending } from './pending-version.js';
 
 export interface NodeManagerClient {
   revokeVersion?(agentId:string, version:string):Promise<void>;
@@ -22,6 +26,7 @@ export const CONTROL_PLANE_DATA_SOURCE = Symbol('CONTROL_PLANE_DATA_SOURCE');
 export const NODE_MANAGER_CLIENT = Symbol('NODE_MANAGER_CLIENT');
 
 export type DiscoveredAgentVersion = { agentId: string; version: string; status: string; packagePath: string };
+type FactoryRegistration = { intent: 'upgrade' | 'create'; agentId: string; version: string };
 
 @Injectable()
 export class RegistryService {
@@ -33,10 +38,12 @@ export class RegistryService {
   ) {}
 
   /** Reads declarations and verifies sealed assembly bytes without executing package code. */
-  public async discover(packagePath: string, actor = 'admin', allowRestore = false): Promise<DiscoveredAgentVersion> {
+  public async discover(packagePath: string, actor = 'admin', allowRestore = false, registration?: FactoryRegistration): Promise<DiscoveredAgentVersion> {
     let manifest:AgentManifest;
-    try {manifest=await this.readManifest(packagePath);}
+    const declared = registration ? await declarationBytes(packagePath).catch(() => { throw packageChanged(); }) : undefined;
+    try {manifest = declared ? this.parseManifest(declared.manifest.toString('utf8')) : await this.readManifest(packagePath);}
     catch(error) {await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath);throw error;}
+    if (registration && (manifest.agentId !== registration.agentId || manifest.version !== registration.version)) throw packageChanged();
     if(manifest.agentId==='mg-assembly-trial' || manifest.capabilities.some(c=>c.name==='platform.assembly.trial')) {
       await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,manifest);
       throw new ConflictException('该智能体标识或能力属于平台试跑入口。');
@@ -45,7 +52,7 @@ export class RegistryService {
     let inputSchema: Record<string, unknown>;
     let resultSchema: Record<string, unknown>;
     try {
-      [inputSchema, resultSchema] = await Promise.all([
+      [inputSchema, resultSchema] = declared ? [JSON.parse(declared.input.toString('utf8')), JSON.parse(declared.output.toString('utf8'))] : await Promise.all([
         this.readJsonSchema(join(packagePath, 'schemas', 'input.schema.json')),
         this.readJsonSchema(join(packagePath, 'schemas', 'result.schema.json')),
       ]);
@@ -56,14 +63,18 @@ export class RegistryService {
       await this.quarantinePendingDeclaration(versionId, manifest, packagePath, reason);
       throw error;
     }
+    const sourceDigest = declared ? (await packageTree(packagePath,undefined,declarationHashes(declared))).packageDigest : undefined;
     const result = await this.dataSource.transaction(async manager => {
       // Publication reserves an identity under the same lock, including a new identity which has no agents row yet.
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,914))',[manifest.agentId]);
       const declaration={...manifest,packagePath,inputSchema,resultSchema};
       let packageDigest:string|undefined;
       try {packageDigest=await verifiedPublication(manager,this.nodeManager,packagePath,manifest,false,declaration);}
-      catch(error) {if(error instanceof PublicationMismatch)return {integrityMismatch:true};throw error;}
-      const snapshot = { ...declaration, ...(packageDigest && {packageDigest}) };
+      catch(error) {if(error instanceof PublicationMismatch)return {integrityError:error};throw error;}
+      if (!packageDigest && (await manager.query('SELECT 1 FROM assembly_releases WHERE agent_id=$1 LIMIT 1',[manifest.agentId])).length)
+        throw new ConflictException('该标识已由装配生产线登记。');
+      if (packageDigest && registration?.intent === 'upgrade') throw new ConflictException('装配版本通过已试跑的候选发布。');
+      const snapshot = { ...declaration, ...(packageDigest && {packageDigest}), ...(!packageDigest && sourceDigest && {installedSourceDigest:sourceDigest}) };
       await manager.query(`INSERT INTO agents (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [manifest.agentId, manifest.displayName]);
       const { lifecycle } = await lockedIdentity(manager,manifest.agentId);
       const existing = await manager.query<Array<{ status: string; manifest: unknown }>>(`SELECT status, manifest FROM agent_versions WHERE id=$1`, [versionId]);
@@ -74,6 +85,20 @@ export class RegistryService {
       if ((!restoring && lifecycle!=='active') || belowRetired || ['deleting','deleted'].includes(existing[0]?.status)) {
         if (actor === 'system') return { agentId:manifest.agentId,version:manifest.version,status:lifecycle==='deleting' || existing[0]?.status==='deleting'?'deleting':'deleted',packagePath };
         throw new ConflictException(lifecycle==='deleting'?'智能体正在删除，可重试完成删除。':'该身份或版本已删除；请使用新建发布高于历史版本的新版本。');
+      }
+      if (registration) {
+        const history = await manager.query<Array<{version:string;status:string}>>('SELECT version,status FROM agent_versions WHERE agent_id=$1 AND id<>$2',[manifest.agentId,versionId]);
+        if (registration.intent === 'upgrade' && (!history.some(v => !['deleted','deleting'].includes(v.status)) || history.some(v => !newer(manifest.version,v.version))))
+          throw new ConflictException('升级须登记同一智能体严格高于全部历史版本的安装包。');
+        if (registration.intent === 'create' && !existing[0] && history.some(v => v.status !== 'deleted')) throw new ConflictException('该智能体已存在，请使用升级。');
+        if (existing[0]) {
+          const { installedUpgrade, installedSourceDigest, discoveredSourceDigest, packageDigest: registeredDigest, ...prior } = object(existing[0].manifest);
+          const previousDigest = installedSourceDigest ?? discoveredSourceDigest;
+          if (!isDeepStrictEqual(prior, declaration) || (previousDigest && previousDigest !== sourceDigest) || (registeredDigest && registeredDigest !== packageDigest))
+            throw new ConflictException('该版本已绑定其他目录或声明。');
+          if (!installedUpgrade && !registeredDigest && !installedSourceDigest) await manager.query('UPDATE agent_versions SET manifest=$2::jsonb WHERE id=$1',[versionId,JSON.stringify(snapshot)]);
+          return {agentId:manifest.agentId, version:manifest.version, status:existing[0].status, packagePath};
+        }
       }
       const pathConflicts = await manager.query<Array<{ version: string; status: string }>>(
         `SELECT version, status FROM agent_versions WHERE id<>$1 AND status IN ('ready','self_checking','deleting','deleted') AND manifest->>'packagePath'=$2`,
@@ -89,9 +114,9 @@ export class RegistryService {
       }
       let status = existing[0]?.status;
       if (!existing[0]) {
-        await manager.query(`INSERT INTO agent_versions (id, agent_id, version, status, manifest) VALUES ($1, $2, $3, 'pending_review', $4::jsonb)`, [versionId, manifest.agentId, manifest.version, JSON.stringify(snapshot)]);
+        const observed = !packageDigest && !sourceDigest ? await this.nativeSourceFingerprint(packagePath,manifest,inputSchema,resultSchema) : {};
+        await registerPending(manager,actor,{...snapshot,...observed});
         status = 'pending_review';
-        await registryAudit(manager,actor,'agent.discovered',{agentId:manifest.agentId,version:manifest.version,packagePath});
       } else if (existing[0].status === 'ready' && !hasReviewedLaunchSnapshot(existing[0].manifest)) {
         await manager.query(`UPDATE agent_versions SET status='pending_review', manifest=$2::jsonb, approved_at=NULL WHERE id=$1`, [versionId, JSON.stringify(snapshot)]);
         status = 'pending_review';
@@ -105,19 +130,27 @@ export class RegistryService {
       this.logger.info('agent_registry', 'package_discovered', { agentId: manifest.agentId, version: manifest.version, detail: { status: discovered.status, packagePath } });
       return discovered;
     });
-    if ('integrityMismatch' in result)throw new PublicationMismatch();
+    if ('integrityError' in result)throw result.integrityError;
     if ('rejection' in result) throw new ConflictException(result.rejection);
     return result;
   }
 
-  public async list(includeDeleted=false): Promise<Array<{ agentId: string; displayName: string; version: string; status: string }>> {
-    return this.dataSource.query(`SELECT a.id AS "agentId", a.display_name AS "displayName", v.version, v.status FROM agent_versions v JOIN agents a ON a.id = v.agent_id
+  public async list(includeDeleted=false, includePackagePath=false): Promise<Array<{ agentId: string; displayName: string; version: string; status: string; packagePath?: string }>> {
+    return this.dataSource.query(`SELECT a.id AS "agentId", a.display_name AS "displayName", v.version, v.status ${includePackagePath ? ", v.manifest->>'packagePath' AS \"packagePath\"" : ''} FROM agent_versions v JOIN agents a ON a.id = v.agent_id
       WHERE ($1::boolean OR (v.status<>'deleted' AND a.lifecycle<>'deleted')) ORDER BY a.id, v.version`,[includeDeleted]);
   }
 
   public status(agentId:string) { return identityStatus(this.dataSource.manager,agentId); }
-  public verifyPublishedPath(agentId:string,version:string,packagePath:string) {
-    return verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,{agentId,version});
+  public upgradeEditor(root:string,agentId:string,version:string) { return installedUpgradeEditor(this.dataSource,this.nodeManager,root,agentId,version); }
+  public upgradeInstalled(root:string,request:ReleaseRequest) { return publishInstalledUpgrade(this.dataSource,this.nodeManager,root,request); }
+  public async verifyPublishedPath(agentId:string,version:string,packagePath:string) {
+    const value = await verifiedPublication(this.dataSource.manager,this.nodeManager,packagePath,{agentId,version});
+    const [row] = await this.dataSource.query("SELECT manifest->>'packagePath' AS path FROM agent_versions WHERE agent_id=$1 AND version=$2",[agentId,version]);
+    if (row && (!row.path || resolve(row.path) !== resolve(packagePath))) throw new ConflictException('该版本已绑定其他安装目录。');
+    return value;
+  }
+  public async ownsInstalledUpgrade(path: string) {
+    return (await this.dataSource.query("SELECT 1 FROM agent_versions WHERE manifest ? 'installedUpgrade' AND manifest->>'packagePath'=$1 LIMIT 1",[resolve(path)])).length > 0;
   }
   public deleteAgent(agentId:string) { return retireAgent(this.dataSource,this.nodeManager,agentId); }
   public deleteVersion(agentId:string,version:string) { return retireVersion(this.dataSource,this.nodeManager,agentId,version); }
@@ -180,7 +213,7 @@ export class RegistryService {
 
   private async approveVersion(agentId: string, version: string): Promise<{ status: 'ready' }> {
     const versionId = `${agentId}@${version}`;
-    const rows = await this.dataSource.query<{ manifest: { packagePath?: string; entryCommand?: string[]; inputSchema?: unknown; resultSchema?: unknown }; status: string }[]>(`SELECT manifest, status FROM agent_versions WHERE id = $1`, [versionId]);
+    const rows = await this.dataSource.query<{ manifest: { packagePath?: string; entryCommand?: string[]; inputSchema?: unknown; resultSchema?: unknown; installedUpgrade?: unknown; installedSourceDigest?:string }; status: string }[]>(`SELECT manifest, status FROM agent_versions WHERE id = $1`, [versionId]);
     const record = rows[0];
     if (!record) throw new NotFoundException('未找到该智能体版本');
     if (!['pending_review','offline','self_check_failed'].includes(record.status)) throw new ConflictException(`当前状态无法审核：${record.status}`);
@@ -199,15 +232,15 @@ export class RegistryService {
         const identity=await lockedIdentity(manager,agentId);
         const [current]=await manager.query<{status:string}[]>('SELECT status FROM agent_versions WHERE id=$1 FOR UPDATE',[versionId]);
         if(identity?.lifecycle!=='active' || current?.status!=='self_checking')throw new ConflictException('版本状态已变化，请刷新审核记录。');
-        if(packageDigest) {
+        if(packageDigest || record.manifest.installedUpgrade || record.manifest.installedSourceDigest) {
           try {await verifiedPublication(manager,this.nodeManager,packagePath,{agentId,version},true,record.manifest);}
-          catch(error) {if(error instanceof PublicationMismatch)return false;throw error;}
+          catch(error) {if(error instanceof PublicationMismatch)return error;throw error;}
         }
         await this.nodeManager.syncReadyVersion({ agentId, version, packagePath, entryCommand, ...(packageDigest && {packageDigest}) });
         await this.confirmSelfCheck(agentId,version,true,manager);
         return true;
       });
-      if(!checked)throw new PublicationMismatch();
+      if(checked instanceof PublicationMismatch)throw checked;
       await this.audit('admin', 'agent.approved_for_self_check', { agentId, version });
       this.logger.info('agent_registry', 'agent_ready', { agentId, version });
       return { status: 'ready' };
@@ -278,7 +311,21 @@ export class RegistryService {
   }
 
   private async readManifest(packagePath: string): Promise<AgentManifest> {
-    const manifest = parse(await readFile(join(packagePath, 'agent.yaml'), 'utf8'));
+    return this.parseManifest(await readFile(join(packagePath, 'agent.yaml'), 'utf8'));
+  }
+
+  /** Legacy discovery permits packages with linked deployment dependencies. Only self-contained source trees can be cloned. */
+  private async nativeSourceFingerprint(path: string, manifest: AgentManifest, input: unknown, output: unknown) {
+    try {
+      const bytes = await declarationBytes(path);
+      if (!isDeepStrictEqual(parse(bytes.manifest.toString('utf8')),manifest) || !isDeepStrictEqual(JSON.parse(bytes.input.toString('utf8')),input)
+          || !isDeepStrictEqual(JSON.parse(bytes.output.toString('utf8')),output)) return {};
+      return {discoveredSourceDigest:(await packageTree(path,undefined,declarationHashes(bytes))).packageDigest};
+    } catch { return {}; }
+  }
+
+  private parseManifest(bytes: string): AgentManifest {
+    const manifest = parse(bytes);
     if (!Value.Check(AgentManifestSchema, manifest)) throw new Error('Agent manifest does not match Agent Protocol v1.');
     return manifest;
   }

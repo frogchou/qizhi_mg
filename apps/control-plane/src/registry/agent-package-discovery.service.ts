@@ -1,10 +1,12 @@
 import { existsSync, type FSWatcher, watch } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { installedUpgradePrefix } from './installed-package-files.js';
 
 type AgentRegistrar = {
   discover(packagePath: string, actor?: string): Promise<unknown>;
   recordDiscoveryFailure?(packagePath: string, reason: string): Promise<void>;
+  ownsInstalledUpgrade?(packagePath: string): Promise<boolean>;
 };
 
 export type DiscoveryResult = {
@@ -24,13 +26,15 @@ export class AgentPackageDiscoveryService {
   public constructor(private readonly registry: AgentRegistrar, private readonly config: { root: string }) {}
 
   public async discoverAvailable(): Promise<DiscoveryResult[]> {
-    const entries = await readdir(this.config.root, { withFileTypes: true });
+    const root = await realpath(this.config.root);
+    const entries = await readdir(root, { withFileTypes: true });
     const discovered: DiscoveryResult[] = [];
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-      const packagePath = join(this.config.root, entry.name);
+      const packagePath = join(root, entry.name);
       if (!existsSync(join(packagePath, 'agent.yaml'))) continue;
       try {
+        if (entry.name.startsWith(installedUpgradePrefix) && !await this.registry.ownsInstalledUpgrade?.(packagePath)) continue;
         const result = object(await this.registry.discover(packagePath, 'system'));
         discovered.push({
           packagePath,

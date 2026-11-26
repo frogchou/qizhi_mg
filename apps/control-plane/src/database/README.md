@@ -6,7 +6,7 @@
 
 | 表 | 字段与约束 |
 | --- | --- |
-| `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 保存澄清记录。`base_release` 指向复制起点，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
+| `assembly_drafts` | `id` 主键，`revision` 每次有效修改递增。`description` 是用户委托，`config` 包含工作说明、资源选择和验收条件，`suggestions` 仅保存建议选项，`messages` 保存澄清记录。`base_release` 记录来源快照，新建升级存储 `agentId`、`version`、`candidateId`、`runId` 和 `packageDigest`，历史记录支持仅有标识及版本，`deleted_at` 控制列表可见性，`created_at/updated_at` 记录创建和更新。 |
 | `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
 | `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识，`created_at` 为封存时间。 |
 | `assembly_runs` | `id` 为试跑编号，`candidate_id/package_digest` 是被测快照，`task_id` 唯一引用执行工单。`request_key/fingerprint` 保护样例的重复提交，`assertions` 保存必需标记、期望比较结果和说明，`accepted/feedback` 保存装配者决定，`created_at` 为受理时间。 |
@@ -16,6 +16,10 @@
 | `tasks.authorized_mcp_tools` | 工单显式授权的精确工具版本数组，既有记录及省略字段的工单默认为空。对外写入需要同时命中该数组和版本资源锁。 |
 
 字段级接口与执行步骤见[装配模块说明](../assembly/README.md)。
+
+## 独立程序包升级的记录
+
+`agent_versions` 仍按 `(agent_id, version)` 唯一。目录发现或为旧版首次复制时，`manifest.discoveredSourceDigest` 记录可核验的来源程序树摘要。通过发布接口明确登记独立实现时，`manifest.installedSourceDigest` 固定该包的程序树摘要。独立程序包派生的版本在 `manifest.installedUpgrade` 中记录 `baseVersion`（所选原版）、`sourceDigest`（原程序树摘要）、`packageDigest`（新版程序树摘要）和 `requestDigest`（发布请求摘要，用于识别重试）。新版本有独立的 `packagePath` 和审批状态。程序、权限和声明的校验使用登记快照。装配作业的 `snapshot` 可记录原候选及回归候选的 `priorPackageDigest`、`regressionPackageDigest`，使重新生成和源码对照能核对所选来源。上述信息使用现有 JSON 字段。
 
 ## 同单人工修订（迁移 0010）
 

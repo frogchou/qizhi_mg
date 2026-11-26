@@ -67,12 +67,30 @@ export function tasks(db: EntityManager, query: FactoryQuery, paging: Page) {
 
 export async function agents(db: EntityManager, query: FactoryQuery, paging: Page) {
   const c = new Conditions();
+  const displayName = "coalesce(v.manifest->>'displayName',a.display_name)";
+  const capabilities = `CASE WHEN jsonb_typeof(v.manifest->'capabilities')='array'
+    THEN v.manifest->'capabilities' ELSE '[]'::jsonb END`;
   c.terms.push("a.lifecycle<>'deleted' AND v.status<>'deleted'");
   c.equals('v.agent_id',filter(query,'agentId'));
   c.equals('v.version',filter(query,'version'));
+  const runtime = filter(query,'runtime');
+  if (runtime === 'unknown') c.terms.push("nullif(v.manifest->>'runtime','') IS NULL");
+  else if (runtime === 'codex') c.terms.push("v.manifest->>'runtime' IN ('codex','codex_exec')");
+  else c.equals("v.manifest->>'runtime'",runtime);
   const status = filter(query,'status');
   if (status === 'working') c.terms.push('working.count > 0');
   else c.equals('v.status',status);
+  const search = filter(query,'search')?.trim();
+  if (search) {
+    const needle = `lower(${c.bind(search)})`;
+    // strpos treats underscores, percent signs and backslashes as ordinary characters.
+    c.terms.push(`(strpos(lower(${displayName}),${needle}) > 0
+      OR strpos(lower(v.agent_id),${needle}) > 0 OR strpos(lower(v.id),${needle}) > 0
+      OR strpos(lower('v' || v.version),${needle}) > 0
+      OR EXISTS (SELECT 1 FROM jsonb_array_elements(${capabilities}) AS caps(cap)
+        WHERE jsonb_typeof(cap->'name')='string' AND (strpos(lower(cap->>'name'),${needle}) > 0
+          OR (jsonb_typeof(cap->'description')='string' AND strpos(lower(cap->>'description'),${needle}) > 0))))`);
+  }
   const from = `FROM agent_versions v JOIN agents a ON a.id=v.agent_id
     LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
     LEFT JOIN assembly_candidates candidate ON candidate.id=rel.candidate_id CROSS JOIN LATERAL (
@@ -80,17 +98,19 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND ${currentLineAttempt}
   ) working`;
   // Reviewable declaration fields only. Launch commands, schema internals and absolute package paths stay server-side.
-  return readPage(db, `v.id,v.agent_id AS "agentId",coalesce(v.manifest->>'displayName',a.display_name) AS "displayName",
+  return readPage(db, `v.id,v.agent_id AS "agentId",${displayName} AS "displayName",
     v.version,v.status,v.manifest->>'runtime' AS runtime,v.manifest->>'protocolVersion' AS "protocolVersion",
     v.approved_at AS "approvedAt",v.created_at AS "createdAt",working.count AS "runningCount",
     CASE WHEN candidate.id IS NOT NULL THEN jsonb_build_object('draftId',candidate.draft_id,'candidateId',candidate.id,
       'runId',rel.run_id,'packageDigest',rel.package_digest) END AS assembly,
-    CASE WHEN candidate.id IS NOT NULL AND v.status='self_check_failed' AND (
-      SELECT ev.action FROM audit_events ev WHERE ev.action IN ('agent.assembly_digest_mismatch','agent.self_check_finished')
+    CASE WHEN v.status='self_check_failed' THEN (
+      SELECT CASE ev.action WHEN 'agent.assembly_digest_mismatch' THEN 'assembly_digest_mismatch'
+        WHEN 'agent.package_digest_mismatch' THEN 'package_digest_mismatch' END FROM audit_events ev
+      WHERE ev.action IN ('agent.assembly_digest_mismatch','agent.package_digest_mismatch','agent.self_check_finished')
         AND ev.payload->>'agentId'=v.agent_id AND ev.payload->>'version'=v.version ORDER BY ev.id DESC LIMIT 1
-    )='agent.assembly_digest_mismatch' THEN 'assembly_digest_mismatch' END AS "integrityIssue",
+    ) END AS "integrityIssue",
     coalesce((SELECT jsonb_agg(jsonb_build_object('name',cap->>'name','description',cap->>'description') ORDER BY ordinal)
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.manifest->'capabilities')='array' THEN v.manifest->'capabilities' ELSE '[]'::jsonb END)
+      FROM jsonb_array_elements(${capabilities})
         WITH ORDINALITY AS caps(cap,ordinal) WHERE jsonb_typeof(cap->'name')='string'), '[]'::jsonb) AS capabilities`,
     from, 'a.id,v.created_at DESC,v.id', c, paging);
 }

@@ -32,15 +32,22 @@ export function normalizeDraft(input:unknown={}) {
     description:field(c.description,'用途'),workflow:field(c.workflow,'业务流程',40000),criteria:stringList(c.criteria,'验收标准',1600),
     skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力')};
 }
+export function requireAssemblyVersion(version:string) {
+  if(!/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(version)) throw new BadRequestException('请指定三段数字版本号。');
+}
 export function completeConfig(c:DraftConfig) {
   if(!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(c.agentId)||c.agentId.startsWith('mg-')) throw new BadRequestException('智能体标识须使用英文小写和连字符，mg- 为平台保留前缀。');
-  if(!/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(c.version)) throw new BadRequestException('请指定三段数字版本号。');
+  requireAssemblyVersion(c.version);
   if(!/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(c.capability)||c.capability.startsWith('platform.')) throw new BadRequestException('能力需使用以点分隔的业务标识。');
   if(!c.displayName||!c.description||!c.workflow||!c.criteria.length) throw new BadRequestException('请补全名称、用途、业务流程和验收条件。');
   if(c.capabilities.includes(c.capability)) throw new BadRequestException('智能体不能将自己声明为委托能力。');
 }
-export function confirmedProposal(existing:DraftConfig,proposal:unknown) {
+export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgrading=false) {
   const config=normalizeDraft(proposal);
+  if(upgrading) {
+    config.agentId=existing.agentId;
+    config.version=existing.version;
+  }
   const suggestions=Object.fromEntries(selections.map(k=>[k,config[k]]));
   for(const key of selections) config[key]=existing[key];
   return {config,suggestions};

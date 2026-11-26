@@ -14,6 +14,10 @@
 
 工单状态更新和活动落账可能相隔一小段时间。客户端从快照游标开始回放，收到变更后重读当前投影。在长轮询到期、返回页面和重新连接时也重读快照，以更新心跳超时、进程资源、外部知识库和尚未产生独立活动的数据库变化。浏览完历史页后以新快照恢复当前工作区。
 
+## 智能体版本查找
+
+`GET /v1/factory/agents` 的 `search` 匹配显示名称、智能体标识、版本、能力名称及说明，支持中文、英文和带 `v` 的版本号。搜索按字面匹配，`%` 和 `_` 作为普通字符处理。`status` 和 `runtime` 可与搜索同时指定。运行环境支持 `native`、`codex`、`pi` 和 `unknown`。服务端先匹配完整目录，再计算总数和分页。`agentId`、`version` 继续支持精确定位版本。桌面用状态文字和颜色区分生命周期，从详情返回后恢复原筛选与页码。
+
 ## 厂区统计
 
 | 厂区 | 主数值 | 指标说明 |
@@ -34,7 +38,7 @@
 | 路径 | 返回的对象 | 可选筛选 |
 | --- | --- | --- |
 | /tasks | 每张工单的 `id,taskId,goal,state,acceptanceMode,sourceSystem,planVersion,planMode,planSummary,createdAt,updatedAt` | `taskId,state,sourceSystem,agentId,version`，`area=intake\|control\|line`。intake 为全部，control 为所有在办工单，line 为当前计划中实际正在执行的节点所属工单。可单独按 state 选择已验收或执行中的工单 |
-| /agents | 每个注册版本的 `id,agentId,displayName,version,status,protocolVersion,runtime,capabilities,createdAt,approvedAt,runningCount`。装配版本的 `assembly` 含 draftId、candidateId、runId 和 packageDigest，其他版本为 null。装配包内容与发布摘要不一致时，`integrityIssue` 为 `assembly_digest_mismatch` | `agentId,version,status`。working 匹配仍有租约的版本。pending_review、self_checking、self_check_failed、ready、offline 匹配对应注册状态 |
+| /agents | 每个注册版本的 `id,agentId,displayName,version,status,protocolVersion,runtime,capabilities,createdAt,approvedAt,runningCount`。装配版本的 `assembly` 含 draftId、candidateId、runId 和 packageDigest，其他版本为 null。包内容与发布摘要不一致时，`integrityIssue` 对装配版本取 `assembly_digest_mismatch`，对安装包版本取 `package_digest_mismatch` | `agentId,version,status,search,runtime`。working 匹配仍有租约的版本。pending_review、self_checking、self_check_failed、ready、offline 匹配对应注册状态 |
 | /quality | 每张相关工单最新一轮或实际质检记录。含 `taskId,goal,state,status,acceptanceMode,reviewId,round,decision,acceptedBy,verdict,reviewRequired,missingCount,uncertainCount,reportedGaps,updatedAt` | `taskId,status`。状态有 pending_review、checking、supplement、rework、accepted、assessed。额外可传 automatic_passed 或 failed |
 | /assets | 本工厂已配置且本次服务凭据能读取的 RAGFlow 数据集。`{id,name,configured,documentCount,chunkCount}` | 列表分页。响应另含 `connection` 与 `metrics.inputCount,artifactCount,sessionCount` |
 | /runtimes | 每次执行尝试的 `id,instanceId,taskId,goal,nodeKey,capability,agentId,agentVersion,runtime,state,unitName,attemptNumber,createdAt,updatedAt,lastHeartbeatAt,metrics` | `taskId,agentId,version,runtime,state`。active 包含 leased 和 stopping。另返回全厂 `inventory`，含运行时 id、name、readyVersionCount、activeCount、attemptCount、planningCount |

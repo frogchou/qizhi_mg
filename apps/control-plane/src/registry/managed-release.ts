@@ -1,11 +1,13 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { AgentManifestSchema, AgentResourcesSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
 import { digest, freezeWritingResources, loadWritingCatalog, selected, type WritingCatalog } from '../../../../packages/codex-runtime/src/writing-resources.js';
 import { readManagedProfile } from '../../../../packages/managed-text/src/profile.js';
+import { readRegular } from '../../../../packages/assembled-agent/src/files.js';
+import { registeredDirectory } from './installed-package-files.js';
 
 export const packageKey = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/;
 export type ReleaseRequest = {
@@ -14,7 +16,9 @@ export type ReleaseRequest = {
   packageName?: string;
   agentId?: string;
   version?: string;
+  baseVersion?: string;
   displayName?: string;
+  capabilities?: Array<{ name: string; description: string }>;
   description?: string;
   instructions?: string;
   resources?: AgentManifest['resources'];
@@ -49,9 +53,7 @@ export async function declaredPackage(root: string, name: string) {
   if (!packageKey.test(name)) throw new BadRequestException('无效的包目录名称');
   const dir = await realpath(join(root, name));
   if (dir !== join(await realpath(root), name) || dirname(dir) !== (await realpath(root))) throw new BadRequestException('包目录超出已配置的智能体目录');
-  const path = join(dir, 'agent.yaml');
-  if ((await realpath(path)) !== path) throw new BadRequestException('声明文件不应为符号链接');
-  const value: unknown = parse(await readFile(path, 'utf8'));
+  const value: unknown = parse((await readRegular(dir,'agent.yaml',2 * 1024 * 1024)).toString('utf8'));
   if (!Value.Check(AgentManifestSchema, value)) throw new BadRequestException('智能体声明无效');
   return { dir, manifest: value };
 }
@@ -78,13 +80,27 @@ export function templateDeclaration(request: ReleaseRequest) {
 }
 const runner = resolve(__dirname, '../../../../packages/managed-text/src/main.ts');
 const selfCheck = resolve(__dirname, '../../../../packages/managed-text/src/self-check.ts');
-export async function publishedTextProfile(root: string, agentId: string, version: string) {
-  const { dir, manifest } = await declaredPackage(root, 'qizhi-' + agentId + '-v' + version);
+const tsx = resolve(__dirname, '../../../../node_modules/.bin/tsx');
+
+/** Recognize the platform-owned writer, including profiles published before resource locking. */
+export function managedProfileReference(dir: string, manifest: AgentManifest) {
   const command = manifest.entryCommand;
+  if (command?.[1] !== runner) return undefined;
   const path = join(dir, 'profile.json');
-  if (manifest.agentId !== agentId || manifest.version !== version || !command || command[1] !== runner || command[2] !== path)
+  const hash = command[3];
+  const expectedCheck = `${tsx} ${selfCheck}${hash ? ' ' + hash : ''}`;
+  if (command[0] !== tsx || command[2] !== path || (command.length !== 3 && !(command.length === 4 && /^[a-f0-9]{64}$/.test(hash))) || manifest.selfCheckCommand !== expectedCheck)
+    throw new ConflictException('写作版本的启动声明或配置绑定无效。');
+  return { path, hash };
+}
+
+export async function publishedTextProfile(root: string, agentId: string, version: string, packagePath?: string) {
+  const name = packagePath ? basename(await registeredDirectory(root, packagePath)) : 'qizhi-' + agentId + '-v' + version;
+  const { dir, manifest } = await declaredPackage(root, name);
+  const ref = managedProfileReference(dir, manifest);
+  if (manifest.agentId !== agentId || manifest.version !== version || !ref)
     throw new BadRequestException('该版本不属于写作模板。');
-  const { profile } = await readManagedProfile(path, command[3]);
+  const { profile } = await readManagedProfile(ref.path, ref.hash);
   return { agentId, version, displayName: manifest.displayName, description: manifest.capabilities[0].description ?? '',
     instructions: profile.instructions, resources: profile.resources ?? {} };
 }
@@ -99,7 +115,6 @@ export async function publishTextPackage(root: string, draft: ReturnType<typeof 
     packageName = `qizhi-${draft.agentId}-v${draft.version}`;
   const destination = join(base, packageName);
   const staging = await mkdtemp(join(base, '.release-'));
-  const tsx = resolve(__dirname, '../../../../node_modules/.bin/tsx');
   const manifest: AgentManifest = {
     protocolVersion: 'v1',
     protocolFeatures: ['capability_calls', 'verified_files'],
