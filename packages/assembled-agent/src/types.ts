@@ -14,6 +14,7 @@ export const Config = Type.Object({
   description:text(16_000), workflow:text(40_000),
   criteria:Type.Array(text(1600),{minItems:1,maxItems:128,uniqueItems:true}),
   skills:names,mcpTools:names,datasetIds:names,capabilities:names,
+  nativeSkills:Type.Optional(Type.Array(Type.String({pattern:'^codex\\.imagegen$',enum:['codex.imagegen']}),{uniqueItems:true,maxItems:1})),
 },obj);
 export type AssemblyConfig = Static<typeof Config>;
 const pin = {id:Type.String({pattern:'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}),version:text(120),
@@ -35,7 +36,7 @@ const field = Type.Union([
   Type.Object({schemaJson:text(16_000),...fieldHeader},obj),
 ]);
 const testFile = Type.Object({name:text(180),content:Type.String({maxLength:64_000})},obj);
-const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
+const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability','runtime'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
 const assertion = Type.Object({path:text(300),operator:Type.Union([Type.Literal('equals'),Type.Literal('contains'),Type.Literal('artifact')]),valueJson:text(64_000)},obj);
 const testCase = Type.Object({name:text(180),required:Type.Boolean(),inputJson:text(32_000),
   files:Type.Array(testFile,{maxItems:12}),replies:Type.Array(testReply,{maxItems:12}),expect:Type.Array(assertion,{minItems:1,maxItems:24})},obj);

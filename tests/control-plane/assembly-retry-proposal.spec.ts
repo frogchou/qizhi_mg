@@ -18,6 +18,7 @@ it('resumes only the Codex author from the same failed test definition and exact
       await writeFile(join(dir,'.mg-codex-last-message.txt'),value);
     }
     expect(await retryProposal(root,op,failing,s)).toEqual({operationId:op,body});
+    expect(await retryProposal(root,op,{...failing,reason:'业务源码通用性审查未通过。src/business.ts:8。修正目标 1 缺少能区分旧行为与新行为的必需用例和源码证据。'},s)).toEqual({operationId:op,body});
     expect(await retryProposal(root,op,failing,{...s,optimizationFeedback:'另一意见'})).toBeUndefined();
     expect(await retryProposal(root,op,failing,{...s,priorRunId:'another'})).toBeUndefined();
     expect(await retryProposal(root,op,{...failing,reason:'通用性审查失败'},s)).toBeUndefined();

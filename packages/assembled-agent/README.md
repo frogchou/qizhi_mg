@@ -1,5 +1,7 @@
 # 装配智能体执行器
 
+业务程序可使用 `kind: 'runtime'` 委托节点的 Codex 原生工具创作图片，通过 `finish.runtimeArtifacts` 交回本工单的原图或排好文字的 PNG。[原生调用规则、SDK 示例及节点依赖](../../docs/runbooks/assembled-native-image.md)
+
 这个包将一份工作说明生成独立的 TypeScript 业务模块。库存核对、写作、检索等委托共用同一个受信任的 Node 入口。控制面保存草稿修订、用户样例和发布记录，节点持有 Docker 启动权限。
 
 ## 生成与封存

@@ -72,6 +72,18 @@ it('rejects an optimization with no distinguishing required assertion even when 
     return {...candidate('lines'),cases:[old]};
   },{previous:{...previous,cases:JSON.stringify([old])},regressionCases:JSON.stringify([old]),optimizeFromTrial:true})).rejects.toThrow(/修正目标.*用例|区分.*用例/);
 });
+it('keeps independently grounded evidence from two required cases for one user objective',async()=>{
+  const second={...fixed,name:'单独星号分隔行',inputJson:JSON.stringify({brief:'安排\n***\n总结'}),
+    expect:[{path:'/output/topics',operator:'equals',valueJson:'["安排","总结"]'}]};
+  await build(prompt=>{
+    if(prompt.startsWith('装配历史诊断'))return {reuseSource:true,guidance:rule,objectives:[rule]};
+    if(prompt.startsWith('装配通用性审查'))return {...passed,objectiveChecks:[...passed.objectiveChecks,
+      {...passed.objectiveChecks[0],caseName:second.name,reason:'未修正时，第二种分隔行也会错误进入交付。'}]};
+    return {...candidate(),cases:[fixed,second]};
+  },{previous,optimizeFromTrial:true});
+  const audit=JSON.parse(await readFile(join(root,'package','build.json'),'utf8')).generality;
+  expect(audit.reviews.at(-1).objectiveChecks.map((c:{caseName:string})=>c.caseName)).toEqual([fixed.name,second.name]);
+});
 it('keeps reusable code and declarations for different local semantic repairs and stops on a repeated cause',async()=>{
   const variants=['lines.slice(0)','lines.map(line=>line.trim())',clean];let author=0,review=0;
   const history={reuseSource:true,guidance:rule,objectives:[rule]};

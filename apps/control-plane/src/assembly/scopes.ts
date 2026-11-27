@@ -2,6 +2,11 @@ import type { DataSource, EntityManager } from 'typeorm';
 import { trialAgent, trialVersion, trialCapability, type DraftConfig } from './rules.js';
 
 type NodeScope={config:DraftConfig;trial:boolean;candidateId:string;packageDigest:string;current:boolean};
+export function nativeScope(scopes:Pick<NodeScope,'config'|'current'>[],enabled:boolean) {
+  const current=scopes.find(s=>s.current);
+  if(!current) return undefined;
+  return enabled && scopes.every(s=>s.config.nativeSkills?.includes('codex.imagegen'))?['codex.imagegen']:[];
+}
 /** Resolve scopes from persisted bindings, including all parents of a dynamically launched node. */
 export function assemblyScopes(db:DataSource|EntityManager,nodeId:string):Promise<NodeScope[]> {
   return db.query(`WITH RECURSIVE ancestors(id,task_id,current) AS (

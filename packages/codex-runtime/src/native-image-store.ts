@@ -18,6 +18,8 @@ export function safeId(value:unknown): value is string {
 export const samePath = (a:string,b:string) => relative(a,b)==='';
 const missing = (error:unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const pendingMessage = '此请求已提交，尚无可验证的完成回执。为避免重复计费，请核对原请求。';
+// A newly written Linux inode can carry the previous clock tick. The directory is checked empty before turn/start.
+const mtimeResolutionMs=1000;
 
 async function directory(path:string) {
   if (!(await lstat(path)).isDirectory() || !samePath(path,await realpath(path))) throw new ImageFault('原生图片任务目录无效或经过文件链接。');
@@ -49,7 +51,7 @@ async function readRegular(path:string, limit:number, earliest?:number):Promise<
   const invalid = () => new ImageFault('原生图片文件的路径、时间、大小或类型不符。');
   const meta=await lstat(path);
   if(!meta.isFile() || meta.nlink!==1 || meta.size<1 || meta.size>limit || !samePath(path,await realpath(path))
-    || (earliest!==undefined && meta.mtimeMs+1<earliest)) throw invalid();
+    || (earliest!==undefined && meta.mtimeMs+mtimeResolutionMs<earliest)) throw invalid();
   const file=await open(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try {
     const unchanged=(stat:typeof meta) => stat.isFile() && stat.nlink===1 && stat.ino===meta.ino && stat.dev===meta.dev &&

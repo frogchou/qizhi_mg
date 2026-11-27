@@ -12,7 +12,8 @@ import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
-import { assemblyScopes } from '../assembly/scopes.js';
+import { assemblyScopes, nativeScope } from '../assembly/scopes.js';
+import { nativeImageEnabled } from '../assembly/native-skills.js';
 import { intersectDatasets, trialAgent } from '../assembly/rules.js';
 import { assemblyEvidence } from '../assembly/trial-evidence.js';
 
@@ -205,10 +206,14 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs);
+    },executionProofs,trial?.reviewImages);
     if(trial?.failed.length) {
       assessment.review=true;
       assessment.reportedGaps.push(...trial.failed.map(name=>'候选必需固定用例失败：'+name));
+    }
+    if(trial?.nativeGaps.length) {
+      assessment.review=true;
+      assessment.reportedGaps.push(...trial.nativeGaps);
     }
     const unresolved=criteria.some(c=>c.priority==='required' && assessment.items.find(i=>i.id===c.id)?.status!=='met');
     const state=assessment.review || unresolved || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
@@ -343,7 +348,7 @@ export class TaskSchedulerService {
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const datasetScope=scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
       if(scopes.length&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
-      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,scopes.some(s=>s.current));
+      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,nativeScope(scopes,nativeImageEnabled()));
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state) VALUES ($1,$2,$3,$4,$5,$6,'leased')`, [attemptId, node.id, instanceId, attemptNumber, leaseToken, deadlineAt]);
       await this.dataSource.query(`UPDATE task_nodes SET state='running', input=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify(input)]);
@@ -506,11 +511,14 @@ export class TaskSchedulerService {
     return rows.map((row) => ({ ...row, input: json(row.input) as Record<string, unknown>, output: row.output ? json(row.output) as Record<string, unknown> : null, dependsOn: json(row.dependsOn) as string[] }));
   }
 
-  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, assembled=false): Promise<string> {
+  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[]): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
     const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
-    if(assembled) {
+    delete values.MG_ASSEMBLY_NATIVE_SKILLS;
+    if(nativeSkills!==undefined) {
+      values.MG_ASSEMBLY_NATIVE_SKILLS=JSON.stringify(nativeSkills);
+      for(const key of ['MG_ASSEMBLY_IMAGE_PYTHON','MG_ASSEMBLY_KAI_FONT']) if(process.env[key]) values[key]=process.env[key]!;
       values.MG_ASSEMBLY_DATASET_IDS=JSON.stringify(datasetScope??[]);
       if(process.env.MG_ASSEMBLY_IMAGE) values.MG_ASSEMBLY_IMAGE=process.env.MG_ASSEMBLY_IMAGE;
     }

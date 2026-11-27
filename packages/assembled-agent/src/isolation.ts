@@ -3,9 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { hash } from './files.js';
 import type { IsolatedTurn } from './types.js';
 
 export const containerProgram = readFileSync(join(__dirname,'container.cjs'),'utf8');
+const lfProgram=containerProgram.replace(/\r\n/g,'\n');
+const programs=new Map([containerProgram,lfProgram,lfProgram.replace(/\n/g,'\r\n')].map(program=>[hash(program),program]));
+export const installedWorkerDigests=[...programs.keys()];
+/** Execute the exact bytes pinned by a package, including its original checkout's line endings. */
+export function lockedDockerTurn(digest:string):IsolatedTurn {
+  const program=programs.get(digest);
+  if (program===undefined) throw new Error('没有与封存摘要匹配的隔离执行程序。');
+  return request=>runDocker(request,program);
+}
 export function pinnedImage():string {
   const image = process.env.MG_ASSEMBLY_IMAGE;
   if (!image || !/^sha256:[0-9a-f]{64}$/.test(image)) throw new Error('装配节点缺少已固定 SHA-256 的离线 Node 镜像。');
@@ -13,14 +23,15 @@ export function pinnedImage():string {
 }
 
 /** No bind mounts, credentials, network, shell or user-supplied Docker arguments. */
-export const dockerTurn:IsolatedTurn = async ({image,code,job,signal}) => {
+export const dockerTurn:IsolatedTurn = request=>runDocker(request,containerProgram);
+async function runDocker({image,code,job,signal}:Parameters<IsolatedTurn>[0],program:string) {
   if (image!==pinnedImage()) throw new Error('候选的执行镜像已变更。');
   signal?.throwIfAborted();
   const name = 'mg-assembly-'+randomUUID();
   const args = ['run','--rm','--name',name,'--pull=never','--network=none','--read-only','--cap-drop=ALL',
     '--security-opt=no-new-privileges','--pids-limit=32','--memory=192m','--memory-swap=192m',
     '--cpus=1','--user=65534:65534','--ulimit=nofile=64:64','--log-driver=none','--stop-timeout=1',
-    '--interactive','--entrypoint=/usr/local/bin/node',image,'--max-old-space-size=80','-e',containerProgram];
+    '--interactive','--entrypoint=/usr/local/bin/node',image,'--max-old-space-size=80','-e',program];
   let interrupted = false;
   try {
     return await new Promise<unknown>((resolve,reject)=>{
@@ -58,4 +69,4 @@ export const dockerTurn:IsolatedTurn = async ({image,code,job,signal}) => {
     // The Docker daemon owns the container even after the local CLI has been killed.
     if (interrupted) await promisify(execFile)('docker',['rm','--force',name],{timeout:5_000,windowsHide:true}).catch(()=>undefined);
   }
-};
+}

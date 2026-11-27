@@ -19,6 +19,7 @@ import { previousTrial } from './previous-inspection.js';
 import { retryProposal } from './retry-proposal.js';
 import { generationHistory } from './generation-history.js';
 import { completeAssistantTurn } from './assistant-turn.js';
+import { NativeSkillCatalog } from './native-skills.js';
 import { candidateSource, checkAssemblyTarget, matchesRelease, publishedAssembly, upgradeDraft } from './upgrade.js';
 
 const draftFields='id,revision,description,config,suggestions,messages,base_release AS "baseRelease",updated_at AS "updatedAt"';
@@ -33,18 +34,20 @@ function requireCurrent(draft:{revision:number},expected:number) {if(draft.revis
 export class AssemblyService {
   private jobs:AssemblyOperations;
   private datasets:FactoryDatasets;
+  private native:NativeSkillCatalog;
   readonly root:string;
   constructor(private db:DataSource,private runtime:TaskRuntimeConfig,private resources:AssemblyResourcesService,private registry:RegistryService,
     readonly trials:AssemblyTrials,private model?:CodexRunner) {
     this.root=process.env.MG_ASSEMBLY_ROOT||join(dirname(runtime.workspaceRoot),'assembly');
     this.datasets=new FactoryDatasets(runtime);
+    this.native=new NativeSkillCatalog(join(this.root,'runtime-probes','codex'));
     this.jobs=new AssemblyOperations(db,(...args)=>this.execute(...args));
   }
   start(){this.jobs.start();void this.recoverReleases().catch(e=>console.error('[assembly] release recovery',e.message));}
   onModuleDestroy(){return this.jobs.close();}
   async options(){
-    const [chosen,catalog,datasets]=await Promise.all([this.resources.options(),new CapabilityCatalogService(this.db).listReady(),this.datasets.snapshot()]);
-    return {...chosen,capabilities:catalog.map(c=>({id:c.capability,label:c.displayName,description:c.description??'',version:c.version,effect:c.effect})),datasets:datasets.items,connection:datasets.connection};
+    const [chosen,catalog,datasets,nativeSkills]=await Promise.all([this.resources.options(),new CapabilityCatalogService(this.db).listReady(),this.datasets.snapshot(),this.native.list()]);
+    return {...chosen,nativeSkills,capabilities:catalog.map(c=>({id:c.capability,label:c.displayName,description:c.description??'',version:c.version,effect:c.effect})),datasets:datasets.items,connection:datasets.connection};
   }
   async list(){return {items:await this.db.query('SELECT '+draftFields+' FROM assembly_drafts WHERE deleted_at IS NULL ORDER BY updated_at DESC')};}
   async create(raw:unknown){
@@ -76,6 +79,7 @@ export class AssemblyService {
     const body=record(raw),expected=revision(body.revision),config=normalizeDraft(body.config),description=field(body.description,'原始需求');
     await this.db.transaction(async m=>{
       const draft=await this.draft(id,m);requireCurrent(draft,expected);
+      if(!Object.hasOwn(record(body.config),'nativeSkills') && draft.config.nativeSkills?.length) config.nativeSkills=draft.config.nativeSkills;
       if(body.baseRelease!==undefined && !matchesRelease(body.baseRelease,draft.baseRelease))
         throw new BadRequestException('草稿的来源版本和发布记录不可更换。');
       if(fingerprint([description,config])===fingerprint([draft.description,draft.config])) return;
@@ -152,6 +156,10 @@ export class AssemblyService {
     }
     const packagePath=join(this.root,'candidates',op.id);
     const options=await this.options();
+    for(const id of config.nativeSkills??[]) {
+      const item=options.nativeSkills.find(s=>s.id===id);
+      if(!item?.available) throw new ConflictException('生成所需的运行时能力暂不可用：'+id+'。'+(item?.reason??'请检查节点配置。'));
+    }
     if(config.datasetIds.some(id=>!options.datasets.some(d=>d.id===id))) throw new ConflictException('无法确认所选知识库范围，请刷新知识库目录。');
     if(config.capabilities.some(id=>!options.capabilities.some(c=>c.id===id))) throw new ConflictException('所选业务能力已不在就绪目录。');
     const resources=await this.resources.lock(config);

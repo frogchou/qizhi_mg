@@ -15,6 +15,7 @@ import type { TaskSchedulerService } from '../tasks/task-scheduler.service.js';
 import type { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import type { TaskSessionService } from '../tasks/task-session.service.js';
 import { enqueue, type Operation } from './operations.js';
+import { nativeDeliveries } from './native-delivery.js';
 import { assertTestedSnapshot, field, fingerprint, record, required, stringList, trialAgent, trialCapability, trialVersion, type Assertion, type DraftConfig } from './rules.js';
 
 // Historical assessments can omit a collection or store JSON null. Empty collections
@@ -34,7 +35,8 @@ export const runView=`SELECT r.id,r.candidate_id AS "candidateId",r.task_id AS "
       WHERE d->>'node'='candidate' AND jsonb_typeof(d->'answer')='string' AND btrim(d->>'answer')<>'')) AS "hasReviewableDelivery",
   coalesce((SELECT jsonb_agg((coalesce(log.receipt,'{}'::jsonb)-'result') || jsonb_build_object('status',log.status,'requestKey',log.request_key) ORDER BY log.created_at)
     FROM assembly_tool_receipts log WHERE log.task_id=t.id),'[]'::jsonb) AS receipts,
-  (t.revision_number=0 AND sample.id IS NOT NULL) AS "candidateCompleted"
+  (t.revision_number=0 AND sample.id IS NOT NULL) AS "candidateCompleted",
+  (NOT coalesce(c.config->'nativeSkills' ? 'codex.imagegen',false) OR EXISTS (${nativeDeliveries('sample')})) AS "hasRequiredNativeImage"
   FROM assembly_runs r JOIN tasks t ON t.id=r.task_id JOIN assembly_candidates c ON c.id=r.candidate_id
   LEFT JOIN LATERAL (SELECT n.id,n.output FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
     WHERE p.task_id=t.id AND p.version=1 AND n.node_key='candidate' AND n.agent_id='mg-assembly-trial'
@@ -43,7 +45,7 @@ export const runView=`SELECT r.id,r.candidate_id AS "candidateId",r.task_id AS "
     WHERE task_id=t.id AND revision_number=t.revision_number ORDER BY round DESC LIMIT 1) latest ON true`;
 
 type TrialAssessment = {
-  state:string;candidateCompleted:boolean;reviewDecision:string|null;reviewEvidenceIds:string[];hasReviewableDelivery:boolean;
+  state:string;candidateCompleted:boolean;reviewDecision:string|null;reviewEvidenceIds:string[];hasReviewableDelivery:boolean;hasRequiredNativeImage?:boolean;
   criteria:{id:string;priority:string}[];findings:{id:string;status:string;evidenceIds?:string[]}[];
 };
 export type TrialRow = Omit<TrialAssessment,'criteria'|'findings'> & {
@@ -53,6 +55,7 @@ export type TrialRow = Omit<TrialAssessment,'criteria'|'findings'> & {
   optimizations:{draftId:string;operationId:string;revision:number;state:string;feedback:string;createdAt:string}[];
 };
 const reviewErrors = {
+  native_file_missing:'缺少与本次 Codex 生图回执匹配的归档 PNG，请恢复运行时能力后重新测试。',
   candidate_incomplete:'没有本次生成版本执行成功的记录，请重新测试。',
   no_criteria:'缺少必需的样例验收条件，请核对工作说明后重新测试。',
   missing:'样例缺少必需的交付内容，请按逐项意见修正后重新测试。',
@@ -63,6 +66,7 @@ const reviewErrors = {
 type BusinessStatus = keyof typeof reviewErrors | 'met' | 'human_confirmed';
 export function businessReview(run:TrialAssessment): {status:BusinessStatus;criteriaIds:string[]} {
   if(!run.candidateCompleted) return {status:'candidate_incomplete',criteriaIds:[]};
+  if(run.hasRequiredNativeImage===false) return {status:'native_file_missing',criteriaIds:[]};
   const required=run.criteria.filter(c=>c.priority==='required');
   if(!required.length) return {status:'no_criteria',criteriaIds:[]};
   const findings=new Map(run.findings.map(f=>[f.id,f]));

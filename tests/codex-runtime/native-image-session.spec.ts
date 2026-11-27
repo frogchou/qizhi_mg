@@ -61,6 +61,7 @@ if (args.includes('mcp') && args.includes('list')) {
     else if (mode === 'oversize') { fs.writeFileSync(savedPath,bytes); fs.truncateSync(savedPath,12*1024*1024+1); }
     else fs.writeFileSync(savedPath,bytes);
     if (mode === 'old-file') fs.utimesSync(savedPath, new Date(2000,1,1),new Date(2000,1,1));
+    if (mode === 'coarse-clock') fs.utimesSync(savedPath,new Date(),new Date(Date.now()-250));
     let ids = {threadId, turnId};
     if (mode === 'other-turn') ids.turnId = 'other-turn';
     if (mode === 'other-thread') ids.threadId = 'other-thread';
@@ -124,6 +125,7 @@ describe('native Codex image session', () => {
       'web_search="disabled"','mcp_servers.private_service.enabled=false',
     ]));
     expect(history.every(entry => !entry.leaked)).toBe(true);
+    expect(history.find(entry=>entry.args?.includes('app-server')).args).not.toContain('features.code_mode_host=false');
   });
 
   it.each(['old-protocol','inventory-error','signed-out','no-skill','unsafe-config','disabled-feature','no-native-feature'])('reports %s before billing without exposing provider data', async mode => {
@@ -135,7 +137,7 @@ describe('native Codex image session', () => {
     expect((await calls()).some(entry => entry.method === 'turn/start')).toBe(false);
   });
 
-  it.each(['success','early','workspace-file'])('returns the checked native PNG once, including %s delivery', async mode => {
+  it.each(['success','early','workspace-file','coarse-clock'])('returns the checked native PNG once, including %s delivery', async mode => {
     await scenario(mode);
     const events: object[]=[];
     const input={workspacePath,prompt,onEvent:(event: object) => { events.push(event); }};
@@ -146,6 +148,9 @@ describe('native Codex image session', () => {
     expect(start.params.input).toContainEqual({type:'skill',name:'imagegen',path:join(home,'skills','.system','imagegen','SKILL.md')});
     expect(start.params.input.find((part: {type:string}) => part.type==='text').text).toContain(prompt);
     expect(history.find(entry => entry.method === 'thread/start').params).toMatchObject({sandbox:'read-only',approvalPolicy:'never'});
+    const skills=history.find(entry=>entry.method==='thread/start').params.config.skills;
+    expect(skills.include_instructions).toBe(true);
+    expect(skills.config.filter((skill:{enabled:boolean})=>skill.enabled)).toEqual([{path:join(home,'skills','.system','imagegen','SKILL.md'),enabled:true}]);
     expect(JSON.stringify(events)).not.toMatch(/private-fixture-token|ignored-sensitive-base64|白底|[\\/]generated_images/);
     expect(events.some(event => 'itemId' in event && event.itemId === itemId)).toBe(true);
     await scenario('signed-out');

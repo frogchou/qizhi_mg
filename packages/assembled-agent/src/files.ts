@@ -61,14 +61,19 @@ export function encoded(bytes:Buffer):{content:string;encoding:'utf8'|'base64'} 
   } catch { /* Binary inputs use lossless base64. */ }
   return {content:bytes.toString('base64'),encoding:'base64'};
 }
-/** All callers supply a platform-owned directory and a checked single filename. */
-export async function atomicWrite(root:string,directory:string,name:string,bytes:string|Buffer) {
+/** Create each platform-owned directory component after ruling out links. */
+export async function ensureDirectory(root:string,directory:string) {
   let dir = root;
   for (const part of localPath(directory).split('/')) {
     dir=join(dir,part);
     await mkdir(dir,{mode:0o700}).catch((error:NodeJS.ErrnoException)=>{if(error.code!=='EEXIST') throw error;});
     await canonicalDirectory(dir);
   }
+  return dir;
+}
+/** All callers supply a platform-owned directory and a checked single filename. */
+export async function atomicWrite(root:string,directory:string,name:string,bytes:string|Buffer) {
+  const dir=await ensureDirectory(root,directory);
   const dest = join(dir,fileName(name));
   const tmp = join(dirname(dest),'.assembly-'+randomUUID()+'.tmp');
   try {

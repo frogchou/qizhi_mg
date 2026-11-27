@@ -74,7 +74,9 @@ function watchTurn(threadId:string,emit:(event:NativeImageEvent)=>void) {
     switch(event.kind) {
       case 'finish':
         terminal=true;
-        if(!event.ok || !itemId || !path) fail('本轮未成功完成并交付原生 PNG 图片。');
+        if(!event.ok) fail('Codex 图片轮次执行失败，未收到成功终态。');
+        else if(!itemId) fail('Codex 已结束本轮，但没有调用原生生图工具，请核对节点上的工具调度配置。');
+        else if(!path) fail('Codex 已启动生图工具，但未返回已保存的 PNG 文件。');
         else finish({itemId,path});
         break;
       case 'error': fail('本轮原生图片生成失败。'); break;
@@ -125,7 +127,7 @@ export async function runNativeImage(input:RunInput):Promise<NativeImageResult> 
       const skill=await server.discover(cwd);
       const thread=await server.call('thread/start',{
         cwd,approvalPolicy:'never',sandbox:'read-only',ephemeral:true,developerInstructions:imageInstructions,
-        config:{skills:{include_instructions:false,config:skill.disabledSkills}},
+        config:{skills:{include_instructions:true,config:[...skill.disabledSkills,{path:skill.path,enabled:true}]}},
       });
       const threadId=record(thread.thread).id;
       const sandbox=record(thread.sandbox);

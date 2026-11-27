@@ -121,6 +121,8 @@ curl --fail-with-body http://127.0.0.1:3010/v1/tasks \
 
 ## 测试与验收
 
+装配助手可使用节点原生 Codex 生成并交付图片。部署依赖、版本声明、目录探测、PNG 预览下载和验收回执见[原生图像工单说明](docs/runbooks/assembled-native-image.md)。
+
 `corepack pnpm test` 需要将 `TEST_DATABASE_URL` 指向**专用、可清空的测试数据库**。部分集成测试会清空并重新创建表。真实 Codex、互联网和知识库的运行验证见 [smoke 测试说明](scripts/smoke/README.md)。
 
 研究任务保留来源与引用。中台对照用户原话区分必需项和补充项，记录每轮核验结果；有缺项时，管理员可以接受当前答复，或携已有证据继续补查，原结果和归档文件保留。

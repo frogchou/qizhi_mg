@@ -9,6 +9,7 @@ import { OperationalLogger } from '../observability/operational-logger.js';
 import { toTypeBoxSchema } from '../planning/capability-schema.js';
 import { newer } from '../registry/managed-release.js';
 import type { TaskSessionService } from './task-session.service.js';
+import { trialAgent, trialCapability, trialVersion } from '../assembly/rules.js';
 
 type Query = Pick<EntityManager, 'query'>;
 type RetryRequest = { nodeId:string; expectedAttemptId:string; agentVersion?:string };
@@ -30,7 +31,7 @@ type Plan = { id:string; version:number; definitions:Definition[]; revision:numb
 type Node = { id:string; node_key:string; state:string; node_type:string; agent_id:string; agent_version:string;
   capability:string; workspace_path:string|null; input:unknown; definition:Record<string,unknown>;
   depends_on:string[]; child:boolean; attempted:boolean };
-type Version = { version:string; status:string; approved_at:Date|null; manifest:AgentManifest & { inputSchema:unknown; resultSchema:unknown } };
+type Version = { version:string; status:string; approved_at:Date|null; nativeSkills?:string[]|null; manifest:AgentManifest & { inputSchema:unknown; resultSchema:unknown } };
 type RetryContext = { options:FailedNodeRetryOptions; node:Node; frozen:Definition & {agentVersion:string} };
 type Pin = { taskId:string; nodeId:string; capability:string; agentId:string; agentVersion:string; pinnedVersion:string|null };
 
@@ -119,6 +120,7 @@ function compatible(previous:Version,candidate:Version,node:Node):boolean {
   const subset = (items:readonly string[]=[],prior:readonly string[]=[]) => items.every(item=>prior.includes(item));
   const connections = (m:AgentManifest) => [...new Set([...(m.resources?.connections??[]),...(node.agent_id==='ragflow-knowledge'?['ragflow']:[])])];
   if (!subset(connections(old),connections(next)) || !subset(connections(next),connections(old)) ||
+      !subset(candidate.nativeSkills??[],previous.nativeSkills??[]) ||
       !subset(next.resources?.mcpTools,old.resources?.mcpTools) || !subset(next.resources?.skills,old.resources?.skills) ||
       !!old.protocolFeatures?.includes('capability_calls')!==!!next.protocolFeatures?.includes('capability_calls') ||
       old.protocolFeatures?.includes('verified_files') && !next.protocolFeatures?.includes('verified_files')) return false;
@@ -173,17 +175,29 @@ async function retryContext(manager:EntityManager,task:Task,plan:Plan):Promise<R
     FROM task_attempts WHERE task_node_id=$1 ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE`,[node.id]);
   // An ambiguous launch timeout may still own a process and its workspace. Only a confirmed terminal failure is replayable.
   if (!attempt || attempt.state!=='failed' || !attempt.terminal) return null;
+  const options={taskId:task.id,nodeId:node.id,nodeKey:node.node_key,expectedAttemptId:attempt.id,
+    agentId:node.agent_id,capability:node.capability,currentVersion:node.agent_version};
+  const binding={...frozen,agentVersion:frozen.agentVersion};
+  if(node.agent_id===trialAgent) {
+    if(node.node_key!=='candidate'||node.capability!==trialCapability||node.agent_version!==trialVersion||task.revision_number!==0) return null;
+    const [snapshot]=await manager.query(`SELECT c.id FROM assembly_runs r
+      JOIN assembly_candidates c ON c.id=r.candidate_id AND c.package_digest=r.package_digest
+      JOIN assembly_drafts d ON d.id=c.draft_id AND d.deleted_at IS NULL
+      WHERE r.task_id=$1 AND c.config->'nativeSkills' ? 'codex.imagegen' FOR SHARE OF r,c,d`,[task.id]);
+    return snapshot?{node,frozen:binding,options:{...options,versions:[trialVersion]}}:null;
+  }
   const [identity] = await manager.query('SELECT lifecycle FROM agents WHERE id=$1 FOR SHARE',[node.agent_id]);
   if (identity?.lifecycle!=='active') return null;
-  const versions = await manager.query<Version[]>(`SELECT version,status,approved_at,manifest FROM agent_versions
-    WHERE agent_id=$1 AND (version=$2 OR status='ready') ORDER BY version FOR SHARE`,[node.agent_id,node.agent_version]);
+  const versions = await manager.query<Version[]>(`SELECT v.version,v.status,v.approved_at,v.manifest,c.config->'nativeSkills' AS "nativeSkills" FROM agent_versions v
+    LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
+    LEFT JOIN assembly_candidates c ON c.id=rel.candidate_id AND c.package_digest=rel.package_digest
+    WHERE v.agent_id=$1 AND (v.version=$2 OR v.status='ready') ORDER BY v.version FOR SHARE OF v`,[node.agent_id,node.agent_version]);
   const previous = versions.find(item=>item.version===node.agent_version);
   if (!previous?.approved_at || !tag.test(previous.version)) return null;
   const allowed = versions.filter(v=>compatible(previous,v,node)).map(v=>v.version);
   if (!allowed.length) return null;
   allowed.sort((a,b)=>newer(a,b)?-1:newer(b,a)?1:a.localeCompare(b));
-  return {node,frozen:{...frozen,agentVersion:frozen.agentVersion},options:{taskId:task.id,nodeId:node.id,nodeKey:node.node_key,
-    expectedAttemptId:attempt.id,agentId:node.agent_id,capability:node.capability,currentVersion:node.agent_version,versions:allowed}};
+  return {node,frozen:binding,options:{...options,versions:allowed}};
 }
 
 export async function getFailedNodeRetryOptions(db:DataSource,taskId:string):Promise<FailedNodeRetryOptions|null> {

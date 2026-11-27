@@ -118,7 +118,8 @@ it('preserves grounded interface conventions from a contaminated predecessor wit
     '  return {kind:"finish",output:{summary:'+JSON.stringify(wording)+'}};','}'].join('\n');
   const clarify={...fresh,name:'附件缺失',replies:[],expect:[{path:'/question',operator:'contains',valueJson:JSON.stringify(missing)}]};
   const conventions=[{sourceQuote:'question:'+JSON.stringify(missing),rule:'保留缺少附件时的通用补问措辞「'+missing+'」。'},
-    {sourceQuote:'summary:'+JSON.stringify(wording),rule:'摘要使用「'+wording+'」。'}];
+    {sourceQuote:'summary:'+JSON.stringify(wording),rule:'摘要使用「'+wording+'」。'},
+    {sourceQuote:'return',rule:'没有唯一依据的旧版提示不应阻断新候选。'}];
   await build(p=>{
     if(p.startsWith('装配历史诊断')) return {reuseSource:false,guidance:'保留通用的附件检查。',conventions};
     if(p.startsWith('装配通用性审查')) return passed;

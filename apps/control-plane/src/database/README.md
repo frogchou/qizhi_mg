@@ -1,5 +1,20 @@
 # 控制平面数据库设计
 
+### 装配原生图像的持久化字段
+
+本功能复用已有 JSONB 和归档关系，无需迁移。
+
+| 字段 | 记录内容 |
+| --- | --- |
+| `assembly_drafts.config.nativeSkills` | 版本声明的运行时依赖，可由助手根据委托推断或由用户编辑。旧记录省略时按空集处理。 |
+| `assembly_candidates.config.nativeSkills` | 候选生成时锁定的声明。试跑由 `assembly_runs.candidate_id` 绑定候选，正式工单按 `assembly_releases` 绑定版本。 |
+| `task_nodes.output.output.assemblyVerification.runtimeArtifacts[]` | 宿主填入原生能力标识、作用域文件引用、threadId、turnId、itemId、提示摘要、底图和成品的相对路径与 SHA-256，以及可选的尺寸和楷体排版配方。 |
+| `task_nodes.output.output.assemblyVerification.preDeliveryReview` | 智能体交付前查看最终 PNG 的结果。`files` 绑定成品相对路径和 SHA-256，`items` 保存每条封存标准的编号、状态、所见依据。`reviewed`、`needs_review`、`unavailable` 分别表示自审完成、存在缺项和未取得完整自审；中台另行验收。 |
+| `task_artifacts.task_node_id / original_path / sha256 / media_type` | 归档登记。验收将本次节点的路径、PNG 类型和摘要与宿主回执匹配，下载按任务与产物双标识鉴权。 |
+| `task_acceptance_rounds.assessment` | 每轮业务验收的逐项判断、可引用的图像工具证据和缺项。固定回归通过次数存储在对应试跑的断言记录中。 |
+
+底图、图片字节和恢复检查点位于任务目录。原生模型登录凭据属于节点部署配置。[原生图像工作流](../../../../docs/runbooks/assembled-native-image.md)
+
 ## 智能体装配（迁移 0013）
 
 关系链为草稿 → 候选 → 一次或多次样例试跑 → 正式版本。试跑关联普通工单，复用原有附件、事件、尝试、制品、问答与验收表。装配表中的文件路径指向中台或节点本机目录，客户端通过授权接口取回文件。

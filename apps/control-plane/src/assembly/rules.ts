@@ -27,10 +27,13 @@ export function stringList(input:unknown,label:string,maxLength=240):string[] {
 }
 export function normalizeDraft(input:unknown={}) {
   const c=record(input);
+  const nativeSkills=stringList(c.nativeSkills,'运行时原生能力');
+  if(nativeSkills.some(id=>id!=='codex.imagegen')) throw new BadRequestException('指定的运行时原生能力尚未接入。');
   return {agentId:field(c.agentId,'智能体标识',96),displayName:field(c.displayName,'名称',160),
     version:field(c.version??'1.0.0','版本',48),capability:field(c.capability,'能力标识',160),
     description:field(c.description,'用途'),workflow:field(c.workflow,'业务流程',40000),criteria:stringList(c.criteria,'验收标准',1600),
-    skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力')};
+    skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力'),
+    ...(nativeSkills.length?{nativeSkills}:{})};
 }
 export function requireAssemblyVersion(version:string) {
   if(!/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(version)) throw new BadRequestException('请指定三段数字版本号。');
@@ -50,6 +53,8 @@ export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgradin
   }
   const suggestions=Object.fromEntries(selections.map(k=>[k,config[k]]));
   for(const key of selections) config[key]=existing[key];
+  const nativeSkills=[...new Set([...(existing.nativeSkills??[]),...(config.nativeSkills??[])])];
+  if(nativeSkills.length) config.nativeSkills=nativeSkills;
   return {config,suggestions};
 }
 export type Assertion={name:string;required:boolean;passed:boolean;message:string};

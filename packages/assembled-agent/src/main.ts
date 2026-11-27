@@ -1,6 +1,5 @@
 import { createEvent, loadAgentExecution } from '../../agent-runtime/src/index.js';
 import { runEnvelope } from './execution.js';
-import { dockerTurn } from './isolation.js';
 import { executableSnapshot } from './package.js';
 import { selectedResources } from './turn.js';
 import { object } from './types.js';
@@ -18,7 +17,7 @@ async function main() {
     if (args.includes('--self-check')) {
       if (!packagePath || !expectedDigest) throw new Error('自检缺少平台固定的候选路径和摘要。');
       const snapshot=await executableSnapshot(packagePath,expectedDigest);
-      const probe=await dockerTurn({image:snapshot.image,code:'export function run(){return {node:process.versions.node}}',signal:controller.signal,
+      const probe=await snapshot.isolated({image:snapshot.image,code:'export function run(){return {node:process.versions.node}}',signal:controller.signal,
         job:{input:{},state:null,trial:false,reply:null,files:[],resources:selectedResources({skills:[],mcpTools:[]},[],[],[])}});
       if (!object(probe) || typeof probe.node!=='string' || Number(probe.node.split('.')[0])<22) throw new Error('固定镜像缺少受支持的 Node 运行环境。');
       process.stdout.write(JSON.stringify({ok:true,packageDigest:expectedDigest,node:probe.node})+'\n');

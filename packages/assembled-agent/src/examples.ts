@@ -1,15 +1,20 @@
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { Value } from '@sinclair/typebox/value';
 import type { Action, Job, Reply } from './sdk.js';
 import { hash, fileName } from './files.js';
 import { Generated, object, type Example, type GeneratedAgency, type IsolatedTurn, type AssertionReport, type Progress } from './types.js';
 import { executableSnapshot } from './package.js';
 import { checkContract, pointerParts } from './business-contracts.js';
-import { dockerTurn } from './isolation.js';
 import { checkedAction, selectedResources } from './turn.js';
 import { capabilityParameters } from './capability-contracts.js';
 import { artifactFingerprint, artifactSpec, verifyArtifact } from './artifact-assertions.js';
 import { sameWorkOrder } from './regression-migration.js';
+import { nativeDeliveryProblem, nativeExportBytes, nativeImageSkill } from './native-artifacts.js';
+
+// Every offline case receives the same 1×1 grey PNG. Its opaque ref is unique to this fixture reply.
+const fixturePng=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNYsGABAAPEAeGUtBWxAAAAAElFTkSuQmCC','base64');
+const fixturePngSha256=hash(fixturePng);
 
 function valueAt(action:Action,path:string) {
   let value:unknown = action;
@@ -26,14 +31,17 @@ function decisionSummary(action:Action):string {
     case 'user': detail=action.question; break;
     case 'capability': detail=action.capability+'（'+action.reason+'）'; break;
     case 'mcp': detail=action.id; break;
+    case 'runtime': detail=action.skill; break;
     case 'model': detail='等待模型回复'; break;
-    case 'finish': detail='制品 '+((action.artifacts??[]).map(f=>f.name).join('、') || '无'); break;
+    case 'finish': detail='制品 '+([...(action.artifacts??[]),...(action.runtimeArtifacts??[])].map(f=>f.name).join('、') || '无'); break;
   }
   return action.kind+'（'+detail.replace(/\s+/g,' ').slice(0,240)+'）';
 }
 function fixtureReply(kind:string,value:unknown,action?:Action):Reply {
   if (kind==='user' && object(value)) return {kind,value};
   if (kind==='model' && typeof value==='string') return {kind,text:value};
+  if (kind==='runtime' && object(value) && value.skill===nativeImageSkill && Object.keys(value).length===1)
+    return {kind,skill:nativeImageSkill,artifacts:[{ref:'image-'+randomUUID(),name:'source.png',mediaType:'image/png',sha256:fixturePngSha256}]};
   if (kind==='mcp' && object(value) && ['real','simulated','unverified'].includes(String(value.mode))) {
     return {kind,id:action?.kind==='mcp'?action.id:'fixture',mode:value.mode as 'real'|'simulated'|'unverified',value:value.value};
   }
@@ -43,11 +51,24 @@ function fixtureReply(kind:string,value:unknown,action?:Action):Reply {
   }
   throw new Error('自动用例的预设回执类型或内容无效。');
 }
-export function validateExamples(generated:GeneratedAgency) {
+const missingNativeCase='原生生图版本至少需要一个必需成功用例，使用预设 runtime 回执并核验该引用导出的 PNG 名称、排版或实际字节。';
+function checksNativeExport(test:Example,action?:Extract<Action,{kind:'finish'}>) {
+  if (!test.required || !test.replies.some(reply=>reply.kind==='runtime')) return false;
+  const exported=action?.runtimeArtifacts?.length??0;
+  const ordinary=(action?.artifacts?.length??0)-exported;
+  return test.expect.some(check=>{
+    const recipe=/^\/runtimeArtifacts\/(\d+)\/(?:name|render(?:\/(?:width|height|caption(?:\/(?:text|font|position))?))?)$/.exec(check.path);
+    if (recipe) return !action || Number(recipe[1])<exported;
+    const file=/^\/artifacts\/(\d+)(\/name)?$/.exec(check.path);
+    if (!file || (!file[2] && check.operator!=='artifact')) return false;
+    return !action || (Number(file[1])>=ordinary && Number(file[1])<ordinary+exported);
+  });
+}
+export function validateExamples(generated:GeneratedAgency,nativeSkills?:string[]) {
   const examples=generated.cases;
   if (!examples.some(t=>t.required) || new Set(examples.map(t=>t.name)).size!==examples.length)
     throw new Error('自动用例必须包含必需项，并使用不同名称。');
-  const observable=(path:string)=>/^\/(?:output\/|artifacts\/|question(?:\/|$)|title(?:\/|$)|message(?:\/|$)|capability$|input\/|prompt$|id$|files\/)/.test(path);
+  const observable=(path:string)=>/^\/(?:output\/|artifacts\/|runtimeArtifacts\/|question(?:\/|$)|title(?:\/|$)|message(?:\/|$)|capability$|input\/|prompt$|skill$|id$|files\/)/.test(path);
   const hasDelivery=examples.some(t=>t.required&&t.expect.some(a=>observable(a.path)));
   for (const test of examples) {
     const names=test.files.map(file=>fileName(file.name));
@@ -64,6 +85,7 @@ export function validateExamples(generated:GeneratedAgency) {
       if(!checkpoint) throw new Error('必需用例「'+test.name+'」至少需要一项实际交付内容、输入或交互断言；多轮用例也可核对具体检查点，整组须有可观察的交付。');
     }
   }
+  if (nativeSkills?.includes(nativeImageSkill) && !examples.some(test=>checksNativeExport(test))) throw new Error(missingNativeCase);
 }
 export function requiredBaseline(raw?:string):Example[] {
   if (raw===undefined) return [];
@@ -113,14 +135,17 @@ export function inheritCases(protectedCases:Example[],proposed:Example[]):Exampl
 }
 async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof executableSnapshot>>,isolated:IsolatedTurn,signal?:AbortSignal) {
   const files = test.files.map(f=>({...f,path:'input/'+f.name,sha256:hash(f.content),encoding:'utf8' as const}));
-  const resources = selectedResources(snapshot.resources,snapshot.config.capabilities,snapshot.capabilityCatalog,snapshot.config.datasetIds);
+  const resources = selectedResources(snapshot.resources,snapshot.config.capabilities,snapshot.capabilityCatalog,snapshot.config.datasetIds,snapshot.config.nativeSkills);
   const job:Job = {input:JSON.parse(test.inputJson),files,resources,state:null,reply:null,trial:true};
+  const issuedRefs=new Set<string>();
+  const nativeSelected=resources.nativeSkills?.includes(nativeImageSkill)===true;
   checkContract(snapshot.inputSchema,job.input,'样例输入');
   let action:Action;
   for (let turn=0;;turn++) {
     signal?.throwIfAborted();
     const decision=await isolated({image:snapshot.image,code:snapshot.code,job,signal});
     action=checkedAction(decision,snapshot.resultSchema);
+    if (action.kind==='runtime' && !nativeSelected) throw new Error('自动用例调用了未选用的原生生图能力。');
     if (action.kind==='capability') {
       const requested=action.capability;
       if (resources.catalog.some(entry=>entry.capability===requested)) capabilityParameters(action,resources);
@@ -133,6 +158,22 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
       || action.kind==='capability' && !resources.capabilities.includes(action.capability)) throw new Error('自动用例调用未选资源。');
     job.state='state' in action ? action.state??null : null;
     job.reply=fixtureReply(expected.kind,JSON.parse(expected.valueJson),action);
+    if (job.reply.kind==='runtime') issuedRefs.add(job.reply.artifacts[0].ref);
+  }
+  if (action.kind==='finish') {
+    const problem=nativeDeliveryProblem(action,nativeSelected,nativeSelected);
+    if (problem) throw new Error(problem);
+    if (action.runtimeArtifacts?.length) {
+      const artifacts=[...(action.artifacts??[])];
+      for (const entry of action.runtimeArtifacts) {
+        if (!issuedRefs.has(entry.ref)) throw new Error('自动用例缺少此原生图像引用的预设回执。');
+        const png=await nativeExportBytes(fixturePng,entry.render,signal);
+        artifacts.push({name:entry.name,content:png.toString('base64'),encoding:'base64'});
+      }
+      const output={...action.output};
+      delete output.assemblyVerification;
+      action={...action,output,artifacts};
+    }
   }
   for (const check of test.expect) {
     const actual=valueAt(action,check.path), wanted:unknown=JSON.parse(check.valueJson);
@@ -152,11 +193,13 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
   const reports:AssertionReport[]=[];
   const pairs=snapshot.comparisons,targets=new Set(pairs.map(p=>p.name));
   const results=new Map<string,ReturnType<typeof artifactFingerprint>[]>();
+  const nativeCases=new Set<string>();
   for (const test of snapshot.cases) {
     input.signal?.throwIfAborted();
     await input.onProgress?.('验证自动用例 '+test.name);
     try {
-      const action=await runExample(test,snapshot,input.isolated??dockerTurn,input.signal);
+      const action=await runExample(test,snapshot,input.isolated??snapshot.isolated,input.signal);
+      if (action.kind==='finish' && checksNativeExport(test,action)) nativeCases.add(test.name);
       if(pairs.length&&test.required&&action.kind==='finish'&&action.artifacts?.length){
         const indices=new Set(test.expect.filter(a=>a.operator==='artifact').map(a=>Number(a.path.split('/')[2])));
         if(!indices.size)indices.add(0);
@@ -168,7 +211,9 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
         }
         if(fingerprints.length)results.set(test.name,fingerprints);
       }
-      reports.push({name:test.name,required:test.required,passed:true,message:'通过 '+test.expect.length+' 项断言'+(test.replies.length?'（使用用例预设回执）。':'。')});
+      const fixture=test.replies.some(reply=>reply.kind==='runtime')?'（使用固定 PNG 与预设原生回执）。'
+        :test.replies.length?'（使用用例预设回执）。':'。';
+      reports.push({name:test.name,required:test.required,passed:true,message:'通过 '+test.expect.length+' 项断言'+fixture});
     } catch(error) {
       input.signal?.throwIfAborted();
       reports.push({name:test.name,required:test.required,passed:false,message:(error instanceof Error?error.message:'验证失败。').slice(0,1_000)});
@@ -190,5 +235,7 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
       report.message+=' 已核对与「'+comparable.name+'」的实际交付差异。';
     }
   }
+  if (snapshot.config.nativeSkills?.includes(nativeImageSkill) && !reports.some(report=>report.passed && nativeCases.has(report.name)))
+    reports.push({name:'平台原生图像交付验证',required:true,passed:false,message:missingNativeCase});
   return reports;
 }

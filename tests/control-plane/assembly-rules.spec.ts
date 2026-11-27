@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeDraft, confirmedProposal, assertPublishable, intersectDatasets } from '../../apps/control-plane/src/assembly/rules.js';
 import { optimizationNeedsFeedback, verifyBusinessCriteria } from '../../apps/control-plane/src/assembly/trials.js';
+import { nativeScope } from '../../apps/control-plane/src/assembly/scopes.js';
 
 describe('装配快照与权限', () => {
+  it('infers supported native skills independently of enterprise selections and bounds them across the call chain',()=>{
+    const previous=normalizeDraft({skills:['editorial@1']});
+    const {config}=confirmedProposal(previous,{nativeSkills:['codex.imagegen'],skills:['other@2']});
+    expect(config.skills).toEqual(previous.skills);expect(config.nativeSkills).toEqual(['codex.imagegen']);
+    expect(confirmedProposal(config,{}).config.nativeSkills).toEqual(config.nativeSkills);
+    expect(()=>normalizeDraft({nativeSkills:['codex.unimplemented']})).toThrow();
+    expect(nativeScope([],true)).toBeUndefined();
+    expect(nativeScope([{config,current:true}],true)).toEqual(['codex.imagegen']);
+    expect(nativeScope([{config,current:true}],false)).toEqual([]);
+    expect(nativeScope([{config,current:true},{config:previous,current:false}],true)).toEqual([]);
+  });
   it('keeps human selections when a model proposes different resources', () => {
     const existing = normalizeDraft({ datasetIds:['a'], skills:['style@1.0.0'] });
     const {config,suggestions} = confirmedProposal(existing,{...existing,displayName:'报价核对',datasetIds:['b'],skills:[]});
@@ -27,6 +39,7 @@ describe('装配快照与权限', () => {
       findings:[{id:'R1',status:'uncertain',evidenceIds:['E12']}],
     };
     expect(() => verifyBusinessCriteria(run)).not.toThrow();
+    expect(() => verifyBusinessCriteria({...run,hasRequiredNativeImage:false})).toThrow(/PNG/);
     expect(run.findings[0].status).toBe('uncertain');
     expect(() => verifyBusinessCriteria({...run,reviewEvidenceIds:[],hasReviewableDelivery:true})).not.toThrow();
     for (const change of [

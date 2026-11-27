@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -52,6 +52,8 @@ export type CodexRunInput = {
   workspacePath: string;
   prompt: string;
   outputSchemaPath?: string;
+  /** Host-created copies of digest-verified visual acceptance inputs in this invocation's directory. */
+  imagePaths?: readonly string[];
   researchMode?: 'discovery' | 'synthesis';
   onSearch?: (query: string) => void;
   timeoutMs?: number;
@@ -99,8 +101,14 @@ export class CodexCliRunner implements CodexRunner {
       '--sandbox', input.researchMode || scoped ? 'read-only' : 'danger-full-access',
       '--output-last-message', lastMessagePath,
     ];
+    for(const image of input.imagePaths??[]) {
+      if(!isAbsolute(image) || dirname(image)!==input.workspacePath || !/^review-[1-4]\.png$/.test(basename(image)))
+        throw new Error('验收图片必须来自本次核验工作目录。');
+      args.push('--image',image);
+    }
     if (input.outputSchemaPath) args.push('--output-schema', input.outputSchemaPath);
     // File contents and multi-round context may exceed the OS limit of one argument.
+    if(input.imagePaths?.length) args.push('--');
     args.push('-');
     let output: ProcessOutput;
     try {

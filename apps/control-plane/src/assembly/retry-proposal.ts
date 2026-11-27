@@ -10,7 +10,9 @@ const evidence=(s:Snapshot)=>[s.config,s.description,s.priorCandidateId,s.priorP
 
 /** A test-definition rejection leaves the Codex author's response intact. Reapply today's validators and independent review. */
 export async function retryProposal(root:string,opId:string,failed:{reason:string;snapshot:Snapshot},current:Snapshot) {
-  if(!/^必需用例.*实际交付内容/u.test(failed.reason)||!isDeepStrictEqual(evidence(failed.snapshot),evidence(current))||
+  const checkRejected=/^必需用例.*实际交付内容/u.test(failed.reason)
+    || /^业务源码通用性审查未通过。src\/business\.ts:\d+。修正目标 \d+ 缺少能区分旧行为与新行为的必需用例和源码证据。/u.test(failed.reason);
+  if(!checkRejected||!isDeepStrictEqual(evidence(failed.snapshot),evidence(current))||
      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(opId)) return;
   try {
     const workspace=await canonicalDirectory(join(root,'operations',opId));

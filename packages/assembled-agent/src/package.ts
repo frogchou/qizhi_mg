@@ -13,7 +13,7 @@ import { candidateContracts } from './business-contracts.js';
 import type { GeneralityAudit } from './generality.js';
 import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
-import { containerProgram, pinnedImage } from './isolation.js';
+import { containerProgram, installedWorkerDigests, lockedDockerTurn, pinnedImage } from './isolation.js';
 import { Config, ResourceLock, type AssemblyConfig, type AssemblyResources, type GeneratedAgency } from './types.js';
 
 export { checkContract } from './business-contracts.js';
@@ -23,6 +23,8 @@ const files = ['agent.yaml','assembly.json','build.json','dist/business.mjs','re
   'schemas/result.schema.json','sdk.d.ts','src/business.ts','tests/cases.json'].sort();
 const maxSnapshot = 10 * 1024 * 1024;
 const sdkDigest=hash(sdkText);
+const lfSdk=sdkText.replace(/\r\n/g,'\n');
+const currentSdkDigests=new Set([sdkDigest,hash(lfSdk),hash(lfSdk.replace(/\n/g,'\r\n'))]);
 const workerDigest=hash(containerProgram);
 // Text-only SDK v1 packages use this exact executable and compiler. Adding optional Skill files keeps their entire API.
 const legacySdkDigests=new Set([
@@ -33,14 +35,16 @@ const legacyWorkers=new Set([
   '52dd42bb1fb40cc2d86e89613e80ac72fa11112e661720cd5e485d62b92d27fb',
   'acc0630d17c4d1d8022eabbc4ff2b123681d5ef426378ceff6d81db0b41812b6',
 ]);
-// Previous attachment-aware declarations already used the full compiler lock in their environment ID.
+// These previous SDK declarations already included the compiler lock (both LF and CRLF checkouts).
 const attachmentSdkDigests=new Set([
   '987f8831c432918e143a95c9ee053425daa7df9310c15207a3483c359caddd3e',
   '9eeb45d0f4eaec0cd79058a5c2dd45e1150f1c47af997262f21e978d2098af41',
+  '28656e8ac895697001c2e9496f42a8f99ce497c5d7b21cd4e424488763667e24',
+  '36ab5340ca8081d3a737ecb1366920aed2f12e2bfa98a12f41895071240f303c',
 ]);
 const legacyCompiler='3ae902c92cc44dace175c0e69e13a4b0899f6983c6121d76b9ab8dd5795e7675';
-function environmentId(sdkHash:string,image:string,legacy:boolean) {
-  const parts=['assembly-sdk@1.'+sdkHash.slice(0,20),'typescript@'+ts.version,'node-image@'+image,'worker@'+workerDigest];
+function environmentId(sdkHash:string,image:string,legacy:boolean,worker=workerDigest) {
+  const parts=['assembly-sdk@1.'+sdkHash.slice(0,20),'typescript@'+ts.version,'node-image@'+image,'worker@'+worker];
   if (!legacy) parts.push('compiler@'+compilerDigest);
   return parts.join('/');
 }
@@ -52,9 +56,12 @@ export function compatibleEnvironment(storedId:string):boolean {
   let env:ReturnType<typeof buildEnvironment>;
   try {env=buildEnvironment();} catch {return false;}
   if (storedId===env.id) return true;
-  if (ts.version!=='5.9.3' || compilerDigest!==legacyCompiler || !legacyWorkers.has(workerDigest)) return false;
-  return [...legacySdkDigests].some(d=>storedId===environmentId(d,env.image,true))
-    || [...attachmentSdkDigests].some(d=>storedId===environmentId(d,env.image,false));
+  return installedWorkerDigests.some(worker=>{
+    if ([...currentSdkDigests].some(sdk=>storedId===environmentId(sdk,env.image,false,worker))) return true;
+    if (ts.version!=='5.9.3' || compilerDigest!==legacyCompiler || !legacyWorkers.has(worker)) return false;
+    return [...legacySdkDigests].some(sdk=>storedId===environmentId(sdk,env.image,true,worker))
+      || [...attachmentSdkDigests].some(sdk=>storedId===environmentId(sdk,env.image,false,worker));
+  });
 }
 export function checkedConfig(value:unknown): AssemblyConfig {
   if (!Value.Check(Config,value)) {
@@ -187,15 +194,17 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
   const build=parse('build.json');
   const sealedSdk=hash(data.get('sdk.d.ts')!);
   const legacy=legacySdkDigests.has(sealedSdk);
-  if (!compatibleEnvironment(build.id) || sealedSdk!==sdkDigest && !legacy && !attachmentSdkDigests.has(sealedSdk)
-    || build.id!==environmentId(sealedSdk,env.image,legacy)
+  const worker=typeof build.id==='string'?/\/worker@([a-f0-9]{64})(?:\/|$)/.exec(build.id)?.[1]:undefined;
+  if (!worker || build.worker!==undefined && build.worker!==worker || !compatibleEnvironment(build.id)
+    || !currentSdkDigests.has(sealedSdk) && !legacy && !attachmentSdkDigests.has(sealedSdk)
+    || build.id!==environmentId(sealedSdk,env.image,legacy,worker)
     || build.locks && (build.locks.compilerSha256!==compilerDigest || build.locks.sdkSha256!==sealedSdk || build.locks.nodeImage!==env.image))
     throw new Error('当前 SDK、编译器或执行镜像与候选封存的构建环境不一致。');
   const config=checkedConfig(parse('assembly.json'));
   const resources=checkedResources(config,parse('resources.lock.json'));
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
-  return {image:env.image,code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
+  return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
     capabilityCatalog:publicCapabilityCatalog(build.capabilityCatalog,config.capabilities),
     inputSchema:toTypeBoxSchema(parse('schemas/input.schema.json')),resultSchema:toTypeBoxSchema(parse('schemas/result.schema.json'))};
 }

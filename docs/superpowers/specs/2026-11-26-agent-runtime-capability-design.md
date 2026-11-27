@@ -108,3 +108,16 @@
 - [模型调用配置](../../../packages/assembled-agent/src/generator.ts) · [Codex 启动参数](../../../packages/codex-runtime/src/index.ts) · [逐轮执行业务程序](../../../packages/assembled-agent/src/execution.ts) · [支持的决策和返回格式](../../../packages/assembled-agent/src/sdk.d.ts)
 - [装配测试业务验收](../../../apps/control-plane/src/assembly/trials.ts) · [工单验收与交付判定](../../../apps/control-plane/src/tasks/task-scheduler.service.ts) · [智能体开发指南](../../AGENT_MANAGEMENT_AND_DEVELOPMENT_GUIDE.md)
 - 219 的原始工单在 `/home/middleground/data/workspaces/07e9972d-1b23-4639-b848-5474f98837a7`，候选程序在 `/home/middleground/data/assembly/candidates/98736d65-dc2f-4d80-8b8e-99cc33d036dc`。图像工具事件与企业 MCP 的调用回执属于不同来源，验收时分别检查。
+
+## 11 月 27 日的装配壁纸链路实测
+
+在 219 的独立验证中台使用正常的装配、生成、测试、停止能力、节点重试和归档接口，试跑同一份语录壁纸 1.0.2 候选。五项必需固定用例全部通过。候选摘要为 `d9cd82282a78e226b260444eb0b6fbc41bfc92b281753e8b614556081748d7ba`。两句诗均由工单提供，业务源码中没有这两句测试原文。
+
+| 工单 | 实际产物 | 验收记录 |
+| --- | --- | --- |
+| 大漠 `d3228d2c-934b-4257-b2ae-9433474cdaff` | Codex 原生工具生成底图，排入楷体原文并导出 1920×1080 PNG | 中台确认七项，指出缺少交付前自审，原工单保留待人工审核状态。 |
+| 小荷 `2e57a88b-1fc1-4e7f-80b5-fb2dec5d1e3f` | 能力暂停时零产物，恢复后重试原节点，一次生图，导出另一张 1920×1080 PNG | 智能体自审完成。第一次中台验收对先后顺序存疑。补入同一实例的自审完成和交付接收时间后，对原图、原标准只读复核，七项全部满足。原工单保留第一次验收结果。 |
+
+栖知 0.1.8 的测试页和工单交付页分别打开并下载两张真实图片，四次预览和下载的 SHA-256 均与中台登记一致。独立验证目录为 `/home/middleground/verification/native-assembly-20261127`。两张历史验收单都未经过人工认可，该验证候选留在独立环境。
+
+节点现有实测覆盖 Codex 原生图像这一项。企业 Skill 的完整目录挂载、长文会话中的多轮知识库调用和其他主流运行时沿用本设计中的后续验证顺序。[本次交付协议、运行配置和排障说明](../../runbooks/assembled-native-image.md)

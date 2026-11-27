@@ -1,10 +1,34 @@
 import { describe,expect,it,vi } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { assessDelivery, deliveryMaterial, type Criterion } from '../../apps/control-plane/src/tasks/delivery-acceptance';
 import type { CodexRunner } from '../../packages/codex-runtime/src';
 
 const criteria:Criterion[]=[{id:'R1',requirement:'纽约实测气温',basis:'气温',priority:'required'}];
 const nodes=[{nodeKey:'research',capability:'research.web',output:{output:{coverage:'complete',summary:'中央公园小雨'},evidence:[{source:'https://weather.gov/',excerpt:'light rain'}]}}];
 describe('原始需求验收',()=>{
+  it('supplies exact archived image bytes only to the visual review, links the receipt, and removes the temporary copy',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'mg-image-review-'));
+    const image=Buffer.from('example archive bytes');
+    let attachment='';
+    const runner:CodexRunner={run:async input=>{
+      if(input.outputSchemaPath?.includes('criteria')) {
+        expect(input.imagePaths).toBeUndefined();
+        return {lastMessage:JSON.stringify({items:[{requirement:'交付壁纸',basis:'壁纸',priority:'required'}]})};
+      }
+      expect(input.prompt).toContain('codex-image:test-item');
+      attachment=input.imagePaths![0];expect(await readFile(attachment)).toEqual(image);
+      return {lastMessage:JSON.stringify({items:[{id:'R1',status:'uncertain',reason:'需人工看图',evidenceIds:['E1']}]})};
+    }};
+    try {
+      const result=await assessDelivery(runner,root,'请交付壁纸','2026-11-27T00:00:00Z',[],[],undefined,undefined,
+        [{node:'candidate',source:'codex-image:test-item',text:'已归档图片'}],[{source:'codex-image:test-item',bytes:image}]);
+      expect(result.assessment.review).toBe(true);
+      expect(attachment).toBeTruthy();
+      await expect(readFile(attachment)).rejects.toMatchObject({code:'ENOENT'});
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
   it('makes recorded child calls citable for process requirements without treating them as document deliveries',()=>{
     const calls=[1,2].map(i=>({node:'writer',source:'control-plane:capability-call:lookup-'+i,text:'第 '+i+' 次检索，已交回。'}));
     const material=deliveryMaterial(nodes,calls);

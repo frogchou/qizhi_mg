@@ -16,7 +16,8 @@ const handshakeMs=30_000;
 const maxFrameBytes=2*nativeImageByteLimit+1024*1024;
 const disabledFeatures=[
   'shell_tool','unified_exec','shell_snapshot','apps','plugins','remote_plugin','hooks','skill_mcp_dependency_install',
-  'multi_agent','browser_use','browser_use_external','in_app_browser','computer_use','code_mode','code_mode_host',
+  // Codex uses its native tool host to dispatch imagegen. Shell and external tool grants are configured separately.
+  'multi_agent','browser_use','browser_use_external','in_app_browser','computer_use',
   'tool_suggest','memories','view_image','artifact','enable_fanout','workspace_dependencies','remote_control',
 ];
 export function checkCancellation(signal?:AbortSignal) {
@@ -25,7 +26,7 @@ export function checkCancellation(signal?:AbortSignal) {
 /** Enumerate only config, without connecting to any inherited server. Empty TOML tables merge with inherited entries. */
 async function launchArguments(command:string,prefix:string[],cwd:string,env:NodeJS.ProcessEnv,signal?:AbortSignal) {
   const overrides=[
-    'project_doc_max_bytes=0','skills.include_instructions=false','web_search="disabled"','notify=[]',
+    'project_doc_max_bytes=0','web_search="disabled"','notify=[]',
     'sandbox_mode="read-only"','approval_policy="never"',
     ...disabledFeatures.map(name=>'features.'+name+'=false'),
     'projects={'+JSON.stringify(cwd)+'={trust_level="untrusted"}}',
