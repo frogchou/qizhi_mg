@@ -1,9 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeDraft, confirmedProposal, assertPublishable, intersectDatasets } from '../../apps/control-plane/src/assembly/rules.js';
+import { normalizeDraft, newDraft, editedDraft, confirmedProposal, assertPublishable, intersectDatasets } from '../../apps/control-plane/src/assembly/rules.js';
 import { optimizationNeedsFeedback, verifyBusinessCriteria } from '../../apps/control-plane/src/assembly/trials.js';
-import { nativeScope } from '../../apps/control-plane/src/assembly/scopes.js';
+import { nativeScope, runtimeNativeScope } from '../../apps/control-plane/src/assembly/scopes.js';
 
 describe('装配快照与权限', () => {
+  it('defaults only new versions to an autonomous runtime and preserves the user decision across clients and assistant turns',()=>{
+    expect(newDraft({}).useRuntimeNative).toBe(true);
+    expect(newDraft({useRuntimeNative:false}).useRuntimeNative).toBe(false);
+    expect(newDraft({nativeSkills:['codex.imagegen']})).not.toHaveProperty('useRuntimeNative');
+    const on=normalizeDraft({useRuntimeNative:true,nativeSkills:['codex.imagegen']});
+    expect(on).not.toHaveProperty('nativeSkills');
+    const off=editedDraft({useRuntimeNative:false},on);
+    expect(editedDraft({displayName:'新说明'},off).useRuntimeNative).toBe(false);
+    expect(confirmedProposal(off,{useRuntimeNative:true,nativeSkills:['codex.imagegen']}).config.useRuntimeNative).toBe(false);
+    const legacy=normalizeDraft({nativeSkills:['codex.imagegen']});
+    expect(editedDraft({},legacy)).toEqual(legacy);
+    expect(confirmedProposal(legacy,{useRuntimeNative:true}).config).not.toHaveProperty('useRuntimeNative');
+    expect(editedDraft({useRuntimeNative:false},legacy)).not.toHaveProperty('nativeSkills');
+    expect(()=>normalizeDraft({useRuntimeNative:'false'})).toThrow();
+  });
+  it('intersects general native execution independently of optional image capability across assembled parents',()=>{
+    const auto={config:newDraft({}),current:true};
+    const off={config:newDraft({useRuntimeNative:false}),current:false};
+    const legacy={config:normalizeDraft({nativeSkills:['codex.imagegen']}),current:false};
+    expect(runtimeNativeScope([],true)).toBeUndefined();
+    expect(runtimeNativeScope([auto],true)).toBe(true);
+    expect(runtimeNativeScope([auto],false)).toBe(false);
+    expect(runtimeNativeScope([auto,off],true)).toBe(false);
+    expect(runtimeNativeScope([auto,legacy],true)).toBe(false);
+    expect(runtimeNativeScope([{...legacy,current:true}],true)).toBeUndefined();
+    expect(nativeScope([auto],false)).toEqual([]);
+    expect(nativeScope([{...legacy,current:true},{...auto,current:false}],true)).toEqual(['codex.imagegen']);
+  });
   it('infers supported native skills independently of enterprise selections and bounds them across the call chain',()=>{
     const previous=normalizeDraft({skills:['editorial@1']});
     const {config}=confirmedProposal(previous,{nativeSkills:['codex.imagegen'],skills:['other@2']});
@@ -40,6 +68,7 @@ describe('装配快照与权限', () => {
     };
     expect(() => verifyBusinessCriteria(run)).not.toThrow();
     expect(() => verifyBusinessCriteria({...run,hasRequiredNativeImage:false})).toThrow(/PNG/);
+    expect(() => verifyBusinessCriteria({...run,hasRequiredNativeSession:false})).toThrow(/原生会话/);
     expect(run.findings[0].status).toBe('uncertain');
     expect(() => verifyBusinessCriteria({...run,reviewEvidenceIds:[],hasReviewableDelivery:true})).not.toThrow();
     for (const change of [

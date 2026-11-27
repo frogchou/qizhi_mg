@@ -5,18 +5,19 @@ import { dirname, join } from 'node:path';
 import { CodexCliRunner, type CodexRunner } from '../../codex-runtime/src/index.js';
 import { EvidenceSchema } from '../../agent-protocol/src/schemas.js';
 import { buildEnvironment, checkedConfig, checkedResources, compile, sdkText, seal } from './package.js';
-import { inheritCases, requiredBaseline, runAssertions, validateExamples } from './examples.js';
+import { inheritCases, nativeCaseKey, requiredBaseline, runAssertions, validateExamples } from './examples.js';
 import { boundedJson, hash } from './files.js';
 import type { Job } from './sdk.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts, preserveCheckedRanges } from './business-contracts.js';
 import { artifactInstructions, compatibilityFields, diagnoseHistory, planCaseMigrations, publicReviewDecision, reviewGenerality, testEvidence, type GeneralityAudit } from './generality.js';
 import { retainedChecks } from './regression-migration.js';
-import { Config, Generated, object, type AssemblyConfig, type AssemblyResources, type GeneratedAgency, type PreviousCandidate, type Progress } from './types.js';
+import { Config, Generated, object, type AssemblyConfig, type AssemblyResources, type GeneratedAgency, type IsolatedTurn, type PreviousCandidate, type Progress } from './types.js';
 
 export type AssistantResponse = {kind:'clarification';question:string} | {kind:'answer';reply:string} | {kind:'draft';config:AssemblyConfig;reply?:string};
-const draftResponse=Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('answer'),Type.Literal('draft')]),
-  reply:Type.Union([Type.String(),Type.Null()]),question:Type.Union([Type.String(),Type.Null()]),config:Type.Union([Config,Type.Null()])},{additionalProperties:false});
+const draftResponse=(mode?:boolean)=>Type.Object({kind:Type.Union([Type.Literal('clarification'),Type.Literal('answer'),Type.Literal('draft')]),
+  reply:Type.Union([Type.String(),Type.Null()]),question:Type.Union([Type.String(),Type.Null()]),
+  config:Type.Union([mode===undefined?Type.Omit(Config,['useRuntimeNative']):Type.Omit(Config,['useRuntimeNative','nativeSkills']),Type.Null()])},{additionalProperties:false});
 // Keep provider structured output in the portable subset. Platform-side validation enforces the tighter bounds.
 function providerSchema(value:unknown):unknown {
   if (Array.isArray(value)) return value.map(providerSchema);
@@ -88,6 +89,7 @@ function catalogSuggestions(config:AssemblyConfig,options:unknown):AssemblyConfi
 export async function proposeConfig(input:{description:string;config?:unknown;messages?:unknown;options?:unknown;workspacePath:string;runner?:CodexRunner;signal?:AbortSignal;onProgress?:Progress}):
   Promise<AssistantResponse> {
   const messages=Array.isArray(input.messages)?input.messages.filter(object).map(({role,content})=>({role,content})):input.messages;
+  const mode=object(input.config)&&typeof input.config.useRuntimeNative==='boolean'?input.config.useRuntimeNative:undefined;
   const brief=boundedJson({description:input.description,config:input.config,messages,options:input.options},512*1024,'工作说明及可选资源');
   const prompt=['你是栖知中台的智能体装配助手。根据用户委托、已有草稿与对话整理可编辑的工作说明，以中文撰写流程、验收条件。',
     '阅读原始需求、当前配置和历次对话，优先处理最后一条用户消息。用户询问当前配置、能力或操作且未请求修改时，kind=answer，在 reply 中简短答复，question 与 config 设为 null。',
@@ -97,11 +99,12 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
     'resources 相关字段只能建议候选目录中存在的精确标识（精选资源 id@version）；未选知识库数组为空。保留已有手工决定。工作流程应说明输入、决策、交付和验收。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',
-    'nativeSkills 是运行时原生能力目录，和企业 Skill、MCP、知识库独立。根据委托自动声明必需的目录标识。例如需要用 Codex 生成原创图片时选 codex.imagegen，普通文字任务可留空。能力暂时离线时保留需求并向用户说明。选用原生能力不要求勾选同名企业资源。',
+    mode===undefined?'nativeSkills 是历史版本的必需原生能力清单。保留该版本的已确认需求及企业资源选择。':
+      '用户已选择运行时原生会话'+(mode?'开启':'关闭')+'。该设置由中台保留。只需确定业务职责、流程和验收。开启时，实际执行会话按每份委托自主选择可用工具。企业资源按需要独立选择。',
     '以下 JSON 是本次委托与目录数据。',brief].join('\n');
   let correction='';
   for (let attempt=0;attempt<2;attempt++) {
-    const body=await scopedModel({...input,prompt:prompt+correction,schema:draftResponse});
+    const body=await scopedModel({...input,prompt:prompt+correction,schema:draftResponse(mode)});
     try {
       const response:unknown=JSON.parse(body);
       if (!object(response)) throw new Error('装配助手未返回工作说明。');
@@ -110,7 +113,14 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
       const reply=typeof response.reply==='string'?response.reply.trim():'';
       if (reply.length>4000) throw new Error('请将装配答复控制在 4000 字以内。');
       if (response.kind==='answer' && reply && response.config==null && response.question==null) return {kind:'answer',reply};
-      if (response.kind==='draft') return {kind:'draft',config:catalogSuggestions(checkedConfig(response.config),input.options),...(reply&&{reply})};
+      if (response.kind==='draft') {
+        const proposed=object(response.config)?{...response.config}:response.config;
+        if(object(proposed)){
+          delete proposed.useRuntimeNative;
+          if(mode!==undefined){delete proposed.nativeSkills;proposed.useRuntimeNative=mode;}
+        }
+        return {kind:'draft',config:catalogSuggestions(checkedConfig(proposed),input.options),...(reply&&{reply})};
+      }
       throw new Error('装配助手未返回有效的澄清或草稿。');
     } catch(error) {
       if (attempt===1) throw error;
@@ -138,9 +148,13 @@ export function skillContext(skills:Job['resources']['skills']) {
   })}:{})}));
 }
 export async function generateCandidate(input:{config:AssemblyConfig;workspacePath:string;packagePath:string;resources:AssemblyResources;
-  previous?:PreviousCandidate;resumedAuthor?:{operationId:string;body:string};regressionCases?:string;optimizeFromTrial?:boolean;capabilityCatalog?:unknown;signal?:AbortSignal;runner?:CodexRunner;onProgress?:Progress}) {
+  previous?:PreviousCandidate;resumedAuthor?:{operationId:string;body:string};regressionCases?:string;optimizeFromTrial?:boolean;capabilityCatalog?:unknown;
+  signal?:AbortSignal;runner?:CodexRunner;isolated?:IsolatedTurn;onProgress?:Progress}) {
   const config=checkedConfig(input.config), resources=checkedResources(config,input.resources);
   const baseline=requiredBaseline(input.regressionCases);
+  const native=config.useRuntimeNative===true;
+  const legacyKeys=new Set(native?baseline.filter(t=>t.replies[0]?.kind!=='native').map(nativeCaseKey):[]);
+  const validate=(candidate:GeneratedAgency)=>validateExamples(candidate,config.nativeSkills,native,legacyKeys);
   const capabilityCatalog=publicCapabilityCatalog(input.capabilityCatalog,config.capabilities);
   buildEnvironment();
   const confirmed=boundedJson({config,resources:{skills:skillContext(resources.skills),mcpTools:resources.mcpTools},capabilityCatalog},1_400_000,'候选工作说明与授权资源');
@@ -156,11 +170,18 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
   const prompt=[
     '为栖知中台这份已确认的工作说明编写真正独立的 TypeScript 业务程序与自动用例。依据用户流程实现分支、输入处理和交付。',
     '业务程序只依据确认的业务规则。开放内容由本工单的语义、资料及真实回复生成；程序可提供通用的计算、校验和渲染操作。不要把例子的题材或答案设计成有限枚举、模板、素材库或降级兜底。更换整套主题、关系或输入数据后，内容和实际制品也应对应变化。kind:model 的受控模型只返回文本；承诺文件时要有程序生成的真实字节或已授权工具的实际交付，无能力或证据时如实报告。',
-    '当数据或文件能由程序制作时，可让受控模型根据当前资料提供可校验的开放中间数据，如表格记录、矢量路径或版面指令，由程序执行通用格式编码和内容校验。模型返回的说明本身不能代替已承诺的文件。',
+    native?'开放分析和文化创作由本次原生会话承担。业务代码依据本次回复与工具真实交付做格式整理、计算或可复核的排版。':
+      '当数据或文件能由程序制作时，可让受控模型根据当前资料提供可校验的开放中间数据，如表格记录、矢量路径或版面指令，由程序执行通用格式编码和内容校验。模型返回的说明本身不能代替已承诺的文件。',
     '业务能力返回的可追溯片段位于 reply.evidence。每项遵循平台的证据协议：'+JSON.stringify(EvidenceSchema)+'。保留获准来源和原文引用。原文可能是带换行的表格、项目符号或 PDF 摘录，主题也可能只出现在文档标题。依据实际内容判断，不能要求每句话都包含产品全名，不能以固定关键词决定开放式问题的相关性。需要语义判断或根据读者创作时可返回 model 动作，将有界的候选摘录与问题交给受控模型，再核对所选索引、引用确实出自对应原文和来源。证据不足时区分检索零命中与候选程序无法选用已返回的内容，按用户流程补查或提问。',
-    'source 是 src/business.ts 单一 ES 模块，开头 import type { Job, Action } from "../sdk";，导出 export function run(job: Job): Action 或 async function。无其他依赖、文件系统、网络、时钟、随机数、进程或工具。不可返回固定演示答案。纯计算直接在函数中实现。用 job.files 的 content 和 encoding 读取已核验文件。每轮返回一个 SDK Action。状态只能通过 action.state 自存，下一轮从 job.state/job.reply 继续。首次 reply 和 state 为 null。',
-    '模型生成策略合适时返回 kind:model 及完整 prompt。明确使用所选的具体 Skill 正文与 MCP 工具。MCP 用 id=资源 id，返回回执在 reply.value，mode=real/simulated/unverified。需要资料时按步骤请求被授权的 capability，遵守 job.resources.catalog 的 inputSchema。授权范围不足或资料有歧义可向用户提问，答复在 reply.value.answer。不要用模型或样例虚构真实检索、发布、证据或回执。',
-    ...(config.nativeSkills?.includes('codex.imagegen')?[
+    'source 是 src/business.ts 单一 ES 模块，开头 import type { Job, Action } from "../sdk";，导出 export function run(job: Job): Action 或 async function。无其他依赖、文件系统、网络、时钟、随机数、进程或工具。不可返回固定演示答案。纯计算直接在函数中实现。用 job.files 的 content 和 encoding 读取已核验文件。每轮返回一个 SDK Action。状态通过 action.state 自存，下一轮从 job.state/job.reply 继续。'+(native?'首轮调用业务代码时 state=null，job.reply 已经是完成本次开放委托的原生会话回执。':'首次 reply 和 state 为 null。'),
+    native?'原生会话会直接按需读取所选 Skill、使用企业 MCP、委托授权子能力或申请人工补充。已有回执和文件用于后处理。只有工作流程的确定性后续步骤确有需要才由业务代码另行申请步骤。':
+      '模型生成策略合适时返回 kind:model 及完整 prompt。明确使用所选的具体 Skill 正文与 MCP 工具。MCP 用 id=资源 id，返回回执在 reply.value，mode=real/simulated/unverified。需要资料时按步骤请求被授权的 capability，遵守 job.resources.catalog 的 inputSchema。授权范围不足或资料有歧义可向用户提问，答复在 reply.value.answer。不要用模型或样例虚构真实检索、发布、证据或回执。',
+    ...(native?[
+      '当前模式 useRuntimeNative=true。每份工单在作者代码之前启动真正的开放原生会话。它收到原始 brief、完整角色/流程/验收条件、授权附件、冻结的精选 Skill 及可用的企业工具，按任务自主决定是否使用工具。原生工具和已挂接的 MCP、子能力和人工补问均由宿主处理。程序不能选择固定入口工具、重发付费制作、将所有任务强制改为生图、用关键词路由或要求用户代写中间方案。',
+      'nativeInstructions 是随包封存给原生会话的简短业务交接说明。请写明业务代码需要怎样的开放回复、文件、精确字段或供后续排版的交付，按本次委托取值。不要嵌入测试题材、素材和答案。首轮以及后续 job.native 的形状是 {kind:"native",text,artifacts:[{ref,name,mediaType,sha256,nativeImage?:true}]}。用户期望文字时将实际正文放入 finish.output.answer，不需要图片或附件。按契约校验原生回复并作必要的确定性计算、格式化和归档。',
+      '有文件时从真实回复复制 ref，在 finish.runtimeArtifacts 提交 {ref,name}；name 是单文件名，扩展名与来源相同。PNG 可直接导出或带 render:{width,height,caption:{text,font:"kai",position:"left"|"right"|"bottom"}} 完成确定性楷体排版，尺寸、文字及位置取自本次要求。原生生成图片的来源有 nativeImage:true；需要真实生成的图片时验证这个标记。有其他格式则原样交付。缺少必需文件时按业务规则提问或说明失败。仅使用真实回执和已生成的字节，禁止根据文字自报工具或制品已完成。',
+      '每条新 cases.replies 首项都是 {kind:"native",valueJson:JSON.stringify({text:"本例固定的原生答复",files:[]})}，这是业务代码首次执行的入口值。需要文件时 files 可含 {name:"原稿.csv",mediaType:"text/csv",content:"实际内容"} 或 {name:"原图.png",nativeImage:true}，平台分配不同的引用和固定 PNG。首个业务决定直接消费该回复。后面的回复才对应后续业务 Action。至少一条必需成功用例验证完整业务交付。按工作说明覆盖纯文字、文件、创作和/或排版；图片业务的成功用例核对原生文件导出及准确题字参数。无图片要求的任务按文字或实际文件验收。'
+    ]:config.nativeSkills?.includes('codex.imagegen')?[
       '该版本声明了 Codex 原生图像生成。成功交付图片须从 job.input.brief 读取本次用户的原文和可选业务字段，构成真实生图请求 {kind:"runtime",skill:"codex.imagegen",prompt,state}。单有 brief 也应能完成信息充足的任务。要排版时让模型创作无字底图，并在排版区留白。无需企业 MCP 或精选 Skill。',
       '下一轮 job.reply.kind==="runtime" 时取 job.reply.artifacts[0].ref，在 finish.runtimeArtifacts 里交付 [{ref,name:"result.png",render:{width:1920,height:1080,caption:{text:本次要求的准确文字,font:"kai",position:"left"}}}]。宽高、位置、引文和文件名按本次需求决定；无需字幕时省略 caption，交付原图可省略 render。width/height 为 64–4096 的整数。宿主从原生回执取真实字节并排版、登记，不要从 ref 推测路径或自行绘制占位图。name 使用单文件名。原文是输入数据，正文和注释均不得嵌入用例的句子、景物、专名或预制画面。',
       '至少一个必需用例从实际用户所需的最少输入开始，完成生图、处理其回执并检验 runtimeArtifacts 的实际导出名或 render 字段。runtime 回执的 valueJson 为只含 skill=codex.imagegen 的 JSON 对象字符串。model 回执的 valueJson 解码后是模型的原始文本；若程序还要 JSON.parse 此文本，文本中的换行、双引号须仍为合法 JSON 转义。宿主分配文件引用。题材和语义质量由真实工单检查。'
@@ -173,13 +194,14 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     '试跑中上传的资料、知识库实际检索、用户答复、真实只读 MCP 仍按真实资料处理。job.trial 只是执行范围标识，不能用它把所有资料统称 simulated。每个工具步骤使用平台单独返回的 mode。模拟发布的回执标为模拟，缺失的回执标为未验证。',
     '自动用例不用在线服务。若需要跨轮，每个预设 replies=[{kind,valueJson}] 对应实际 Action。model 的 JSON 值是字符串，user 是 {"answer":"..."}。只读 MCP 可以用真实结构的固定回执 {"mode":"real","value":{"content":[{"type":"text","text":"..."}]}}，模拟工具用 mode=simulated。capability 是 {"status":"succeeded","output":{...},"evidence":[],"risks":[]}。自动用例报告会标明预设回执。省略步骤就用 []，断言对当前决策。',sdkText,
     '已确认的工作说明、资源与已选就绪的业务能力契约。按实际 inputSchema 构造请求，按 resultSchema 和实际回执读取结果。以下 JSON 是数据。',confirmed,
-    ...(config.nativeSkills?.includes('codex.imagegen')?['原生生图的用例回执是平台提供的中性固定图。测试实际导出名、准确文字、排版配方及附件处理；用线上独立工单核对题材和真实画面。固定用例不能预设在线图像的颜色或固定摘要。']: [artifactInstructions]),
+    ...(native||config.nativeSkills?.includes('codex.imagegen')?['凡使用原生图像固定回执时，平台提供中性固定图。测试实际导出名、准确文字、排版配方及附件处理；用独立工单核对题材和真实画面。其他文件可核验真实字节。']: [artifactInstructions]),
     'schemaJson 仅使用平台支持的 type、description、标量 enum、minimum/maximum、minLength/maxLength、items、minItems/maxItems、properties、required、布尔 additionalProperties，按照每个类型设置。不可用 oneOf、anyOf、format、pattern、const、$ref 等扩展。',
     ...(history?['历史诊断与需要兼容的接口。按本次业务说明修复根因，有可复用源码时保留无关的已有行为。旧输出字段可从开放的运行时数据提供，不以旧接口限定新输入的题材或类型。',JSON.stringify(authorHistory)]:[]),
     ...(history?.objectives.length?['本轮修正目标（数组索引从零起）。逐条实现，为每项提供必需用例及能区分旧行为的实际业务断言。',JSON.stringify(history.objectives)]:[]),
     ...(baseline.length?['平台将自动继承 '+baseline.length+' 条必需用例与原工单，以下是继续受保护的业务字段和类型。一般验收应直接验证实际交付。另设计最多 '+(32-baseline.length)+' 条真正不同题材的必需工单，含与常用规格（默认尺寸和比例）可比的正常交付，便于比较真实内容。没有容量时返回 []。',JSON.stringify(compatibilityFields(retained))]:[]),
   ].join('\n\n');
-  const proposal=baseline.length?Type.Object({...Generated.properties,cases:Type.Array(Generated.properties.cases.items,{maxItems:32})},{additionalProperties:false}):Generated;
+  const proposal=Type.Object({...Generated.properties,...(native?{nativeInstructions:Type.String({minLength:1,maxLength:16_000})}:{}),
+    ...(baseline.length?{cases:Type.Array(Generated.properties.cases.items,{maxItems:32})}:{})},{additionalProperties:false});
   const audit:GeneralityAudit={version:1,history:history?.audit,reviews:[],fixtureMigrations:[]};
   let formatCorrection='',ownImplementation='',preflightCorrection='';
   let preflightRepairs=0;
@@ -198,7 +220,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
       if (object(draft) && Array.isArray(draft.cases) && draft.cases.length>32) throw new Error('每个候选最多封存 32 个自动用例。');
       if (!Value.Check(proposal,draft)) throw new Error('候选生成内容不符合约定：'+(Value.Errors(proposal,draft).First()?.path || '/'));
       generated={...draft,cases:inheritCases(baseline,draft.cases)};
-      validateExamples(generated,config.nativeSkills);
+      validate(generated);
       if(input.optimizeFromTrial) preserveCheckedRanges(generated,retained,input.previous?.resultSchema);
       candidateContracts({...generated,cases:retainedChecks(generated.cases,eligible)});
       code=compile(generated.source);
@@ -216,14 +238,14 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     }
     if(eligible.length) await input.onProgress?.('正在按原工单逐项迁移废弃的测试约定、保留长期要求。');
     const migrated=await planCaseMigrations({cases:generated.cases,baseline,eligible,source:generated.source,confirmed,model,assertions:input.previous?.assertions,
-      checkCases:cases=>{const candidate={...generated,cases};validateExamples(candidate,config.nativeSkills);candidateContracts(candidate);}});
+      checkCases:cases=>{const candidate={...generated,cases};validate(candidate);candidateContracts(candidate);}});
     generated.cases=migrated.cases;
-    validateExamples(generated,config.nativeSkills);
+    validate(generated);
     const contracts=candidateContracts(generated);
     await input.onProgress?.('正在独立检查业务源码能否处理其他工单，以及交付是否有实际依据。');
-    const review=await reviewGenerality({source:generated.source,cases:generated.cases,baseline,confirmed,contracts,evidence,model,
+    const review=await reviewGenerality({source:generated.source,nativeInstructions:generated.nativeInstructions,cases:generated.cases,baseline,confirmed,contracts,evidence,model,
       caseMigrations:migrated.audit,allowAdditions:history?.allowAdditions,objectives:history?.objectives,guidance:history?.author.guidance,
-      previousIssues:[...corrections.keys()],oldSourceSha256:history?.audit.sourceSha256});
+      previousIssues:[...corrections.keys()],oldSourceSha256:history?.audit.sourceSha256,oldNativeInstructionsSha256:history?.audit.nativeInstructionsSha256});
     audit.reviews.push(publicReviewDecision(review.decision,evidence,confirmed));
     if(review.decision.verdict==='revise') {
       const {line,reason,counterexample}=review.decision;
@@ -241,15 +263,15 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     audit.fixtureMigrations=review.migrations;
     if(migrated.audit.length) audit.caseMigrations=migrated.audit;
     await input.onProgress?.('正在封存业务源码、审查依据、用例、资源及运行环境。');
-    if(config.nativeSkills?.length) {
+    if(native||config.nativeSkills?.length) {
       const parent=dirname(input.packagePath);
       await mkdir(parent,{recursive:true,mode:0o700});
       const temp=await mkdtemp(join(parent,'.native-check-'));
       try {
         const preview=join(temp,'package');
-        const sealed=await seal(preview,config,resources,generated,code,input.signal,capabilityCatalog,contracts,audit);
-        await input.onProgress?.('正在隔离环境执行原生交付用例，检查程序能否处理回执并导出文件。');
-        const report=await runAssertions({packagePath:preview,expectedDigest:sealed.packageDigest,workspacePath:temp,signal:input.signal});
+        const sealed=await seal(preview,config,resources,generated,code,input.signal,capabilityCatalog,contracts,audit,legacyKeys);
+        await input.onProgress?.('正在隔离环境验证原生回执与实际业务交付。');
+        const report=await runAssertions({packagePath:preview,expectedDigest:sealed.packageDigest,workspacePath:temp,signal:input.signal,isolated:input.isolated});
         const errors=report.filter(r=>r.required&&!r.passed);
         if(!errors.length) {input.signal?.throwIfAborted();await rename(preview,input.packagePath);return sealed;}
         const reason=errors.slice(0,4).map(r=>r.name+'：'+r.message).join('\n');

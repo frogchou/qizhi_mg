@@ -194,6 +194,8 @@ export const TaskEnvelopeSchema = Type.Object({
   workspacePath: Type.String({ minLength: 1 }),
   taskRoot: Type.Optional(Type.String({ minLength: 1 })),
   nodeWorkspacePath: Type.Optional(Type.String({ minLength: 1 })),
+  /** Original user request for a version using a native runtime. input holds this node's assignment. */
+  originalGoal: Type.Optional(Type.String({minLength:1})),
   sharingGroup: Type.Optional(Identifier),
   input: Type.Record(Type.String(), JsonValue),
   /** Task-private materials explicitly granted to this node, with node-relative paths only. */

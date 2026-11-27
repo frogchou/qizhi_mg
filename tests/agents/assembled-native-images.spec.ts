@@ -81,6 +81,19 @@ it('reviews only rendered PNG bytes before returning the node result and retains
   await expect(readFile(runner.run.mock.calls[0][0].imagePaths![0])).rejects.toMatchObject({code:'ENOENT'});
 });
 
+it('asks the image reviewer to leave platform download checks to delivery while retaining visible defects',async()=>{
+  const settings={...config,criteria:['通过下载入口取得正式归档的文件','所有题字清晰可辨']};
+  const options=await build(settings);
+  const result=await runEnvelope({...options,nativeImage:provider(),isolated:business,runner:{run:async({prompt,imagePaths})=>{
+    expect(await readFile(imagePaths![0])).toEqual(png);
+    expect(prompt.slice(0,prompt.lastIndexOf('\n'))).toMatch(/下载入口.{0,90}正式归档.{0,140}outside_image/);
+    return {lastMessage:JSON.stringify({items:[{id:1,status:'outside_image',reason:'正式交付后由中台读取文件'},
+      {id:2,status:'issue',reason:'成图中文字缺失'}]})};
+  }}});
+  expect(result).toMatchObject({status:'succeeded',output:{assemblyVerification:{preDeliveryReview:{status:'needs_review',items:[
+    {id:1,status:'outside_image'},{id:2,status:'issue'}]}}}});
+});
+
 it('delivers verified bytes and matching host provenance on the normal result channel and reuses them on a new lease',async()=>{
   const options=await build(), nativeImage=provider(),events:Record<string,unknown>[]=[];
   const isolated:IsolatedTurn=async({job})=>{

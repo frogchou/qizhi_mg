@@ -70,7 +70,13 @@ export async function requestNativeImage(context:NativeImages,prompt:string):Pro
   context.history.push(receipt);
   return replyArtifact(receipt);
 }
-export function nativeDeliveryProblem(action:Extract<Action,{kind:'finish'}>,required:boolean,granted:boolean) {
+export function nativeDeliveryProblem(action:Extract<Action,{kind:'finish'}>,required:boolean,granted:boolean,nativeSession=false) {
+  if(nativeSession) {
+    if(!action.artifacts?.length&&!action.runtimeArtifacts?.length&&!Object.entries(action.output).some(([key,value])=>
+      key!=='assemblyVerification'&&value!=null&&(typeof value!=='string'||value.trim().length>0)))
+      return '本轮原生会话已完成，程序未交回可核验的业务结果或文件。';
+    return;
+  }
   if (required && !action.runtimeArtifacts?.length) return '此版本要求原生生图，当前交付缺少来自本次工具回执的 PNG。';
   if (action.runtimeArtifacts?.length && !granted) return '当前节点没有导出原生图像的授权。';
 }

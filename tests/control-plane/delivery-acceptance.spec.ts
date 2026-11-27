@@ -8,6 +8,18 @@ import type { CodexRunner } from '../../packages/codex-runtime/src';
 const criteria:Criterion[]=[{id:'R1',requirement:'纽约实测气温',basis:'气温',priority:'required'}];
 const nodes=[{nodeKey:'research',capability:'research.web',output:{output:{coverage:'complete',summary:'中央公园小雨'},evidence:[{source:'https://weather.gov/',excerpt:'light rain'}]}}];
 describe('原始需求验收',()=>{
+  it('accepts native text without images and requires real output when the original request calls for a file or a native picture',async()=>{
+    const done={run:async()=>({lastMessage:JSON.stringify({items:[{id:'R1',status:'met',reason:'已有交付',evidenceIds:['E1']}]})})};
+    const evidence=[{node:'candidate',source:'codex-session:turn',text:'原生会话已执行，返回文字'}];
+    const files={file:true,image:true,nativeImage:false};
+    for(const [artifactKind,actual,expected] of [
+      ['none',{file:false,image:false,nativeImage:false},'met'],['file',{file:false,image:false,nativeImage:false},'missing'],
+      ['image',files,'met'],['native_image',files,'missing'],['native_image',{...files,nativeImage:true},'met'],
+    ] as const) {
+      const check=await assessDelivery(done,'/unused','处理这项任务','2026-11-27T00:00:00Z',[],[{...criteria[0],artifactKind}],undefined,undefined,evidence,[],actual);
+      expect(check.assessment.items[0].status).toBe(expected);
+    }
+  });
   it('supplies exact archived image bytes only to the visual review, links the receipt, and removes the temporary copy',async()=>{
     const root=await mkdtemp(join(tmpdir(),'mg-image-review-'));
     const image=Buffer.from('example archive bytes');

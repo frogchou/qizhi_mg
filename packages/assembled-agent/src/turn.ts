@@ -27,7 +27,7 @@ const ActionSchema=Type.Union([
   Type.Object({kind:Type.Literal('capability'),capability:text(160),reason:text(1_000),input:data,state,
     files:Type.Optional(Type.Array(Type.Object({...fields,target:Type.String({pattern:'^[A-Za-z][A-Za-z0-9_.-]{0,159}$'})},obj),{minItems:1,maxItems:8}))},obj),
 ]);
-export function checkedAction(value:unknown,resultSchema:TSchema):Action {
+export function checkedAction(value:unknown,resultSchema:TSchema,nativeSession=false):Action {
   const decision=object(value)?ActionSchema.anyOf.find(schema=>schema.properties.kind.const===value.kind):undefined;
   checkContract(decision??ActionSchema,value,'候选业务决定');
   const action=value as Action;
@@ -48,7 +48,7 @@ export function checkedAction(value:unknown,resultSchema:TSchema):Action {
     unique.add(name);
   }
   for (const entry of references) {
-    if (!/\.png$/i.test(entry.name)) throw new Error('原生图像制品需要使用 .png 文件名。');
+    if ((!nativeSession || entry.render) && !/\.png$/i.test(entry.name)) throw new Error('原生图像制品需要使用 .png 文件名。');
     if (entry.render && entry.render.width*entry.render.height>8_000_000) throw new Error('原生图像导出超过 800 万像素。');
     if (entry.render?.caption && [...entry.render.caption.text].length>1200) throw new Error('原生图像题字超过 1200 字。');
   }

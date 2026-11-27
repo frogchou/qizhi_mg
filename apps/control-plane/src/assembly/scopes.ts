@@ -5,7 +5,12 @@ type NodeScope={config:DraftConfig;trial:boolean;candidateId:string;packageDiges
 export function nativeScope(scopes:Pick<NodeScope,'config'|'current'>[],enabled:boolean) {
   const current=scopes.find(s=>s.current);
   if(!current) return undefined;
-  return enabled && scopes.every(s=>s.config.nativeSkills?.includes('codex.imagegen'))?['codex.imagegen']:[];
+  return enabled && scopes.every(({config})=>config.useRuntimeNative??config.nativeSkills?.includes('codex.imagegen'))?['codex.imagegen']:[];
+}
+export function runtimeNativeScope(scopes:Pick<NodeScope,'config'|'current'>[],enabled:boolean) {
+  const current=scopes.find(s=>s.current);
+  if(current?.config.useRuntimeNative===undefined) return undefined;
+  return enabled && scopes.every(({config})=>config.useRuntimeNative===true);
 }
 /** Resolve scopes from persisted bindings, including all parents of a dynamically launched node. */
 export function assemblyScopes(db:DataSource|EntityManager,nodeId:string):Promise<NodeScope[]> {

@@ -1,11 +1,12 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import type { AssemblyConfig } from '../../../../packages/assembled-agent/src/types.js';
 
 export const trialAgent='mg-assembly-trial';
 export const trialCapability='platform.assembly.trial';
 export const trialVersion='1.0.0';
 export const selections=['skills','mcpTools','datasetIds','capabilities'] as const;
-export type DraftConfig=ReturnType<typeof normalizeDraft>;
+export type DraftConfig=AssemblyConfig;
 export function record(input:unknown):Record<string,unknown> {
   if(!input || typeof input!=='object'||Array.isArray(input)) throw new BadRequestException('需要一个对象。');
   return input as Record<string,unknown>;
@@ -25,15 +26,29 @@ export function stringList(input:unknown,label:string,maxLength=240):string[] {
   if(!Array.isArray(input)||input.length>128) throw new BadRequestException(label+'列表无效。');
   return [...new Set(input.map(value=>required(value,label,maxLength)))];
 }
-export function normalizeDraft(input:unknown={}) {
+export function normalizeDraft(input:unknown={}):DraftConfig {
   const c=record(input);
   const nativeSkills=stringList(c.nativeSkills,'运行时原生能力');
   if(nativeSkills.some(id=>id!=='codex.imagegen')) throw new BadRequestException('指定的运行时原生能力尚未接入。');
+  if(c.useRuntimeNative!==undefined && typeof c.useRuntimeNative!=='boolean')
+    throw new BadRequestException('使用运行时原生能力必须为布尔值。');
+  const useRuntimeNative=c.useRuntimeNative as boolean|undefined;
   return {agentId:field(c.agentId,'智能体标识',96),displayName:field(c.displayName,'名称',160),
     version:field(c.version??'1.0.0','版本',48),capability:field(c.capability,'能力标识',160),
     description:field(c.description,'用途'),workflow:field(c.workflow,'业务流程',40000),criteria:stringList(c.criteria,'验收标准',1600),
     skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力'),
-    ...(nativeSkills.length?{nativeSkills}:{})};
+    ...(useRuntimeNative!==undefined?{useRuntimeNative}:nativeSkills.length?{nativeSkills}:{})};
+}
+export function newDraft(input:unknown={}) {
+  const config=normalizeDraft(input);
+  return config.useRuntimeNative===undefined&&!config.nativeSkills?.length
+    ?normalizeDraft({...config,useRuntimeNative:true}):config;
+}
+export function editedDraft(input:unknown,previous:DraftConfig) {
+  const next=record(input);
+  return normalizeDraft({...next,
+    useRuntimeNative:next.useRuntimeNative===undefined?previous.useRuntimeNative:next.useRuntimeNative,
+    nativeSkills:next.nativeSkills===undefined?previous.nativeSkills:next.nativeSkills});
 }
 export function requireAssemblyVersion(version:string) {
   if(!/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(version)) throw new BadRequestException('请指定三段数字版本号。');
@@ -46,7 +61,7 @@ export function completeConfig(c:DraftConfig) {
   if(c.capabilities.includes(c.capability)) throw new BadRequestException('智能体不能将自己声明为委托能力。');
 }
 export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgrading=false) {
-  const config=normalizeDraft(proposal);
+  const config=normalizeDraft({...record(proposal),useRuntimeNative:existing.useRuntimeNative});
   if(upgrading) {
     config.agentId=existing.agentId;
     config.version=existing.version;

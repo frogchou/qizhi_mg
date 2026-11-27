@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
-import type { Action, Job, Reply } from './sdk.js';
-import { hash, fileName } from './files.js';
+import type { Action, Job, NativeReply, Reply } from './sdk.js';
+import { contentBytes, encoded, hash, fileName } from './files.js';
 import { Generated, object, type Example, type GeneratedAgency, type IsolatedTurn, type AssertionReport, type Progress } from './types.js';
 import { executableSnapshot } from './package.js';
 import { checkContract, pointerParts } from './business-contracts.js';
@@ -15,6 +16,35 @@ import { nativeDeliveryProblem, nativeExportBytes, nativeImageSkill } from './na
 // Every offline case receives the same 1×1 grey PNG. Its opaque ref is unique to this fixture reply.
 const fixturePng=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNYsGABAAPEAeGUtBWxAAAAAElFTkSuQmCC','base64');
 const fixturePngSha256=hash(fixturePng);
+type FixtureFile={name:string;mediaType:string;bytes:Buffer};
+function nativeFixture(value:unknown,issued=new Map<string,FixtureFile>()):NativeReply {
+  if(!object(value)||typeof value.text!=='string'||Object.keys(value).some(k=>!['text','files'].includes(k))||
+    value.files!==undefined&&(!Array.isArray(value.files)||value.files.length>32))throw new Error('原生会话用例需要 text 及可选的 files。');
+  const artifacts=(Array.isArray(value.files)?value.files:[]).map((f:unknown)=>{
+    if(!object(f)||typeof f.name!=='string')throw new Error('原生用例文件缺少名称。');
+    const name=fileName(f.name),image=f.nativeImage===true;
+    const mediaType=f.mediaType??(image?'image/png':undefined);
+    if(typeof mediaType!=='string'||image&&(mediaType!=='image/png'||!name.toLowerCase().endsWith('.png')||f.content!==undefined)||
+      !image&&typeof f.content!=='string'||f.encoding!==undefined&&f.encoding!=='base64'&&f.encoding!=='utf8')
+      throw new Error('原生用例文件的类型或字节声明无效。');
+    const bytes=image?fixturePng:contentBytes({name,content:f.content as string,encoding:f.encoding as 'utf8'|'base64'|undefined});
+    const ref='native-'+randomUUID();
+    issued.set(ref,{name,mediaType,bytes});
+    return {name,mediaType,ref,sha256:hash(bytes),...(image?{nativeImage:true as const}:{})};
+  });
+  if(!value.text.trim()&&!artifacts.length)throw new Error('原生会话用例至少需要实际回复或文件。');
+  return {kind:'native',text:value.text,artifacts};
+}
+/** Pin the old input and reply protocol. Only protected cases explicitly marked at sealing may use the adapter. */
+export const nativeCaseKey=(test:Example)=>hash(JSON.stringify([test.name,test.inputJson,test.files,test.replies]));
+function entryReplies(test:Example,legacyKeys:ReadonlySet<string>) {
+  if(test.replies[0]?.kind==='native')return test.replies;
+  if(!legacyKeys.has(nativeCaseKey(test)))throw new Error('原生会话用例须以 kind=native 的入口回执开始。');
+  const [first,...rest]=test.replies;
+  if(first?.kind==='model')return [{kind:'native',valueJson:JSON.stringify({text:JSON.parse(first.valueJson)})},...rest];
+  if(first?.kind==='runtime')return [{kind:'native',valueJson:JSON.stringify({text:'',files:[{name:'source.png',nativeImage:true}]})},...rest];
+  return [{kind:'native',valueJson:JSON.stringify({text:'已读取本次委托和资料。'})},...test.replies];
+}
 
 function valueAt(action:Action,path:string) {
   let value:unknown = action;
@@ -38,6 +68,7 @@ function decisionSummary(action:Action):string {
   return action.kind+'（'+detail.replace(/\s+/g,' ').slice(0,240)+'）';
 }
 function fixtureReply(kind:string,value:unknown,action?:Action):Reply {
+  if (kind==='native')return nativeFixture(value);
   if (kind==='user' && object(value)) return {kind,value};
   if (kind==='model' && typeof value==='string') return {kind,text:value};
   if (kind==='runtime' && object(value) && value.skill===nativeImageSkill && Object.keys(value).length===1)
@@ -64,13 +95,18 @@ function checksNativeExport(test:Example,action?:Extract<Action,{kind:'finish'}>
     return !action || (Number(file[1])>=ordinary && Number(file[1])<ordinary+exported);
   });
 }
-export function validateExamples(generated:GeneratedAgency,nativeSkills?:string[]) {
+export function validateExamples(generated:GeneratedAgency,nativeSkills?:string[],nativeSession=false,legacyKeys:ReadonlySet<string>=new Set()) {
   const examples=generated.cases;
   if (!examples.some(t=>t.required) || new Set(examples.map(t=>t.name)).size!==examples.length)
     throw new Error('自动用例必须包含必需项，并使用不同名称。');
   const observable=(path:string)=>/^\/(?:output\/|artifacts\/|runtimeArtifacts\/|question(?:\/|$)|title(?:\/|$)|message(?:\/|$)|capability$|input\/|prompt$|skill$|id$|files\/)/.test(path);
   const hasDelivery=examples.some(t=>t.required&&t.expect.some(a=>observable(a.path)));
   for (const test of examples) {
+    if(nativeSession){
+      const replies=entryReplies(test,legacyKeys);
+      if(replies.slice(1).some(r=>['native','runtime'].includes(r.kind)))throw new Error('新版原生会话在入口提供已完成的回执。');
+      nativeFixture(JSON.parse(replies[0].valueJson));
+    }else if(test.replies.some(r=>r.kind==='native'))throw new Error('只有启用运行时原生会话的版本可以使用原生入口回执。');
     const names=test.files.map(file=>fileName(file.name));
     if (new Set(names).size!==names.length) throw new Error('同一用例中的样例文件名重复。');
     for (const reply of test.replies) fixtureReply(reply.kind,JSON.parse(reply.valueJson));
@@ -86,6 +122,8 @@ export function validateExamples(generated:GeneratedAgency,nativeSkills?:string[
     }
   }
   if (nativeSkills?.includes(nativeImageSkill) && !examples.some(test=>checksNativeExport(test))) throw new Error(missingNativeCase);
+  if(nativeSession&&!examples.some(test=>test.required&&test.expect.some(a=>/^\/(?:output|artifacts|runtimeArtifacts)\//.test(a.path))))
+    throw new Error('原生会话至少需要一个必需用例核验实际交付的文字、业务值或文件。');
 }
 export function requiredBaseline(raw?:string):Example[] {
   if (raw===undefined) return [];
@@ -135,44 +173,51 @@ export function inheritCases(protectedCases:Example[],proposed:Example[]):Exampl
 }
 async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof executableSnapshot>>,isolated:IsolatedTurn,signal?:AbortSignal) {
   const files = test.files.map(f=>({...f,path:'input/'+f.name,sha256:hash(f.content),encoding:'utf8' as const}));
-  const resources = selectedResources(snapshot.resources,snapshot.config.capabilities,snapshot.capabilityCatalog,snapshot.config.datasetIds,snapshot.config.nativeSkills);
+  const native=snapshot.config.useRuntimeNative===true;
+  const resources = selectedResources(snapshot.resources,snapshot.config.capabilities,snapshot.capabilityCatalog,snapshot.config.datasetIds,native?[nativeImageSkill]:snapshot.config.nativeSkills);
   const job:Job = {input:JSON.parse(test.inputJson),files,resources,state:null,reply:null,trial:true};
-  const issuedRefs=new Set<string>();
-  const nativeSelected=resources.nativeSkills?.includes(nativeImageSkill)===true;
+  const issuedRefs=new Map<string,FixtureFile>();
+  const nativeSelected=!native&&resources.nativeSkills?.includes(nativeImageSkill)===true;
+  const replies=native?entryReplies(test,snapshot.nativeLegacyCases):test.replies;
+  if(native)job.reply=job.native=nativeFixture(JSON.parse(replies[0].valueJson),issuedRefs);
   checkContract(snapshot.inputSchema,job.input,'样例输入');
   let action:Action;
-  for (let turn=0;;turn++) {
+  for (let turn=native?1:0;;turn++) {
     signal?.throwIfAborted();
     const decision=await isolated({image:snapshot.image,code:snapshot.code,job,signal});
-    action=checkedAction(decision,snapshot.resultSchema);
+    action=checkedAction(decision,snapshot.resultSchema,native);
     if (action.kind==='runtime' && !nativeSelected) throw new Error('自动用例调用了未选用的原生生图能力。');
     if (action.kind==='capability') {
       const requested=action.capability;
       if (resources.catalog.some(entry=>entry.capability===requested)) capabilityParameters(action,resources);
     }
-    if (turn===test.replies.length) break;
-    const expected=test.replies[turn];
+    if (turn===replies.length) break;
+    const expected=replies[turn];
     if (action.kind!==expected.kind) throw new Error('第 '+(turn+1)+' 步预期 '+expected.kind+'，实际决策 '+decisionSummary(action)+'。');
     const tool=action.kind==='mcp'?action.id:undefined;
     if (tool!==undefined && resources.mcpTools.filter(t=>t.id===tool || t.id+'@'+t.version===tool).length!==1
       || action.kind==='capability' && !resources.capabilities.includes(action.capability)) throw new Error('自动用例调用未选资源。');
     job.state='state' in action ? action.state??null : null;
     job.reply=fixtureReply(expected.kind,JSON.parse(expected.valueJson),action);
-    if (job.reply.kind==='runtime') issuedRefs.add(job.reply.artifacts[0].ref);
+    if (job.reply.kind==='runtime') issuedRefs.set(job.reply.artifacts[0].ref,{name:'source.png',mediaType:'image/png',bytes:fixturePng});
   }
   if (action.kind==='finish') {
-    const problem=nativeDeliveryProblem(action,nativeSelected,nativeSelected);
+    const output={...action.output};
+    delete output.assemblyVerification;
+    action={...action,output};
+    const problem=nativeDeliveryProblem(action,nativeSelected,nativeSelected,native);
     if (problem) throw new Error(problem);
     if (action.runtimeArtifacts?.length) {
       const artifacts=[...(action.artifacts??[])];
       for (const entry of action.runtimeArtifacts) {
-        if (!issuedRefs.has(entry.ref)) throw new Error('自动用例缺少此原生图像引用的预设回执。');
-        const png=await nativeExportBytes(fixturePng,entry.render,signal);
-        artifacts.push({name:entry.name,content:png.toString('base64'),encoding:'base64'});
+        const file=issuedRefs.get(entry.ref);
+        if (!file) throw new Error('自动用例缺少此原生文件引用的预设回执。');
+        if(extname(entry.name).toLowerCase()!==extname(file.name).toLowerCase()||entry.render&&file.mediaType!=='image/png')
+          throw new Error('自动用例导出格式与签发的文件不匹配。');
+        const bytes=await nativeExportBytes(file.bytes,entry.render,signal);
+        artifacts.push({name:entry.name,...encoded(bytes)});
       }
-      const output={...action.output};
-      delete output.assemblyVerification;
-      action={...action,output,artifacts};
+      action={...action,artifacts};
     }
   }
   for (const check of test.expect) {
@@ -199,7 +244,8 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
     await input.onProgress?.('验证自动用例 '+test.name);
     try {
       const action=await runExample(test,snapshot,input.isolated??snapshot.isolated,input.signal);
-      if (action.kind==='finish' && checksNativeExport(test,action)) nativeCases.add(test.name);
+      if (action.kind==='finish' && (checksNativeExport(test,action)||snapshot.config.useRuntimeNative&&test.required&&
+        test.expect.some(a=>/^\/(?:output|artifacts|runtimeArtifacts)\//.test(a.path)))) nativeCases.add(test.name);
       if(pairs.length&&test.required&&action.kind==='finish'&&action.artifacts?.length){
         const indices=new Set(test.expect.filter(a=>a.operator==='artifact').map(a=>Number(a.path.split('/')[2])));
         if(!indices.size)indices.add(0);
@@ -211,7 +257,7 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
         }
         if(fingerprints.length)results.set(test.name,fingerprints);
       }
-      const fixture=test.replies.some(reply=>reply.kind==='runtime')?'（使用固定 PNG 与预设原生回执）。'
+      const fixture=snapshot.config.useRuntimeNative?'（使用预设原生会话回复与固定文件）。':test.replies.some(reply=>reply.kind==='runtime')?'（使用固定 PNG 与预设原生回执）。'
         :test.replies.length?'（使用用例预设回执）。':'。';
       reports.push({name:test.name,required:test.required,passed:true,message:'通过 '+test.expect.length+' 项断言'+fixture});
     } catch(error) {
@@ -237,5 +283,7 @@ export async function runAssertions(input:{packagePath:string;expectedDigest:str
   }
   if (snapshot.config.nativeSkills?.includes(nativeImageSkill) && !reports.some(report=>report.passed && nativeCases.has(report.name)))
     reports.push({name:'平台原生图像交付验证',required:true,passed:false,message:missingNativeCase});
+  if(snapshot.config.useRuntimeNative&&!nativeCases.size)
+    reports.push({name:'原生会话交付验证',required:true,passed:false,message:'缺少已通过的必需原生回复或文件交付用例。'});
   return reports;
 }

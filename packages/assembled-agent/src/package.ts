@@ -37,6 +37,8 @@ const legacyWorkers=new Set([
 ]);
 // These previous SDK declarations already included the compiler lock (both LF and CRLF checkouts).
 const attachmentSdkDigests=new Set([
+  '1be7f03d3db2f5fd722cd87cf218a10b0594f170cb0b9644b7023e2dc4f28e5c',
+  '81fcf16410d89e262bf3c0873cc4ac7be46c05a86506f7dd1a0030b2de033f70',
   '987f8831c432918e143a95c9ee053425daa7df9310c15207a3483c359caddd3e',
   '9eeb45d0f4eaec0cd79058a5c2dd45e1150f1c47af997262f21e978d2098af41',
   '28656e8ac895697001c2e9496f42a8f99ce497c5d7b21cd4e424488763667e24',
@@ -69,6 +71,7 @@ export function checkedConfig(value:unknown): AssemblyConfig {
     throw new Error('工作说明格式不符合装配要求：'+(error?.path || '/')+' '+(error?.schema?.description || error?.message || '字段无效'));
   }
   if (value.capabilities.includes(value.capability)) throw new Error('/capabilities 不可包含本智能体自己的能力标识。');
+  if (value.useRuntimeNative!==undefined && value.nativeSkills!==undefined) throw new Error('新版运行时开关和历史原生能力声明不能同时封存。');
   return value;
 }
 export function checkedResources(config:AssemblyConfig,lock:unknown):AssemblyResources {
@@ -112,7 +115,8 @@ export function trustedCommand() {
   return [resolve(__dirname,'../../../node_modules/.bin/tsx'),resolve(__dirname,'main.ts')];
 }
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
-  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit) {
+  signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
+  nativeLegacyCases:ReadonlySet<string>=new Set()) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
@@ -122,7 +126,9 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
   const {inputSchema,resultSchema}=contracts;
   const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
-    'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,locks:{
+    'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,
+      ...(config.useRuntimeNative&&generated.nativeInstructions?{nativeInstructions:generated.nativeInstructions}:{}),
+      ...(config.useRuntimeNative&&nativeLegacyCases.size?{nativeLegacyCases:[...nativeLegacyCases]}:{}),locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
     'dist/business.mjs':code,'schemas/input.schema.json':json(inputSchema),'schemas/result.schema.json':json(resultSchema),'tests/cases.json':json(generated.cases)};
   const dest = resolve(packagePath);
@@ -205,6 +211,8 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
   return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
+    nativeInstructions:config.useRuntimeNative&&typeof build.nativeInstructions==='string'?build.nativeInstructions:undefined,
+    nativeLegacyCases:new Set<string>(config.useRuntimeNative&&Array.isArray(build.nativeLegacyCases)?build.nativeLegacyCases:[]),
     capabilityCatalog:publicCapabilityCatalog(build.capabilityCatalog,config.capabilities),
     inputSchema:toTypeBoxSchema(parse('schemas/input.schema.json')),resultSchema:toTypeBoxSchema(parse('schemas/result.schema.json'))};
 }

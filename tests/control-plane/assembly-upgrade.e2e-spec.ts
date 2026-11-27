@@ -25,7 +25,7 @@ let app: NestFastifyApplication, root: string;
 const post = (path: string, payload: Record<string,unknown>) => app.inject({method:'POST', url:path, headers, payload});
 const detail = async (id:string) => (await app.inject({method:'GET',url:route+'/'+id,headers})).json();
 const oldRequest = '请比较两份有效报价。\n标明差额并保留原始币种。';
-const baseConfig = (agentId: string, version = '1.0.0') => normalizeDraft({agentId, version,
+const baseConfig = (agentId: string, version = '1.0.0') => normalizeDraft({agentId, version,useRuntimeNative:false,
   displayName:'报价比较', description:'计算差额', capability:'enterprise.quote.compare',
   workflow:'读取报价，比较金额，交回差额。', criteria:['交回差额']});
 const original: GeneratedAgency = {
@@ -126,8 +126,10 @@ describe('upgrading an exact published assembly', () => {
       expect(created.json()).toMatchObject({description:oldRequest,baseRelease:base,
         config:{...config,version:'2.3.11',skills:['currency@1.2.0'],mcpTools:['lookup@3']}});
     }
-    const legacy = await published(baseConfig('legacy-quote'),{legacy:true});
-    expect((await post(route,{baseRelease:legacy,description:'客户端占位文字'})).json().description).toBe('计算差额');
+    const legacy = await published(normalizeDraft({...baseConfig('legacy-quote'),useRuntimeNative:undefined}),{legacy:true});
+    expect((await post(route,{baseRelease:legacy,description:'客户端占位文字'})).json()).toMatchObject({description:'计算差额',config:{useRuntimeNative:true}});
+    const [frozen]=await db.query('SELECT config FROM assembly_candidates WHERE id=$1',[legacy.candidateId]);
+    expect(frozen.config).not.toHaveProperty('useRuntimeNative');
     const prerelease = await published(baseConfig('preview-quote','1.1.0-rc.2'),{legacy:true});
     await db.query('UPDATE assembly_drafts SET revision=1,description=$2 WHERE id=(SELECT draft_id FROM assembly_candidates WHERE id=$1)',
       [prerelease.candidateId,'仍保存在同一修订的原始委托']);

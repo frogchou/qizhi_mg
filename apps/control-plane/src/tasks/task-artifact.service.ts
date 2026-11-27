@@ -164,6 +164,10 @@ const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 function mediaTypeFor(fileName: string, bytes: Buffer): string {
   switch (extname(fileName).toLowerCase()) {
     case '.png': return bytes.subarray(0, pngSignature.length).equals(pngSignature) ? 'image/png' : 'application/octet-stream';
+    case '.jpg':
+    case '.jpeg': return bytes[0]===255&&bytes[1]===216&&bytes[2]===255?'image/jpeg':'application/octet-stream';
+    case '.gif': return /^GIF8[79]a$/.test(bytes.toString('ascii',0,6))?'image/gif':'application/octet-stream';
+    case '.webp': return bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP'?'image/webp':'application/octet-stream';
     case '.pptx': return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
     case '.pdf': return 'application/pdf';
     case '.json': return 'application/json';

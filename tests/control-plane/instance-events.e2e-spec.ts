@@ -38,13 +38,17 @@ describe('instance event API', () => {
   it('projects Codex heartbeat and bounded runtime output into readable activity events', async () => {
     const heartbeat = await app.inject({ method: 'POST', url: '/internal/v1/instances/instance-1/events', payload: { ...event, sequence: 2, type: 'heartbeat', payload: { runtime: 'codex', state: 'running', elapsedMs: 79_000, lastOutputAgeMs: 4_000, outputReceived: true } } });
     const output = await app.inject({ method: 'POST', url: '/internal/v1/instances/instance-1/events', payload: { ...event, sequence: 3, type: 'output', payload: { stream: 'stdout', text: 'Codex is drafting the presentation' } } });
+    const progress = await app.inject({method:'POST',url:'/internal/v1/instances/instance-1/events',payload:{...event,sequence:4,type:'progress',payload:{
+      stage:'assembly_runtime',runtimeStage:'turn_started',stageLabel:'Codex 开始处理本次任务。',threadId:'demo-thread'}}});
 
     expect(heartbeat.statusCode).toBe(201);
     expect(output.statusCode).toBe(201);
+    expect(progress.statusCode).toBe(201);
     const activities = await dataSource.query<{ kind: string; message: string }[]>(`SELECT kind, message FROM task_activity_events WHERE task_id='task-1' ORDER BY id`);
     expect(activities).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'agent_heartbeat', message: expect.stringContaining('Codex 进程仍在运行') }),
       expect.objectContaining({ kind: 'agent_output', message: expect.stringContaining('运行输出') }),
+      expect.objectContaining({kind:'agent_progress',message:'Codex 开始处理本次任务。'}),
     ]));
   });
 });

@@ -22,3 +22,28 @@ Codex 调用没有隐式的总时限：只有调用方明确传入 `timeoutMs` �
 调用方用 `AbortSignal` 取消任务，并负责定时心跳。`onEvent` 提供阶段和关联编号。适配层为启动协议应答设置 30 秒上限，等待作图时由调用方管理生命周期。退出时关闭会话进程并清理临时工作目录。
 
 图片会话保留 Codex 的原生工具调度，并加载本次选中的系统技能说明。在 219 的版本上，本机 `code_mode_host` 参与真正的图像生成。仅收到文字回合完成时，节点会提示检查工具调度。读取新图片时允许文件系统时间戳有一秒精度差，同时核对发起前为空的会话目录、工具回执中的文件位置和原图字节。
+
+## 通用原生工单会话
+
+`native-task-session.ts` 的 `runNativeTask` 把本次说明作为文字交给 Codex。Codex 按任务选择可用的内置工具和 Skill，可以在一轮中多次使用它们，并交回文字、文件或两者。调用方传入的资料出现在只读的 `inputs/<相对路径>`。经本次授权并校验的企业 Skill 以独立名称安装在任务目录的 `.agents/skills/`，其随包脚本和参考文件也可读取。系统 Skill 由节点 Codex 提供。附带的 `tools` 通过 `middleground` 命名空间注册，每次企业调用都核对工单线程、轮次、工具名、参数和调用号。相同调用号复用本次结果。[Codex 原生协议](https://learn.chatgpt.com/docs/app-server)
+
+普通文件从 `outputs/` 交付，保留相对路径。输入和输出各限 32 个文件，单个最多 24 MiB，合计最多 48 MiB。原生图片还需同一线程和轮次的 `imageGeneration` 成功回执、提供方私有原图目录中的普通单链接文件、文件时间检查及完整 PNG 解码。输出中的 PNG 与本次原图字节一致时可以保留用户指定的文件名和原图回执。绘图程序生成的 PNG、排版后的图片和其他格式以普通产物记录。`allowImage: false` 同时关闭原生图片工具、系统 imagegen 的发现和其技能文件的读取权限。
+
+若已授权 `ask_user` 工单回调，Codex 原生的用户提问也会经该回调登记。客户端在本轮返回空答案，随后由工单接收用户的真实答复。命令、文件或新增权限的审批请求会被拒绝，并产生待核对的授权事件。
+
+每个逻辑请求使用独占的宿主目录。同一请求重试必须使用原目录，回合启动前先持久化请求摘要和线程号，收到应答后记录轮次号。成功时保存文字、每个文件的原始字节、SHA-256 和原图关联标识。重复提交核验并读取已完成的结果。有提交却没有完整回执时，`NativeTaskError.retrySafe` 为 `false`，操作员可据已有事件核查。原生事件包含工具或项目类型、开始与结束阶段、线程号、轮次号和项目号。取消会中断当前轮次并终止该任务的进程树。协议应答有 30 秒上限，等待原生回合由工单生命周期控制。
+
+### Linux 节点
+
+219 使用 Codex CLI 0.167.0 自带的 bubblewrap。任务的 app-server 在独立用户、进程和挂载命名空间中运行。里面有本次工作目录、临时 Codex home、系统命令、运行库、字体和证书。管理员一侧用本机登录向 app-server 的内存登录接口传递短期账号凭证。原账号文件和刷新凭证保留在宿主。工单子进程使用 `middleground-task` 权限方案，只读任务资料、系统技能和本次生成的原图，可写任务工作目录和临时目录。每次启动用真实的 `command/exec` 检查零进程能力、禁止提权、宿主目录和其他进程的不可见性、输入只读、产物可写及命令网络限制。探测或执行遇到不支持的内核、CLI、Python 环境或登录时返回具体阶段的原因。[Codex 权限配置](https://developers.openai.com/blog/securing-persistent-agents-like-openclaw-at-openai) · [内存登录与续期协议](https://learn.chatgpt.com/docs/app-server)
+
+| 可信节点配置 | 行为 |
+| --- | --- |
+| `MG_NATIVE_WEB_SEARCH` | 默认 `cached`，使用提供方的缓存索引。选择 `live` 请求实时搜索，选择 `disabled` 关闭网页搜索。提供方、账号及所选模型决定实际可用性。命令的直接网络访问受限，企业内网操作经工单授权的工具办理。 |
+| `MG_NATIVE_CODEX_VENDOR` | 可选，指向含 `bin/codex`、`bin/codex-code-mode-host` 和 `codex-resources/bwrap` 的安装目录。219 可从已安装的 npm CLI 自动发现。 |
+| `MG_NATIVE_CODEX_MODEL` | 可选的已授权模型名。未设置时由当前账号、节点 Codex 和提供方选择。 |
+| `CODEX_HOME` | 宿主侧已登录 Codex 的文件凭据目录，默认使用服务账号的 `.codex`。任务工作进程的 Codex home 由宿主另行分配。 |
+
+企业应用、宿主插件、钩子、技能依赖自动安装和跨任务记忆都在工单外。浏览、看图、命令及其他内置工具沿用节点可用的后端。独立子线程会产生自己的回合和回执，CLI 0.167.0 默认 V1 新子线程继承文件权限，但其全新上下文不继承宿主注入的企业工具。工单内需要委派的操作因此经本工单获准的业务回调办理。[0.167.0 的子线程权限](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/core/src/agent/child_config.rs) · [0.167.0 的动态工具继承](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/core/src/agent/control/spawn.rs)
+
+`probeNativeTask({workspacePath})` 运行实际文件隔离、内存登录和技能发现检查，不创建线程或模型回合。219 的独立协议验收还分别创建了采用三种网页模式的临时线程，确认原生图片开关、已授权企业 Skill 和命名工具均进入预期范围。实际模型调用和对应产物由工单回执核验。

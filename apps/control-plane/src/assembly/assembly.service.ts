@@ -14,7 +14,7 @@ import type { AssemblyResourcesService } from './resources.service.js';
 import { AssemblyOperations, enqueue, type Operation } from './operations.js';
 import { enqueueRunOptimization } from './run-optimization.js';
 import { AssemblyTrials, runView, trialReport, verifyBusinessCriteria } from './trials.js';
-import { assertPublishable, completeConfig, field, fingerprint, normalizeDraft, record, required } from './rules.js';
+import { assertPublishable, completeConfig, editedDraft, field, fingerprint, newDraft, record, required } from './rules.js';
 import { previousTrial } from './previous-inspection.js';
 import { retryProposal } from './retry-proposal.js';
 import { generationHistory } from './generation-history.js';
@@ -46,14 +46,14 @@ export class AssemblyService {
   start(){this.jobs.start();void this.recoverReleases().catch(e=>console.error('[assembly] release recovery',e.message));}
   onModuleDestroy(){return this.jobs.close();}
   async options(){
-    const [chosen,catalog,datasets,nativeSkills]=await Promise.all([this.resources.options(),new CapabilityCatalogService(this.db).listReady(),this.datasets.snapshot(),this.native.list()]);
-    return {...chosen,nativeSkills,capabilities:catalog.map(c=>({id:c.capability,label:c.displayName,description:c.description??'',version:c.version,effect:c.effect})),datasets:datasets.items,connection:datasets.connection};
+    const [chosen,catalog,datasets,nativeSkills,runtimeNative]=await Promise.all([this.resources.options(),new CapabilityCatalogService(this.db).listReady(),this.datasets.snapshot(),this.native.list(),this.native.runtime()]);
+    return {...chosen,nativeSkills,runtimeNative,capabilities:catalog.map(c=>({id:c.capability,label:c.displayName,description:c.description??'',version:c.version,effect:c.effect})),datasets:datasets.items,connection:datasets.connection};
   }
   async list(){return {items:await this.db.query('SELECT '+draftFields+' FROM assembly_drafts WHERE deleted_at IS NULL ORDER BY updated_at DESC')};}
   async create(raw:unknown){
     const body=record(raw),id=randomUUID();
     const upgrade=body.baseRelease==null?null:await upgradeDraft(this.db.manager,body.baseRelease,body.config);
-    const config=upgrade?.config??normalizeDraft(body.config);
+    const config=upgrade?.config??newDraft(body.config);
     const description=upgrade?.description??(field(body.description,'原始需求')||config.description);
     if(!upgrade) await checkAssemblyTarget(this.db.manager,config,null);
     await this.db.query('INSERT INTO assembly_drafts(id,description,config,base_release) VALUES($1,$2,$3::jsonb,$4::jsonb)',[id,description,JSON.stringify(config),upgrade?.baseRelease??null]);
@@ -76,10 +76,10 @@ export class AssemblyService {
     return {...draft,operations:ops,candidates,runs:runs.map(trialReport)};
   }
   async save(id:string,raw:unknown) {
-    const body=record(raw),expected=revision(body.revision),config=normalizeDraft(body.config),description=field(body.description,'原始需求');
+    const body=record(raw),expected=revision(body.revision),description=field(body.description,'原始需求');
     await this.db.transaction(async m=>{
       const draft=await this.draft(id,m);requireCurrent(draft,expected);
-      if(!Object.hasOwn(record(body.config),'nativeSkills') && draft.config.nativeSkills?.length) config.nativeSkills=draft.config.nativeSkills;
+      const config=editedDraft(body.config,draft.config);
       if(body.baseRelease!==undefined && !matchesRelease(body.baseRelease,draft.baseRelease))
         throw new BadRequestException('草稿的来源版本和发布记录不可更换。');
       if(fingerprint([description,config])===fingerprint([draft.description,draft.config])) return;
@@ -182,7 +182,9 @@ export class AssemblyService {
       if(op.snapshot.priorCandidateId) {
         const files=await candidateSource(this.db.manager,op.snapshot.priorCandidateId,op.snapshot.priorPackageDigest);
         const diagnostics=await previousTrial(this.db,this.runtime.workspaceRoot,op.snapshot,op.snapshot.priorPackageDigest);
+        const {nativeInstructions}=JSON.parse(files.find(f=>f.path==='build.json')!.content);
         previous={repairHint:resumedAuthor?undefined:rejected?.reason,version:JSON.parse(files.find(f=>f.path==='assembly.json')!.content).version,packageDigest:op.snapshot.priorPackageDigest,runId:op.snapshot.priorRunId,source:files.find(f=>f.path==='src/business.ts')!.content,cases:files.find(f=>f.path==='tests/cases.json')!.content,
+          ...(typeof nativeInstructions==='string'?{nativeInstructions}:{}),
           inputSchema:files.find(f=>f.path==='schemas/input.schema.json')!.content,resultSchema:files.find(f=>f.path==='schemas/result.schema.json')!.content,
           ...diagnostics};
       }

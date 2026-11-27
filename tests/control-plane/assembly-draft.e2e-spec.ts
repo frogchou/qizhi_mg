@@ -30,6 +30,7 @@ describe('durable operator assembly drafts',()=>{
   afterAll(async()=>{await app?.close();await db.destroy();vi.unstubAllEnvs();await rm(root,{recursive:true,force:true});});
   it('preserves concurrent human edits and replays the original operation exactly once',async()=>{
     const created=(await post(B,{description:'核对两份报价'})).json();
+    expect(created.config.useRuntimeNative).toBe(true);
     const detail=async()=>(await app.inject({method:'GET',url:B+'/'+created.id,headers})).json();
     let finish:()=>void=()=>{};
     const proposed={...created.config,agentId:'quote-check',capability:'quote.check',description:'核对有效报价',displayName:'报价核对',criteria:['逐项比较'],workflow:'读取资料并交付差异。'};
@@ -64,7 +65,7 @@ describe('durable operator assembly drafts',()=>{
   });
 
   it.runIf(process.env.MG_ASSEMBLY_TEST_DOCKER==='1')('keeps failed required checks and never dispatches the user sample',async()=>{
-    const config={agentId:'example-price',version:'1.0.0',capability:'example.price',displayName:'样例计价',description:'计算单项费用',
+    const config={agentId:'example-price',version:'1.0.0',useRuntimeNative:false,capability:'example.price',displayName:'样例计价',description:'计算单项费用',
       workflow:'根据给定资料计算答复',criteria:['费用以整数交付'],skills:[],mcpTools:[],capabilities:[],datasetIds:[]};
     const draft=(await post(B,{description:'计算费用',config})).json();
     runner.mockResolvedValue({lastMessage:JSON.stringify({
@@ -89,7 +90,7 @@ describe('durable operator assembly drafts',()=>{
   },30000);
   it('keeps a multi-turn consultation and queues one frozen candidate only after the brief is resolved',async()=>{
     if(!process.env.MG_ASSEMBLY_IMAGE) vi.stubEnv('MG_ASSEMBLY_IMAGE','sha256:'+'a'.repeat(64));
-    const draft=(await post(B,{description:'生成工单计数助手'})).json();
+    const draft=(await post(B,{description:'生成工单计数助手',config:{useRuntimeNative:false}})).json();
     const route=B+'/'+draft.id;
     const detail=async()=>(await app.inject({method:'GET',url:route,headers})).json();
     const send=(revision:number,message:string,requestId:string)=>post(route+'/suggest',{revision,message,requestId,generateWhenReady:true});

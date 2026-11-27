@@ -75,7 +75,7 @@ export async function upgradeDraft(db:EntityManager, input:unknown, edits:unknow
   } catch {
     throw new ConflictException('无法核验所选版本的装配源码和资源，请检查该版本的封存包。');
   }
-  const draft=edits===undefined?config:normalizeDraft({...config,...record(edits)});
+  const draft=normalizeDraft({...config,useRuntimeNative:config.useRuntimeNative??true,...(edits===undefined?{}:record(edits))});
   assertTarget(draft,baseRelease,history,true);
   return {baseRelease,config:draft,description:description??config.description};
 }

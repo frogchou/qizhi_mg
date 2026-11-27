@@ -14,6 +14,7 @@ export const Config = Type.Object({
   description:text(16_000), workflow:text(40_000),
   criteria:Type.Array(text(1600),{minItems:1,maxItems:128,uniqueItems:true}),
   skills:names,mcpTools:names,datasetIds:names,capabilities:names,
+  useRuntimeNative:Type.Optional(Type.Boolean({description:'启用后，每份工单先由受授权的运行时原生会话处理。'})),
   nativeSkills:Type.Optional(Type.Array(Type.String({pattern:'^codex\\.imagegen$',enum:['codex.imagegen']}),{uniqueItems:true,maxItems:1})),
 },obj);
 export type AssemblyConfig = Static<typeof Config>;
@@ -36,18 +37,18 @@ const field = Type.Union([
   Type.Object({schemaJson:text(16_000),...fieldHeader},obj),
 ]);
 const testFile = Type.Object({name:text(180),content:Type.String({maxLength:64_000})},obj);
-const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability','runtime'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
+const testReply = Type.Object({kind:Type.Union(['model','mcp','user','capability','runtime','native'].map(v=>Type.Literal(v))),valueJson:text(64_000)},obj);
 const assertion = Type.Object({path:text(300),operator:Type.Union([Type.Literal('equals'),Type.Literal('contains'),Type.Literal('artifact')]),valueJson:text(64_000)},obj);
 const testCase = Type.Object({name:text(180),required:Type.Boolean(),inputJson:text(32_000),
   files:Type.Array(testFile,{maxItems:12}),replies:Type.Array(testReply,{maxItems:12}),expect:Type.Array(assertion,{minItems:1,maxItems:24})},obj);
 export const Generated = Type.Object({source:text(100_000),inputFields:Type.Array(field,{maxItems:32}),resultFields:Type.Array(field,{maxItems:32}),
   cases:Type.Array(testCase,{minItems:1,maxItems:32})},obj);
-export type GeneratedAgency = Static<typeof Generated>;
+export type GeneratedAgency = Static<typeof Generated> & {nativeInstructions?:string};
 export type Example = Static<typeof testCase>;
 export type IsolatedTurn = (request:{image:string;code:string;job:Job;signal?:AbortSignal})=>Promise<unknown>;
 export type Progress = (message:string)=>void | Promise<void>;
 export type AssertionReport = {name:string;required:boolean;passed:boolean;message:string};
-export type PreviousCandidate = {source:string;cases:string;inputSchema?:string;resultSchema?:string;assertions:unknown;findings:unknown;feedback:string;
+export type PreviousCandidate = {source:string;nativeInstructions?:string;cases:string;inputSchema?:string;resultSchema?:string;assertions:unknown;findings:unknown;feedback:string;
   version?:string;packageDigest?:string;runId?:string;repairHint?:string;inspection?:{label:string;input?:unknown;expected?:unknown;actual?:unknown}[]};
 export type ResourceReceipt = {resource:string;provider?:string;effect:'read'|'simulate'|'external_write';mode:'real'|'simulated'|'unverified';result?:unknown;reason?:string};
 export type ResourceBroker = {

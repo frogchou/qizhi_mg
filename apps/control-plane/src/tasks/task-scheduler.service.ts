@@ -12,8 +12,8 @@ import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
-import { assemblyScopes, nativeScope } from '../assembly/scopes.js';
-import { nativeImageEnabled } from '../assembly/native-skills.js';
+import { assemblyScopes, nativeScope, runtimeNativeScope } from '../assembly/scopes.js';
+import { nativeImageEnabled, nativeRuntimeEnabled } from '../assembly/native-skills.js';
 import { intersectDatasets, trialAgent } from '../assembly/rules.js';
 import { assemblyEvidence } from '../assembly/trial-evidence.js';
 
@@ -196,7 +196,7 @@ export class TaskSchedulerService {
       text:`第 ${i+1} 次动态调用，父节点 ${c.node} 请求 ${c.capability}。请求理由为 ${c.reason}。中台记录为 ${c.state}，子节点状态为 ${c.childState??'未执行'}。`}));
     if (task.directAnswer) material.unshift({nodeKey:'control-plane-answer',capability:'control_plane.answer',output:{output:{summary:task.directAnswer}}});
     signal.throwIfAborted();
-    const trial=await assemblyEvidence(this.dataSource,this.workspaces,task.id);
+    const trial=await assemblyEvidence(this.dataSource,this.workspaces,task.id,material);
     if(trial) executionProofs.push(...trial.proofs);
     const reviewGoal=trial?.criteria.length?task.goal+'\n候选工作说明的验收条件：\n'+trial.criteria.join('\n'):task.goal;
     const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,reviewGoal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
@@ -206,7 +206,7 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages);
+    },executionProofs,trial?.reviewImages,trial?.physical,task.goal);
     if(trial?.failed.length) {
       assessment.review=true;
       assessment.reportedGaps.push(...trial.failed.map(name=>'候选必需固定用例失败：'+name));
@@ -339,7 +339,8 @@ export class TaskSchedulerService {
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
-        input, ...(materialized.taskInputs.length ? { taskInputs: materialized.taskInputs } : {}), callback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/events` },
+        input, ...(scopes.some(s=>s.current&&s.config.useRuntimeNative)?{originalGoal:task.goal}:{}),
+        ...(materialized.taskInputs.length ? { taskInputs: materialized.taskInputs } : {}), callback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/events` },
         resultCallback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/result` }, deadlineAt,
         ...(materialized.artifactInputs.length && version?.features?.includes('verified_files') ? {artifactInputs:materialized.artifactInputs} : {}),
         ...(resume && !capabilityResume ? { resume } : {}), ...(delegation ? {delegation} : {}), ...(capabilityResume ? {capabilityResume}:{}),
@@ -348,7 +349,8 @@ export class TaskSchedulerService {
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const datasetScope=scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
       if(scopes.length&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
-      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,nativeScope(scopes,nativeImageEnabled()));
+      const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
+        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()));
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state) VALUES ($1,$2,$3,$4,$5,$6,'leased')`, [attemptId, node.id, instanceId, attemptNumber, leaseToken, deadlineAt]);
       await this.dataSource.query(`UPDATE task_nodes SET state='running', input=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify(input)]);
@@ -511,11 +513,16 @@ export class TaskSchedulerService {
     return rows.map((row) => ({ ...row, input: json(row.input) as Record<string, unknown>, output: row.output ? json(row.output) as Record<string, unknown> : null, dependsOn: json(row.dependsOn) as string[] }));
   }
 
-  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[]): Promise<string> {
+  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[],useRuntimeNative?:boolean): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
     const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
     delete values.MG_ASSEMBLY_NATIVE_SKILLS;
+    delete values.MG_ASSEMBLY_RUNTIME_NATIVE;
+    if(useRuntimeNative!==undefined) {
+      values.MG_ASSEMBLY_RUNTIME_NATIVE=useRuntimeNative?'1':'0';
+      for(const key of ['MG_NATIVE_WEB_SEARCH','MG_NATIVE_CODEX_VENDOR','MG_NATIVE_CODEX_MODEL','CODEX_HOME']) if(process.env[key]) values[key]=process.env[key]!;
+    }
     if(nativeSkills!==undefined) {
       values.MG_ASSEMBLY_NATIVE_SKILLS=JSON.stringify(nativeSkills);
       for(const key of ['MG_ASSEMBLY_IMAGE_PYTHON','MG_ASSEMBLY_KAI_FONT']) if(process.env[key]) values[key]=process.env[key]!;

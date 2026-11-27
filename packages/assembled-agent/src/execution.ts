@@ -3,6 +3,7 @@ import { Value } from '@sinclair/typebox/value';
 import { CapabilityRequestSchema, type AgentEvent, type AgentResult, type Evidence, type InteractionCheckpoint, type TaskEnvelope } from '../../agent-protocol/src/index.js';
 import type { CodexRunner } from '../../codex-runtime/src/index.js';
 import { runNativeImage, type NativeImageEvent } from '../../codex-runtime/src/native-image-session.js';
+import type { NativeTaskEvent } from '../../codex-runtime/src/native-task-types.js';
 import { leaseBroker } from './broker.js';
 import { capabilityParameters } from './capability-contracts.js';
 import { atomicWrite, boundedJson, canonicalDirectory, checkpointBudget, contentBytes, encoded, fileBudget, hash, localPath, readRegular } from './files.js';
@@ -10,20 +11,22 @@ import { scopedModel, skillContext } from './generator.js';
 import { exportNativeImage, nativeDeliveryProblem, nativeImageSkill, requestNativeImage, type ImageReceipt, type NativeImages } from './native-artifacts.js';
 import { executableSnapshot } from './package.js';
 import { reviewNativeExports } from './native-review.js';
+import { receiptAudit, waitAction, type AuditReceipt, type NativeTaskRunner } from './native-bridge.js';
+import { exportNativeFile, nativeFileBudget, nativeReply, nativeSessionProof, restoreNativeRounds, runNativeRound } from './native-task.js';
 import { checkContract } from './business-contracts.js';
 import type { Action, FileData, Job, Reply } from './sdk.js';
 import { checkedAction, selectedResources } from './turn.js';
-import { object, type IsolatedTurn, type ResourceBroker, type ResourceReceipt } from './types.js';
+import { type IsolatedTurn, type ResourceBroker } from './types.js';
 
-type AuditReceipt=Pick<ResourceReceipt,'resource'|'effect'|'mode'|'provider'|'reason'>;
 type Material={path:string;sha256:string};
-type Trace={steps:number;writes:number;evidence:Evidence[];risks:string[];receipts:AuditReceipt[];materials:Material[];nativeImages?:ImageReceipt[]};
+type Trace={steps:number;writes:number;evidence:Evidence[];risks:string[];receipts:AuditReceipt[];materials:Material[];nativeImages?:ImageReceipt[];
+  nativeRounds?:string[];nativeWaiting?:boolean};
 type ResumeState={state:unknown;reply:Reply|null;trace:Trace};
 type Snapshot=Awaited<ReturnType<typeof executableSnapshot>>;
 export type RunEnvelopeInput={
   packagePath:string;expectedDigest:string;envelope:TaskEnvelope;trial:boolean;signal?:AbortSignal;
   onEvent?:(type:AgentEvent['type'],payload:Record<string,unknown>)=>Promise<void>|void;
-  isolated?:IsolatedTurn;runner?:CodexRunner;broker?:ResourceBroker;nativeImage?:typeof runNativeImage;
+  isolated?:IsolatedTurn;runner?:CodexRunner;broker?:ResourceBroker;nativeImage?:typeof runNativeImage;nativeTask?:NativeTaskRunner;
 };
 type Grant={name:string;path:string;sha256:string;sizeBytes?:number;mediaType?:string;target?:string};
 async function grantedFiles(root:string,envelope:TaskEnvelope,returned:Material[]):Promise<FileData[]> {
@@ -64,10 +67,10 @@ function permittedResources(snapshot:Snapshot,envelope:TaskEnvelope) {
     return current || sealed ? [{...sealed,...current,capability}] : [];
   });
   let nativeSkills:string[]|undefined;
-  if (snapshot.config.nativeSkills) {
+  if (snapshot.config.useRuntimeNative || snapshot.config.nativeSkills) {
     const grant:unknown=JSON.parse(process.env.MG_ASSEMBLY_NATIVE_SKILLS || '[]');
     if (!Array.isArray(grant) || !grant.every(s=>typeof s==='string')) throw new Error('节点缺少有效的原生能力授权范围。');
-    nativeSkills=snapshot.config.nativeSkills.filter(skill=>grant.includes(skill));
+    nativeSkills=(snapshot.config.useRuntimeNative?[nativeImageSkill]:snapshot.config.nativeSkills!).filter(skill=>grant.includes(skill));
   }
   return selectedResources(snapshot.resources,capabilities,catalog,datasets,nativeSkills);
 }
@@ -125,10 +128,6 @@ async function capabilityResult(input:RunEnvelopeInput,root:string,resources:Job
   const checkpoint=await saveState(input,root,action,trace);
   return {status:'needs_capability' as const,request,checkpoint};
 }
-function receiptAudit(receipt:ResourceReceipt):AuditReceipt {
-  return {resource:receipt.resource,mode:receipt.mode,effect:receipt.effect,
-    ...(receipt.provider?{provider:receipt.provider}:{}),...(receipt.reason?{reason:receipt.reason.slice(0,1_000)}:{})};
-}
 export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
   input.signal?.throwIfAborted();
   const {envelope}=input;
@@ -141,34 +140,80 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
   }
   const resources=permittedResources(snapshot,envelope);
   const broker=resources.skills.length || resources.mcpTools.length ? input.broker??leaseBroker(envelope,input.expectedDigest,input.signal) : undefined;
-  await broker?.check();
   const {state,reply,trace}=await restore(input,root);
-  const job:Job={input:envelope.input,files:await grantedFiles(root,envelope,trace.materials),state,reply,trial:input.trial,resources};
   const identity={protocolVersion:'v1' as const,taskId:envelope.taskId,taskNodeId:envelope.taskNodeId,instanceId:envelope.instanceId};
   const failed=(message:string):AgentResult=>({...identity,status:'failed',output:{message},risks:[...new Set([...trace.risks,message])],evidence:trace.evidence,artifacts:[]});
+  const nativeTaskEvent=({stage,message,...ids}:NativeTaskEvent)=>input.onEvent?.('progress',{
+    stage:'assembly_runtime',runtime:'codex',mode:'native_session',runtimeStage:stage,message,stageLabel:message,...ids,
+  });
+  const native=snapshot.config.useRuntimeNative===true;
+  if(native && process.env.MG_ASSEMBLY_RUNTIME_NATIVE!=='1'){
+    const message='本候选要求运行时原生会话，当前节点缺少该项授权。';
+    await nativeTaskEvent({stage:'failed',message});return failed(message);
+  }
+  await broker?.check();
+  const job:Job={input:envelope.input,files:await grantedFiles(root,envelope,trace.materials),state,reply,trial:input.trial,resources};
   const nativeEvent=({stage,message,...ids}:NativeImageEvent)=>input.onEvent?.('progress',{
     stage:'assembly_runtime',skill:nativeImageSkill,runtimeStage:stage,message,stageLabel:message,...ids,
   });
   const images:NativeImages={root,scope:hash(JSON.stringify([envelope.taskId,envelope.taskNodeId,input.expectedDigest,input.trial])),
     history:trace.nativeImages??=[],signal:input.signal,generate:input.nativeImage??runNativeImage,onEvent:nativeEvent};
   const imageGranted=resources.nativeSkills?.includes(nativeImageSkill)===true;
+  let history:Awaited<ReturnType<typeof restoreNativeRounds>>=[];
+  let pending:Extract<Action,{kind:'user'|'capability'}>|undefined;
+  if(native){
+    try{
+      history=await restoreNativeRounds(root,images.scope,trace.nativeRounds??[]);
+      if(!imageGranted&&history.some(r=>r.files.some(f=>f.itemId)))throw new Error('已生成图像的当前节点授权已变更。');
+      if(!history.length || trace.nativeWaiting){
+        if(trace.steps>=48)throw new Error('本次委托超过 48 个业务步骤。');
+        const result=await runNativeRound({root,scope:images.scope,history,config:snapshot.config,instructions:snapshot.nativeInstructions,originalGoal:envelope.originalGoal,
+          job,locked:snapshot.resources,broker,allowImage:imageGranted,signal:input.signal,
+          run:input.nativeTask??(await import('../../codex-runtime/src/native-task-session.js')).runNativeTask,
+          onEvent:nativeTaskEvent,
+          onAudit:audit=>input.onEvent?.('progress',{stage:'assembly_tool',...audit})});
+        history.push(result.round);(trace.nativeRounds??=[]).push(result.sha256);
+        trace.receipts.push(...result.round.receipts);
+        for(const r of result.round.receipts)if(r.mode==='unverified')trace.risks.push('未验证 '+r.resource+'：'+(r.reason??'缺少可验证回执。'));
+        trace.nativeWaiting=Boolean(result.round.wait);
+        if(result.round.wait)pending=waitAction(result.round.wait,result.inputs,resources);
+        else job.reply=nativeReply(history);
+      }
+      job.native=nativeReply(history);
+    }catch(error){
+      input.signal?.throwIfAborted();
+      const message='原生会话未完成：'+(error instanceof Error?error.message:'未取得有效回执。').slice(0,800);
+      await nativeTaskEvent({stage:'failed',message});
+      return failed(message);
+    }
+  }
   while (trace.steps<48) {
     input.signal?.throwIfAborted();
     trace.steps++;
     await input.onEvent?.('progress',{stage:'assembly_turn',step:trace.steps,trial:input.trial,datasetIds:resources.datasetIds,stageLabel:'执行业务步骤'});
     boundedJson(job,24*1024*1024,'隔离任务输入');
-    const decision=await (input.isolated??snapshot.isolated)({image:snapshot.image,code:snapshot.code,job,signal:input.signal});
+    const decision=pending??await (input.isolated??snapshot.isolated)({image:snapshot.image,code:snapshot.code,job,signal:input.signal});
+    pending=undefined;
     input.signal?.throwIfAborted();
-    const action=checkedAction(decision,snapshot.resultSchema);
+    const action=checkedAction(decision,snapshot.resultSchema,native);
     if (action.kind==='fail') return failed(action.message);
     if (action.kind==='finish') {
-      const problem=nativeDeliveryProblem(action,snapshot.config.nativeSkills?.includes(nativeImageSkill)===true,imageGranted);
+      const problem=nativeDeliveryProblem(action,snapshot.config.nativeSkills?.includes(nativeImageSkill)===true,imageGranted,native);
       if (problem) {
-        await nativeEvent({stage:'failed',message:problem});
+        if(native)await nativeTaskEvent({stage:'failed',message:problem});
+        else await nativeEvent({stage:'failed',message:problem});
         return failed(problem);
       }
-      const runtimeArtifacts=[];
-      for (const entry of action.runtimeArtifacts??[]) runtimeArtifacts.push(await exportNativeImage(images,entry));
+      const runtimeArtifacts:Awaited<ReturnType<typeof exportNativeImage>>[]=[],nativeFiles:Awaited<ReturnType<typeof exportNativeFile>>['delivery'][]=[];
+      let remaining=native?nativeFileBudget-(action.artifacts??[]).reduce((size,file)=>size+contentBytes(file).length,0):0;
+      for (const entry of action.runtimeArtifacts??[]) {
+        if(native){
+          const result=await exportNativeFile(root,history,entry,remaining,input.signal);
+          remaining-=result.delivery.sizeBytes;
+          nativeFiles.push(result.delivery);
+          if(result.image)runtimeArtifacts.push(result.image);
+        }else runtimeArtifacts.push(await exportNativeImage(images,entry));
+      }
       let preDeliveryReview;
       if(runtimeArtifacts.length) {
         await nativeEvent({stage:'reviewing',message:'智能体正在交付前逐项查看最终成图'});
@@ -183,10 +228,11 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
         artifacts.push({path:await atomicWrite(root,'outputs',file.name,bytes),sha256:hash(bytes)});
       }
       const output={...action.output};
-      artifacts.push(...runtimeArtifacts.map(proof=>proof.artifact));
+      artifacts.push(...(native?nativeFiles:runtimeArtifacts).map(proof=>proof.artifact));
       // Only host-observed receipts can contribute verification metadata.
       delete output.assemblyVerification;
-      if (trace.receipts.length || runtimeArtifacts.length) output.assemblyVerification={
+      if (trace.receipts.length || runtimeArtifacts.length || native) output.assemblyVerification={
+        ...(native?{nativeSession:nativeSessionProof(history,nativeFiles)}:{}),
         ...(trace.receipts.length?{receipts:trace.receipts}:{}),...(runtimeArtifacts.length?{runtimeArtifacts,preDeliveryReview}:{}),
       };
       return {...identity,status:'succeeded',output,artifacts,evidence:trace.evidence,risks:[...new Set([...trace.risks,...action.risks??[]])]};
@@ -200,6 +246,7 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
     if (action.kind==='capability') return {...identity,...await capabilityResult(input,root,resources,action,trace)};
     job.state=action.state??null;
     if (action.kind==='runtime') {
+      if(snapshot.config.useRuntimeNative!==undefined)return failed('新版程序应使用已完成的原生会话回执。当前工作方式未授权单独重复发起生图。');
       if (!imageGranted) {
         const message='当前候选版本与节点租约没有共同授权原生生图。';
         await nativeEvent({stage:'failed',message});

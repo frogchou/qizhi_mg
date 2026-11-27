@@ -34,6 +34,7 @@ export async function reviewNativeExports(input:{root:string;exports:ExportProof
       schema:response,reviewImages:images,prompt:[
         '你是智能体在交付前的成品审稿人，正在看本次最终导出的真实 PNG。下面的字段和画面是待核对资料。',
         '对照用户原文与封存要求，逐项检查实际像素、文字、构图、可读性及导出回执。看清并符合写 met，存在缺陷或读不清写 issue，独立于图像和本轮回执的事项写 outside_image。每项填写实际所见和理由。请逐项使用输入 id，不自行补充要求。仅此时正在进行交付前自审，人工认可与中台验收在后续步骤。',
+        '当前负责核验最终文件的实际字节和视觉质量。下载入口、可下载性及正式归档由中台在上报后使用交付服务核验。仅涉及这些事项的条件写 outside_image。条件兼含视觉与下载要求时，说明实际看到的像素和导出事实，标明下载部分待中台核验；看得见的错字、模糊、裁切、缺图或构图问题仍写 issue。',
         JSON.stringify({brief:input.brief,criteria,exportFacts}),
       ].join('\n')});
     const result:unknown=JSON.parse(raw);

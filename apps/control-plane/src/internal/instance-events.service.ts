@@ -50,6 +50,8 @@ function eventMessage(type: AgentEvent['type'], payload: Record<string, unknown>
   if (type === 'started') return '智能体进程已启动，开始执行节点。';
   if (type === 'heartbeat' && payload.runtime === 'codex' && (payload.state === 'started' || payload.state === 'running')) return `Codex 进程仍在运行${codexProgress(payload)}。`;
   if (type === 'heartbeat') return '智能体仍在运行，中台已收到心跳。';
+  if(type==='progress' && payload.stage==='assembly_runtime' && typeof payload.stageLabel==='string' && payload.stageLabel.trim())
+    return payload.stageLabel.trim().slice(0,360);
   if (type === 'progress') return typeof payload.stage === 'string' ? `智能体正在执行：${payload.stage}。` : '智能体正在执行下一处理阶段。';
   if (type === 'checkpoint') return '智能体已保存阶段性检查点。';
   if (type === 'completed') return '智能体已完成业务处理，正在提交结果。';

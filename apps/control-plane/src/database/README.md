@@ -2,6 +2,17 @@
 
 ### 装配原生图像的持久化字段
 
+通用原生会话同样复用 JSONB 和现有归档关系。
+
+| 字段 | 作用 |
+| --- | --- |
+| `assembly_drafts.config.useRuntimeNative` | 布尔值，由用户决定。新建默认为真。缺少此字段的历史记录使用原有版本声明。 |
+| `assembly_candidates.config.useRuntimeNative` | 生成时冻结。试跑绑定候选摘要，正式任务绑定已登记版本的快照。 |
+| `task_nodes.output.output.assemblyVerification.nativeSession` | 宿主保存实际轮次、文字摘要和已交付文件的来源与摘要。验收核对当前成功上报的实例。原生生图另有工具项回执。 |
+| `task_acceptance_rounds.criteria[].artifactKind` | 新模式对本次要求提取的交付类型，取值为 `none`、`file`、`image`、`native_image`。补查沿用同轮原始要求。 |
+
+[使用运行时原生能力](../../../../docs/runbooks/assembled-native-runtime.md)
+
 本功能复用已有 JSONB 和归档关系，无需迁移。
 
 | 字段 | 记录内容 |

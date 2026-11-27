@@ -96,6 +96,10 @@
           "minLength": 1,
           "type": "string"
         },
+        "originalGoal": {
+          "minLength": 1,
+          "type": "string"
+        },
         "sharingGroup": {
           "minLength": 1,
           "maxLength": 160,

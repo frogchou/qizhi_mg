@@ -4,6 +4,8 @@
 
 ## 生命周期事件
 
+装配智能体的原生步骤通过 `progress` 上报，`stage=assembly_runtime`。通用会话带 `mode=native_session`、`runtime=codex`。时间线显示 `stageLabel` 中的具体活动，`runtimeStage` 用于区分准备、回合启动、工具执行和终态。已取得的 `threadId`、`turnId`、`itemId` 供客户端核对本次调用。[运行时原生能力](../../../../docs/runbooks/assembled-native-runtime.md)
+
 `POST /internal/v1/instances/:instanceId/events` 接收 Agent Protocol v1 事件。中台仅接受实例 ID、租约令牌和尚未过期的 leased 尝试三者匹配的事件；`(instance_id, sequence)` 唯一，重复序号返回冲突。每个已接受事件都会刷新 `last_heartbeat_at` 和租约有效期，checkpoint 同时写入 `task_checkpoints`。
 
 事件类型包括 `started`、`progress`、`checkpoint`、`completed`、`failed`、`heartbeat` 和 `output`。其中 `heartbeat` 供中台判断进程是否仍存活；Codex 型心跳还可携带 `runtime: "codex"`、运行时长、输出状态和最近输出时长，供中台投影为可读的运行监督信息。`output` 用于受限长度的 stdout/stderr 片段（例如 Codex 运行时输出）。中台把每一个已接受的协议事件持久化到 `task_events`，同时投影为一条经过敏感字段脱敏的任务活动，因此会通过既有 SSE 连接实时到达控制台。
