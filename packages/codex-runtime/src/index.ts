@@ -322,7 +322,7 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
  * it contains database, registry and knowledge-base credentials that Codex
  * should neither read nor be able to forward through a shell command.
  */
-function codexEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function codexEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const allowed = [
     'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TERM',
     'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'CODEX_HOME',
