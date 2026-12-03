@@ -2,6 +2,7 @@ import { basename, extname } from 'node:path';
 import type { TaskEnvelope } from '../../agent-protocol/src/index.js';
 import type { NativeTaskTool } from '../../codex-runtime/src/native-task-types.js';
 import { nativeWorkspaceGuide, previousNativeWorkspaceGuide } from './work-notes.js';
+import { describeNativeOrder } from './native-order-context.js';
 import { canRunPackageScript } from '../../codex-runtime/src/native-package-scripts.js';
 import { pngDimensions } from '../../codex-runtime/src/png.js';
 import { safeId } from '../../codex-runtime/src/native-image-store.js';
@@ -123,14 +124,23 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
     outputInstructions,JSON.stringify({...assignment,...materials})];
   const prompt=[...basePrompt,...transactionInstructions].join('\n');
   const runnablePaths=(input.packageScripts??[]).map(script=>script.path).filter(canRunPackageScript);
-  const guide=nativeWorkspaceGuide(input.workOrderContext,files,runnablePaths);
-  const currentPrompt=input.transactionWork?basePrompt.join('\n'):prompt;
-  const prompts=[guide?currentPrompt+'\n\n中台下发的工作区说明\n'+guide:currentPrompt];
+  const order=describeNativeOrder(input.workOrderContext,{
+    archive:!!input.transactionFiles,workingFiles:!!input.transactionWork,
+    notes:!!input.noteTools?.some(tool=>tool.name==='append_work_note'),
+    memoryPath:files.find(file=>file.target==='transactionMemory')?.path,
+  });
+  const prompts=[[
+    'originalGoal 是用户委托，nodeInput 是本单分工。根据目标、实际材料、本轮工具列表及可用的企业资源自行选择方法。保留用户明确指定的做法。只有需要用户决定交付目标或业务资料范围时才询问。',
+    outputInstructions,JSON.stringify({...assignment,...materials}),order,
+  ].join('\n')];
   const cached=await readRound(root,scope,index);
   const workspacePath=await ensureDirectory(root,directory+'/session');
   const claim=await optionalRecord(workspacePath,'.native-task-submitted.json',4096);
   // A prior worker may have submitted a turn with either historical prompt. Match only existing receipts.
   if(cached||claim){
+    const guide=nativeWorkspaceGuide(input.workOrderContext,files,runnablePaths);
+    const priorPrompt=input.transactionWork?basePrompt.join('\n'):prompt;
+    prompts.push(guide?priorPrompt+'\n\n中台下发的工作区说明\n'+guide:priorPrompt);
     if(input.workOrderContext?.workFiles){
       const preWorkGuide=nativeWorkspaceGuide({...input.workOrderContext,workFiles:undefined},files,runnablePaths);
       prompts.push(prompt+'\n\n中台下发的工作区说明\n'+preWorkGuide);

@@ -53,6 +53,8 @@ it('starts with the complete original commission and only the granted bytes, ret
   const nativeTask=vi.fn<NonNullable<RunEnvelopeInput['nativeTask']>>(async request=>{
     expect(request.prompt).toContain(opts.envelope.originalGoal);expect(request.prompt).toContain(opts.envelope.input.brief);expect(request.prompt).toContain(config.workflow);
     expect(request.prompt).toContain(config.criteria[1]);expect(request.prompt).toContain('附件.bin');
+    expect(request.prompt).toContain('/work/outputs/');
+    expect(request.prompt).not.toContain('list_transaction_memory');
     expect(request.prompt).not.toContain(opts.envelope.leaseToken);expect(request.prompt).not.toContain(workspacePath);
     expect(request.files?.map(f=>f.bytes)).toEqual([blob]);expect(request.allowImage).toBe(false);
     return nativeResult('资料已核对');
