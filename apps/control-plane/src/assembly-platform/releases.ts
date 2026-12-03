@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -15,13 +15,13 @@ import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import { extractCandidateArchive } from './archive.js';
 import { checkPlatformPackageResources } from './package-resources.js';
-import { verifyTrialReceipt } from './receipt.js';
+import { releaseEvidence } from './release-submission.js';
 
 type ReleaseStatus = {agentId:string;version:string;packageDigest:string;status:string};
 const releaseView = `SELECT r.agent_id AS "agentId",r.version,r.package_digest AS "packageDigest",v.status
   FROM assembly_releases r JOIN agent_versions v ON v.agent_id=r.agent_id AND v.version=r.version
   WHERE r.agent_id=$1 AND r.version=$2`;
-const externalReleaseView=releaseView+' AND r.external_trial_receipt IS NOT NULL';
+const externalReleaseView=releaseView+' AND r.run_id IS NULL';
 
 function identity(agentId:unknown,version:unknown) {
   if (typeof agentId !== 'string' || agentId.length>96 || !/^(?!mg-)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(agentId) ||
@@ -58,7 +58,7 @@ export class PlatformReleases {
 
   async install(input:unknown):Promise<ReleaseStatus> {
     if (!input || typeof input!=='object' || Array.isArray(input) ||
-      Object.keys(input).some(k=>!['agentId','version','packageDigest','archiveBase64','receipt'].includes(k))) {
+      Object.keys(input).some(k=>!['agentId','version','packageDigest','archiveBase64','receipt','submission'].includes(k))) {
       throw new BadRequestException('发布请求格式无效。');
     }
     const body=input as Record<string,unknown>;
@@ -66,7 +66,7 @@ export class PlatformReleases {
     if (typeof digest!=='string' || !/^[a-f0-9]{64}$/.test(digest) || typeof archive!=='string' || !archive.length) {
       throw new BadRequestException('发布需要封存摘要和归档文件。');
     }
-    if (!verifyTrialReceipt(body.receipt,{...ref,packageDigest:digest})) throw new ForbiddenException('测试实例回执无效或与此版本不符。');
+    const evidence=releaseEvidence(body,{...ref,packageDigest:digest});
     await mkdir(this.root,{recursive:true});
     const temporary=await mkdtemp(join(this.root,'.platform-import-'));
     const stage=join(temporary,'package'), target=join(this.root,'mg-assembled-external-'+digest);
@@ -100,11 +100,11 @@ export class PlatformReleases {
           [draftId,bundle.config.description,bundle.config,digest]);
         await manager.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
           VALUES($1,$2,1,$3,$4,$5,$6,$7)`,[candidateId,draftId,bundle.config,target,digest,bundle.resources,bundle.buildEnvironment]);
-        await manager.query(`INSERT INTO assembly_releases(agent_id,version,candidate_id,package_digest,package_path,state,request_key,external_trial_receipt)
-          VALUES($1,$2,$3,$4,$5,'registered',$4,$6)`,[ref.agentId,ref.version,candidateId,digest,target,body.receipt]);
+        await manager.query(`INSERT INTO assembly_releases(agent_id,version,candidate_id,package_digest,package_path,state,request_key,external_trial_receipt,external_manual_submission)
+          VALUES($1,$2,$3,$4,$5,'registered',$4,$6,$7)`,[ref.agentId,ref.version,candidateId,digest,target,evidence.receipt,evidence.manual]);
         const snapshot={...bundle.manifest,packagePath:target,packageDigest:digest,inputSchema,resultSchema};
         await registerPending(manager,'assembly-platform',snapshot);
-        await registryAudit(manager,'assembly-platform','assembly.external_release_received',{...ref,packageDigest:digest,candidateId});
+        await registryAudit(manager,'assembly-platform','assembly.external_release_received',{...ref,packageDigest:digest,candidateId,submissionMode:evidence.mode});
         return {...ref,packageDigest:digest,status:'pending_review'};
       });
     } finally {await rm(temporary,{recursive:true,force:true});}

@@ -10,6 +10,7 @@ import { normalizeDraft } from '../../apps/control-plane/src/assembly/rules.js';
 import { signTrialReceipt } from '../../apps/control-plane/src/assembly-platform/receipt.js';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
 import { RegistryService } from '../../apps/control-plane/src/registry/registry.service.js';
+import { CapabilityCatalogService } from '../../apps/control-plane/src/planning/capability-catalog.service.js';
 import { AssemblyResourcesService } from '../../apps/control-plane/src/assembly/resources.service.js';
 import { compile, seal } from '../../packages/assembled-agent/src/package.js';
 import type { GeneratedAgency } from '../../packages/assembled-agent/src/types.js';
@@ -52,6 +53,14 @@ async function publication(version:string,description='回传本次请求') {
   return {agentId,version,packageDigest,archiveBase64:await archiveDirectory(pkgRoot),receipt};
 }
 
+async function reviewerEntry(agentId:string,version:string) {
+  const response=await app.inject({method:'GET',url:'/v1/factory/agents',query:{agentId,version},
+    headers:{authorization:'Bearer operator'}});
+  expect(response.statusCode,response.body).toBe(200);
+  expect(response.json().total).toBe(1);
+  return response.json().items[0];
+}
+
 it('promotes only the tested bytes once, exposes approval state and fences retired versions',async()=>{
   const first=await publication('1.0.0');
   const submit=(payload:typeof first)=>app.inject({method:'POST',url:route,headers,payload});
@@ -63,6 +72,12 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   }
   expect(await database.query('SELECT count(*)::int AS n FROM assembly_releases')).toEqual([{n:1}]);
   expect(await database.query('SELECT count(*)::int AS n FROM assembly_runs')).toEqual([{n:0}]);
+  expect((await reviewerEntry(id,first.version)).assembly.submission).toEqual({mode:'verified_trial',
+    trialId:first.receipt.trialId,taskId:first.receipt.taskId,acceptedAt:first.receipt.acceptedAt});
+  // Existing signed evidence survives both migration directions before any manual submissions exist.
+  await database.undoLastMigration();
+  await database.runMigrations();
+  expect((await reviewerEntry(id,first.version)).assembly.submission.mode).toBe('verified_trial');
   const other=await publication('1.0.0','同一版本的不同源码配置');
   expect((await submit(other)).statusCode).toBe(409);
   const registry=app.get(RegistryService);
@@ -81,22 +96,61 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   expect((await submit(await publication('0.9.9'))).statusCode).toBe(409);
 },30_000);
 
+it.each([['not_run','2.0.0'],['failed','2.1.0'],['accepted','2.2.0']])('queues manual %s evidence once and withholds execution',async(testState,version)=>{
+  const {receipt,...pkg}=await publication(version);
+  const submit=(payload:Record<string,unknown>,authorization=headers.authorization)=>app.inject({
+    method:'POST',url:route,headers:{authorization},payload});
+  const submission={mode:'manual_review',testState,...(testState==='failed'?{trialId:'trial-a',businessReview:'needs_review'}:{})};
+  const request={...pkg,submission};
+  const forged={...receipt,signature:'0'.repeat(64)};
+  expect((await submit(request,'Bearer operator')).statusCode).toBe(401);
+  expect((await submit({...request,receipt:forged})).statusCode).toBe(400);
+  expect((await submit({...pkg,receipt:forged})).statusCode).toBe(403);
+  expect((await submit({...request,packageDigest:'0'.repeat(64)})).statusCode).toBe(400);
+  expect((await submit({...pkg,receipt,packageDigest:'0'.repeat(64)})).statusCode).toBe(403);
+  expect((await submit({...request,submission:{...submission,testState:'passed'}})).statusCode).toBe(400);
+  expect((await submit({...request,submission:{...submission,signature:receipt.signature}})).statusCode).toBe(400);
+  const results=await Promise.all([submit(request),submit(request)]);
+  for(const res of results){
+    expect(res.statusCode,res.body).toBe(201);
+    expect(res.json()).toEqual({agentId:pkg.agentId,version,packageDigest:pkg.packageDigest,status:'pending_review'});
+  }
+  expect((await submit({...request,submission:{mode:'manual_review',testState:'stopped'}})).statusCode).toBe(201);
+  expect((await submit({...pkg,receipt})).statusCode).toBe(201);
+  expect((await submit({...pkg,receipt:forged})).statusCode).toBe(403);
+  const otherPkg=await publication(version,'另一封存内容');
+  expect((await submit(otherPkg)).statusCode).toBe(409);
+  const row=await reviewerEntry(pkg.agentId,version);
+  expect(row).toMatchObject({status:'pending_review',approvedAt:null,assembly:{runId:null,packageDigest:pkg.packageDigest}});
+  expect(row.assembly.submission).toEqual(submission);
+  const records=await database.query('SELECT external_manual_submission,external_trial_receipt,run_id FROM assembly_releases WHERE agent_id=$1 AND version=$2',[pkg.agentId,version]);
+  expect(records).toEqual([{external_manual_submission:submission,external_trial_receipt:null,run_id:null}]);
+  await expect(database.query('UPDATE assembly_releases SET external_trial_receipt=$3 WHERE agent_id=$1 AND version=$2',[pkg.agentId,version,receipt]))
+    .rejects.toMatchObject({code:'23514'});
+  expect(await database.query("SELECT payload->>'submissionMode' AS mode FROM audit_events WHERE action='assembly.external_release_received' AND payload->>'agentId'=$1 AND payload->>'version'=$2",[pkg.agentId,version])).toEqual([{mode:'manual_review'}]);
+  expect(await app.get(CapabilityCatalogService).listReady([pkg.agentId+'@'+version])).toEqual([]);
+  expect(await database.query('SELECT count(*)::int AS n FROM assembly_runs')).toEqual([{n:0}]);
+  expect((await app.inject({method:'POST',url:'/v1/agents/'+pkg.agentId+'/versions/'+version+'/approve',headers})).statusCode).toBe(401);
+},30_000);
+
 it('registers only references matching the production catalog, retaining its separate approval gate',async()=>{
   const resource=await app.get(AssemblyResourcesService).register({kind:'skill',id:'formal-rule',version:'1.0.0',label:'验收规则',
     description:'评估文字',content:'stored only on this control plane'});
   const config=normalizeDraft({agentId:'formal-references',version:'1.0.0',displayName:'验收',capability:'example.verify',
     description:'核对文本',workflow:'检查输入文本',criteria:['给出回执'],useRuntimeNative:false,skills:[resource.token]});
   const source='export function run(job){return {kind:"finish",output:{answer:"ok"}}}';
-  async function submit(digest:string) {
+  async function submit(digest:string,manual=false) {
     const path=join(root,randomUUID());
     const pins={format:'platform-resource-refs/v1' as const,skills:[{id:resource.id,version:resource.version,digest}],mcpTools:[]};
     const {packageDigest}=await seal(path,config,pins,{source,inputFields:[],resultFields:[],cases:[]},compile(source));
     const identity={agentId:config.agentId,version:config.version,packageDigest};
     const receipt=signTrialReceipt({...identity,trialId:randomUUID(),taskId:randomUUID(),acceptedAt:new Date().toISOString()});
-    return app.inject({method:'POST',url:route,headers,payload:{...identity,receipt,archiveBase64:await archiveDirectory(path)}});
+    const evidence=manual?{submission:{mode:'manual_review',testState:'not_run'}}:{receipt};
+    return app.inject({method:'POST',url:route,headers,payload:{...identity,...evidence,archiveBase64:await archiveDirectory(path)}});
   }
   const mismatch=await submit('1'.repeat(64));expect(mismatch.statusCode,mismatch.body).toBe(409);
   expect(mismatch.body).toContain('skill/'+resource.token);
+  const manualMismatch=await submit('1'.repeat(64),true);expect(manualMismatch.statusCode,manualMismatch.body).toBe(409);
   const accepted=await submit(resource.digest);expect(accepted.statusCode,accepted.body).toBe(201);
   expect(accepted.json().status).toBe('pending_review');
   const [candidate]=await database.query('SELECT resource_lock FROM assembly_candidates WHERE package_digest=$1',[accepted.json().packageDigest]);

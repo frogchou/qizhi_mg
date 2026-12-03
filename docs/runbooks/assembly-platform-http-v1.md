@@ -29,7 +29,7 @@ MCP 目录可选的 `resultContract` 描述 SDK 的 `job.reply.value`（中台�
 | GET /trials/{trialId}/artifacts/{artifactId} | 测试 | 下载本次交付的文件。 |
 | POST /trials/{trialId}/stop | 测试 | 停止试跑。 |
 | POST /trials/{trialId}/accept | 测试 | 传可选 feedback、reviewId，以该版本的试跑认可规则为准。成功后返回试跑详情及签名回执。 |
-| POST /releases | 正式 | 传同一封存包及测试实例签发的 receipt，登记为待审。 |
+| POST /releases | 正式 | 传封存包和一项提审依据，登记为待审。支持测试实例签发的 receipt 和装配端显式选择的手动 submission。 |
 | GET /releases/{agentId}/{version} | 正式 | 返回 agentId、version、packageDigest、status。status 由注册模块提供，工厂审核、自检、退役后均从此查询。 |
 
 ## 试跑与正式推送
@@ -48,6 +48,13 @@ MCP 目录可选的 `resultContract` 描述 SDK 的 `job.reply.value`（中台�
 
 ZIP 根目录直接包含 agent.yaml、assembly.json、seal.json 等封存文件，支持 Stored/Deflate。包摘要按封存文件名和内容计算，ZIP 压缩方式和时间戳可以不同。压缩包上限 11 MiB。不同候选允许复用尚在开发的业务版本。standalone 产生独立工单，test_transaction 由中台为同一候选绑定专用测试事务，调用方不能指定正式事务 ID。相同 requestId 和相同内容返回原试跑。改变候选或试跑参数时使用新的 requestId。
 
-正式推送使用 agentId、version、packageDigest、archiveBase64、receipt 五个字段。回执将测试工单和候选摘要一起签名。相同版本相同摘要可重复推送并取回登记状态。同版本不同摘要、尝试降级或退役版本不能覆盖登记。待审核状态为 pending_review。工厂管理员批准、节点自检通过后变为 ready。装配平台归档本地项目不改变该状态。
+正式推送的公共字段为 `agentId`、`version`、`packageDigest`、`archiveBase64`，另传一项提审依据。正式中台对两条路径使用同一套身份、封包、Schema、资源绑定、构建环境和版本检查。
+
+* 已认可试跑沿用 `receipt` 字段。正式中台核验测试中台对候选身份、封存摘要、试跑、工单和认可时间的签名。
+* 操作员主动选择手动提审时传 `submission`。例如 `{"mode":"manual_review","testState":"failed","trialId":"trial-123","businessReview":"needs_review"}`。未试跑可传 `{"mode":"manual_review","testState":"not_run"}`。`testState` 可取 `not_run`、`unavailable`、`running`、`awaiting_review`、`accepted`、`failed`、`stopped`、`other`。`trialId`（最长 128）与 `businessReview`（最长 2000）均可省略。手动字段记录装配端在提交时报告的信息，包括其中的 `accepted`。调用方应仅发送审核所需信息。
+
+同时传两项依据返回 400。签名错误或回执与封包摘要不匹配返回 403。首次登记返回 `pending_review`，工厂管理员批准、节点自检通过后变为 `ready`。仅处于 `ready` 的版本可参与任务。重复推送相同身份及摘要会先校验本次依据和封包，然后返回当前登记状态，首次证据保留。异包复用同版本、降级或覆盖退役版本返回 409。
+
+审核员以管理员凭据查询 `GET /v1/factory/agents?agentId=…&version=…`。跨环境版本的 `items[].assembly.packageDigest` 标识封包，`assembly.runId` 为 null。`assembly.submission` 对手动件原样返回首次提交的上述字段；对已验签件返回 `{mode:"verified_trial",trialId,taskId,acceptedAt}`。本地发布继续通过 `assembly.runId` 指向本地试跑。装配服务可读取 `GET /v1/assembly-platform/contract` 的 `releases.evidenceModes`、`releases.manualTestStates` 和 `releases.initialStatus` 了解当前协议。
 
 无效身份返回 401。角色错误或回执无效返回 403，版本、环境和状态冲突按接口返回 409，不合法的包或参数返回 400。服务端的 JSON message 给出具体原因。升级接口时同时维护本说明、/contract 的版本、对应 HTTP 契约测试和装配仓库的客户端。

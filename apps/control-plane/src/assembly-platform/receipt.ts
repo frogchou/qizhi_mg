@@ -17,7 +17,7 @@ export function signTrialReceipt(fields:ReceiptFields):SignedTrialReceipt {
   return {schemaVersion:1,...fields,signature:signature(fields).toString('hex')};
 }
 
-export function verifyTrialReceipt(value:unknown,expected:TrialIdentity):boolean {
+export function verifyTrialReceipt(value:unknown,expected:TrialIdentity):value is SignedTrialReceipt {
   if (!value || typeof value!=='object' || Array.isArray(value)) return false;
   const fields=['schemaVersion','agentId','version','packageDigest','trialId','taskId','acceptedAt','signature'];
   if (Object.keys(value).length!==fields.length || fields.some(key=>!Object.hasOwn(value,key))) return false;

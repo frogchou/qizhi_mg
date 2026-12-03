@@ -102,7 +102,12 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     v.version,v.status,v.manifest->>'runtime' AS runtime,v.manifest->>'protocolVersion' AS "protocolVersion",
     v.approved_at AS "approvedAt",v.created_at AS "createdAt",working.count AS "runningCount",
     CASE WHEN candidate.id IS NOT NULL AND rel.run_id IS NOT NULL THEN jsonb_build_object('draftId',candidate.draft_id,'candidateId',candidate.id,
-      'runId',rel.run_id,'packageDigest',rel.package_digest) END AS assembly,
+      'runId',rel.run_id,'packageDigest',rel.package_digest)
+    WHEN candidate.id IS NOT NULL THEN jsonb_build_object('draftId',candidate.draft_id,'candidateId',candidate.id,
+      'runId',NULL,'packageDigest',rel.package_digest,'submission',coalesce(rel.external_manual_submission,
+        jsonb_build_object('mode','verified_trial','trialId',rel.external_trial_receipt->'trialId',
+          'taskId',rel.external_trial_receipt->'taskId','acceptedAt',rel.external_trial_receipt->'acceptedAt')))
+    END AS assembly,
     CASE WHEN v.status='self_check_failed' THEN (
       SELECT CASE ev.action WHEN 'agent.assembly_digest_mismatch' THEN 'assembly_digest_mismatch'
         WHEN 'agent.package_digest_mismatch' THEN 'package_digest_mismatch' END FROM audit_events ev
