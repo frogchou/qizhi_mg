@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { AppModule } from '../../apps/control-plane/src/app.module.js';
 import { AssemblyOperations } from '../../apps/control-plane/src/assembly/operations.js';
+import { AssemblyResourcesService } from '../../apps/control-plane/src/assembly/resources.service.js';
+import { runEnvelope } from '../../packages/assembled-agent/src/execution.js';
+import { readSnapshot } from '../../packages/assembled-agent/src/package.js';
 import { normalizeDraft } from '../../apps/control-plane/src/assembly/rules.js';
 import { verifyTrialReceipt } from '../../apps/control-plane/src/assembly-platform/receipt.js';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
@@ -89,4 +92,69 @@ it('试跑令牌不能访问其他工单，生产角色不能提交测试',async
   vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','production');
   try {expect((await post('',request)).statusCode).toBe(403);}
   finally {vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','test');}
+});
+
+it('lists metadata, accepts a references-only archive, and resolves the real Skill and MCP under the matching lease',async()=>{
+  const catalog='/v1/assembly-platform/resources/';
+  const service=app.get(AssemblyResourcesService);
+  const secretText='private registered skill body, absent from the ZIP and public directory';
+  const skill=await service.register({kind:'skill',id:'receipt-rule',version:'1.0.0',label:'验收规则',description:'核对字数',content:secretText});
+  const tool=await service.register({kind:'mcp',id:'receipt-count',version:'1.0.0',label:'计数',description:'统计文字',toolId:'writing.measure_text'});
+  for (const [kind,resource] of [['skills',skill],['mcp-tools',tool]] as const) {
+    const listing=await app.inject({method:'GET',url:catalog+kind,headers});
+    expect(listing.statusCode).toBe(200);
+    expect(listing.body).not.toContain(secretText);
+    expect(listing.json().items).toContainEqual(expect.objectContaining({id:resource.token,token:resource.token,resourceId:resource.id,
+      version:resource.version,digest:resource.digest,state:'active',available:true}));
+    expect(listing.body).not.toContain('"destination"');expect(listing.body).not.toContain('"provider"');
+    expect((await app.inject({method:'GET',url:catalog+kind})).statusCode).toBe(401);
+  }
+  const knowledge=await app.inject({method:'GET',url:catalog+'knowledge-bases',headers});
+  expect(knowledge.json()).toMatchObject({items:[],connection:{status:'unconfigured'}});
+  const cfg={...config,agentId:'reference-worker',skills:[skill.token],mcpTools:[tool.token]};
+  const pin=({id,version,digest}:typeof skill)=>({id,version,digest});
+  const refs={format:'platform-resource-refs/v1' as const,skills:[pin(skill)],mcpTools:[pin(tool)]};
+  const dir=join(root,'ref-pkg'),source='export function run(job){return {kind:"finish",output:{answer:"done"}}}';
+  const {packageDigest}=await seal(dir,cfg,refs,{source,inputFields:[],resultFields:[],cases:[]},compile(source));
+  const files=await readSnapshot(dir,packageDigest);
+  expect(JSON.parse(files.get('resources.lock.json')!.toString())).toEqual(refs);
+  expect([...files.values()].some(bytes=>bytes.includes(secretText))).toBe(false);
+  const submit=await post('',{...request,agentId:cfg.agentId,packageDigest,archiveBase64:await archiveDirectory(dir),requestId:randomUUID()});
+  expect(submit.statusCode,submit.body).toBe(201);
+  const {taskId}=submit.json();
+  const plan=randomUUID(),node=randomUUID(),instance=randomUUID(),leaseToken=randomUUID();
+  await db.query("UPDATE tasks SET state='running',current_plan_version=1 WHERE id=$1",[taskId]);
+  await db.query("INSERT INTO task_plans(id,task_id,version,plan,state) VALUES ($1,$2,1,'{}','compiled')",[plan,taskId]);
+  await db.query("INSERT INTO task_nodes(id,plan_id,node_key,state,agent_id,agent_version,capability) VALUES ($1,$2,'candidate','running','mg-assembly-trial','1.0.0','platform.assembly.trial')",[node,plan]);
+  await db.query("INSERT INTO task_attempts(id,task_node_id,instance_id,lease_token,attempt_number,lease_expires_at,state) VALUES ($1,$2,$3,$4,1,now()+interval '1 hour','leased')",
+    [randomUUID(),node,instance,leaseToken]);
+  const internal='/internal/v1/instances/'+instance+'/assembly-resources/';
+  const callback=(op:string,body:object)=>app.inject({method:'POST',url:internal+op,payload:{leaseToken,packageDigest,...body}});
+  expect((await callback('resolve',{leaseToken:randomUUID()})).statusCode).toBe(403);
+  expect((await callback('resolve',{packageDigest:'a'.repeat(64)})).statusCode).toBe(403);
+  const actual=await callback('invoke',{token:tool.token,input:{text:'测试文字'},requestKey:'measure-one'});
+  expect(actual.statusCode,actual.body).toBe(200);expect(actual.json()).toMatchObject({resource:tool.token,mode:'real'});
+  const binding=(await app.inject({method:'GET',url:catalog+'mcp-tools',headers})).json().items.find((x:{id:string})=>x.id===tool.token);
+  expect(binding.digest).toBe(tool.digest);
+  expect(binding.outputSchema).toBeUndefined();
+  expect(binding.resultContract).toMatchObject({encoding:'json-text',path:['content',0,'text']});
+  const measured=actual.json().result;
+  const counts=JSON.parse(measured.content[0].text);
+  expect(Object.keys(counts).sort()).toEqual(Object.keys(binding.resultContract.schema.properties).sort());
+  expect(counts).toEqual({words:expect.any(Number),nonWhitespaceCharacters:4,paragraphs:1});
+  await app.listen(0,'127.0.0.1');
+  const run=await runEnvelope({packagePath:dir,expectedDigest:packageDigest,trial:true,envelope:{
+    protocolVersion:'v1',taskId,taskNodeId:node,instanceId:instance,attemptNumber:1,leaseToken,workspacePath:root,
+    callback:{url:await app.getUrl()+'/internal/v1/instances/'+instance+'/events'},input:{brief:'测试'}},
+    isolated:async({job})=>{
+      expect(job.resources.skills).toContainEqual(expect.objectContaining({id:skill.id,content:secretText}));
+      expect(job.resources.mcpTools).toContainEqual(expect.objectContaining({id:tool.id,effect:'read'}));
+      return {kind:'finish',output:{answer:'done'}};
+    }});
+  expect(run.status).toBe('succeeded');
+  await service.setState('skill',skill.id,skill.version,{state:'disabled'});
+  const disabled=await callback('resolve',{});
+  expect(disabled.statusCode).toBe(409);expect(disabled.body).toContain('skill/'+skill.token);
+  expect((await app.inject({method:'GET',url:catalog+'skills',headers})).json().items).toContainEqual(
+    expect.objectContaining({id:skill.token,state:'disabled',available:false}));
 });

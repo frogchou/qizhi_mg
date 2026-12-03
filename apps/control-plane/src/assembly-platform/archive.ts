@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { RouteOptions } from 'fastify';
 import { parse } from 'yaml';
 import { AgentManifestSchema } from '../../../../packages/agent-protocol/src/index.js';
-import { executableSnapshot, readSnapshot } from '../../../../packages/assembled-agent/src/package.js';
+import { checkedPackageResources, readPackageSnapshot, readSnapshot } from '../../../../packages/assembled-agent/src/package.js';
 
 const maxArchive = 11 * 1024 * 1024;
 export function assemblyUploadLimit(route:Pick<RouteOptions,'method'|'url'|'bodyLimit'>) {
@@ -40,7 +40,7 @@ export async function extractCandidateArchive(archiveBase64:string,destination:s
     let verified;
     try {
       const files=await readSnapshot(stage,expectedDigest);
-      const {config,resources}=await executableSnapshot(stage,expectedDigest);
+      const {config,resources}=await readPackageSnapshot(stage,expectedDigest,checkedPackageResources);
       const manifest:unknown=parse(files.get('agent.yaml')!.toString('utf8'),{maxAliasCount:0});
       if(!Value.Check(AgentManifestSchema,manifest)) throw new Error('无效的智能体声明。');
       const command=manifest.entryCommand?.map(arg=>arg.replaceAll('\\','/'));

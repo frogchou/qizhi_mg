@@ -41,6 +41,12 @@ export const ResourceLock = Type.Object({
   mcpTools:Type.Array(ToolPin,{maxItems:32}),
 },obj);
 export type AssemblyResources = Static<typeof ResourceLock>;
+export const ResourceReferencesSchema = Type.Object({
+  format:Type.Literal('platform-resource-refs/v1'),
+  skills:Type.Array(Type.Object(pin,obj),{maxItems:16}),
+  mcpTools:Type.Array(Type.Object(pin,obj),{maxItems:16}),
+},obj);
+export type ResourceReferences = Static<typeof ResourceReferencesSchema>;
 const fieldHeader = {name:text(64),description:text(500)};
 const field = Type.Union([
   Type.Object({type:Type.Union(['string','integer','number','boolean','object','strings'].map(v=>Type.Literal(v))),...fieldHeader},obj),
@@ -76,6 +82,7 @@ export type PreviousCandidate = {source:string;nativeInstructions?:string;cases:
 export type ResourceReceipt = {resource:string;provider?:string;effect:'read'|'simulate'|'external_write';mode:'real'|'simulated'|'unverified';result?:unknown;reason?:string;
   confirmation?:{title:string;question:string}};
 export type ResourceBroker = {
+  resolve?():Promise<unknown>;
   check():Promise<void>;
   invoke(request:{token:string;requestKey:string;input:Record<string,unknown>}):Promise<ResourceReceipt>;
 };

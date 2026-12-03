@@ -6,7 +6,7 @@ export function leaseBroker(envelope:TaskEnvelope,packageDigest:string,signal?:A
   const url=new URL(envelope.callback.url);
   const expected='/internal/v1/instances/'+encodeURIComponent(envelope.instanceId)+'/events';
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.pathname!==expected) throw new Error('装配资源回调地址与当前租约不匹配。');
-  async function post(endpoint:'check'|'invoke',payload:Record<string,unknown>) {
+  async function post(endpoint:'check'|'invoke'|'resolve',payload:Record<string,unknown>) {
     const deadline=AbortSignal.timeout(120_000);
     const response=await fetch(new URL(expected.slice(0,-'events'.length)+'assembly-resources/'+endpoint,url.origin),{
       method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},
@@ -22,13 +22,14 @@ export function leaseBroker(envelope:TaskEnvelope,packageDigest:string,signal?:A
         const {done,value}=await reader.read();
         if (done) break;
         size+=value.length;
-        if (size>1024*1024) { await reader.cancel(); throw new Error('资源回执超过上限。'); }
+        if (size>(endpoint==='resolve'?16:1)*1024*1024) { await reader.cancel(); throw new Error('资源回执超过上限。'); }
         chunks.push(Buffer.from(value));
       }
     } finally { reader.releaseLock(); }
     return JSON.parse(Buffer.concat(chunks,size).toString('utf8')) as unknown;
   }
   return {
+    async resolve() {return post('resolve',{});},
     async check() {
       const reply=await post('check',{});
       if (!object(reply) || reply.ok!==true) throw new Error('选用资源已停用或资源版本不匹配。');

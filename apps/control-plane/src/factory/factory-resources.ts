@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { TaskRuntimeConfig } from '../tasks/tasks.service.js';
 
 type DatasetConfig = Pick<TaskRuntimeConfig, 'ragflowBaseUrl' | 'ragflowApiKey' | 'datasetIds'>;
-type Dataset = { id: string; name: string; configured: true; documentCount: number | null; chunkCount: number | null };
+type Dataset = { id: string; name: string; description?:string; configured: true; documentCount: number | null; chunkCount: number | null };
 type Connection = {
   status: 'connected' | 'unavailable' | 'unconfigured'; scope: 'configured'; message: string;
   observedAt: string; configuredCount: number; visibleCount: number | null; missingDatasetIds: string[];
@@ -58,7 +58,7 @@ export class FactoryDatasets {
           if (!id) return;
           const item = envelope.data.find((value: unknown) => record(value) && value.id === id);
           if (record(item) && typeof item.name === 'string') found.set(id, {
-            id, name: item.name, configured: true, documentCount: counter(item.document_count ?? item.doc_num),
+            id, name: item.name, ...(typeof item.description==='string' && {description:item.description}), configured: true, documentCount: counter(item.document_count ?? item.doc_num),
             chunkCount: counter(item.chunk_count ?? item.chunk_num),
           });
         }));

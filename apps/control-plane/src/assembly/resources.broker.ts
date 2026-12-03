@@ -56,11 +56,11 @@ export async function leaseScope(db:EntityManager, lease:Lease, fenceAttempt=fal
 }
 export async function lockedRow(db:EntityManager,kind:'skill'|'mcp',pin:{id:string;version:string;digest?:string},selecting=false) {
   const [row]=await db.query<ResourceRow[]>('SELECT * FROM assembly_resource_versions WHERE kind=$1 AND id=$2 AND version=$3 FOR SHARE',[kind,pin.id,pin.version]);
-  if (!row || (pin.digest && row.digest!==pin.digest)) throw new ConflictException('找不到匹配登记摘要的资源版本：'+resourceToken(pin));
+  if (!row || (pin.digest && row.digest!==pin.digest)) throw new ConflictException('找不到匹配登记摘要的资源版本：'+kind+'/'+resourceToken(pin));
   if(row.kind==='mcp' && toolVersionDigest(row.id,row.version,row.definition)!==row.digest)
     throw new ConflictException('工具登记内容与版本摘要不符。');
-  if (row.state==='disabled') throw new ConflictException('资源已紧急停用：'+resourceToken(pin));
-  if (selecting && row.state!=='active') throw new ConflictException('资源已下架：'+resourceToken(pin));
+  if (row.state==='disabled') throw new ConflictException('资源已紧急停用：'+kind+'/'+resourceToken(pin));
+  if (selecting && row.state!=='active') throw new ConflictException('资源已下架：'+kind+'/'+resourceToken(pin));
   return row;
 }
 async function policy(manager:EntityManager,op:BrokerInvocation,fenceDispatch=false) {
@@ -68,7 +68,8 @@ async function policy(manager:EntityManager,op:BrokerInvocation,fenceDispatch=fa
   if (!pin) throw new ForbiddenException('此工具不在当前智能体版本的资源锁中。');
   const row=await lockedRow(manager,'mcp',pin);
   const {provider,simulation}=row.definition;
-  if (!provider || pin.toolId!==provider.id || pin.effect!==provider.effect || pin.simulationToolId!==simulation?.id)
+  const reference='format' in op.lock && op.lock.format==='platform-resource-refs/v1';
+  if (!provider || (!reference && (pin.toolId!==provider.id || pin.effect!==provider.effect || pin.simulationToolId!==simulation?.id)))
     throw new ConflictException('工具锁与登记绑定不匹配。');
   const [task]=await manager.query<{authorized:string[];trial:boolean}[]>(`SELECT t.authorized_mcp_tools AS authorized,
     EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=t.id) AS trial FROM tasks t

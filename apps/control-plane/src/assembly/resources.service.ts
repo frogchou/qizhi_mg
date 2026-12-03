@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Inject, Inj
 import { Value } from '@sinclair/typebox/value';
 import { dirname, join, resolve } from 'node:path';
 import type { DataSource } from 'typeorm';
+import type { ResourceReferences } from '../../../../packages/assembled-agent/src/types.js';
 import {
   inspectAssemblyProvider, readSkillBundle, resourceToken, type AssemblyProviders, type AssemblyResourceLock, type PinnedResources,
 } from '../../../../packages/codex-runtime/src/assembly-resources.js';
@@ -12,6 +13,11 @@ import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.serv
 import { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import { dispatchTool, leaseScope, lockedRow, parseInvocation, parseLease, type BrokerInvocation } from './resources.broker.js';
 import { addVersion, catalog, checkState, parseResource, prepareRow, publicResource, rawSelection, seedResources, type ResourceRow } from './resources.catalog.js';
+
+// Public documentation for the existing adapter. This is outside the registered definition and its digest.
+const countSchema={type:'integer',minimum:0};
+const measurementResult={encoding:'json-text',path:['content',0,'text'],schema:{type:'object',additionalProperties:false,
+  required:['words','nonWhitespaceCharacters','paragraphs'],properties:{words:countSchema,nonWhitespaceCharacters:countSchema,paragraphs:countSchema}}};
 
 @Injectable()
 export class AssemblyResourcesService {
@@ -59,6 +65,36 @@ export class AssemblyResourcesService {
       ...(r.effect && {effect:r.effect}),...(r.destination && {destination:r.destination})}));
     return {skills:active.filter(r=>r.kind==='skill'),mcpTools:active.filter(r=>r.kind==='mcp')};
   }
+  async directory(kind:'skill'|'mcp') {
+    const rows=await this.db.query<ResourceRow[]>('SELECT * FROM assembly_resource_versions WHERE kind=$1 ORDER BY id,version',[kind]);
+    const installed=kind==='mcp' ? await catalog().catch(()=>undefined) : undefined;
+    const items=[];
+    for (const row of rows) {
+      const resource=publicResource(row);
+      let available=row.state==='active';
+      let resultContract:typeof measurementResult|undefined;
+      if (available) {
+        try {
+          if (kind==='skill') await readSkillBundle(this.root,{digest:row.digest,...row.definition});
+          else {
+            if (!row.definition.provider) available=false;
+            for (const binding of [row.definition.provider,row.definition.simulation]) {
+              if (!binding) continue;
+              const current=installed?.providers.get(binding.id);
+              if (!current || (await inspectAssemblyProvider(current)).digest!==binding.digest) available=false;
+              else if (binding===row.definition.provider && current.transport==='measure_text') resultContract=measurementResult;
+            }
+          }
+        } catch {available=false;}
+      }
+      items.push({id:resource.token,token:resource.token,resourceId:row.id,kind,name:row.label,label:row.label,
+        description:row.description,version:row.version,state:row.state,available,digest:row.digest,
+        ...(kind==='skill'?{fileCount:resource.fileCount}:{
+          toolId:resource.toolId,effect:resource.effect,inputSchema:resource.inputSchema,
+          outputSchema:resource.outputSchema,simulationToolId:resource.simulationToolId,...(available && resultContract && {resultContract})})});
+    }
+    return {items};
+  }
   async register(body:unknown) {
     const input=parseResource(body), {installed}=await this.inventory();
     const row=await prepareRow(input,this.root,installed);
@@ -85,17 +121,19 @@ export class AssemblyResourcesService {
       return publicResource({...row,state});
     });
   }
-  async lock(config:{skills:readonly string[];mcpTools:readonly string[]}):Promise<AssemblyResourceLock> {
+  async lock(config:{skills:readonly string[];mcpTools:readonly string[]},pins?:Pick<ResourceReferences,'skills'|'mcpTools'>,selecting=true):Promise<AssemblyResourceLock> {
     if(!Value.Check(rawSelection,config))throw new BadRequestException('请选择精确的资源标识和版本，每类最多 16 项且不能重复。');
     if(!config.skills.length && !config.mcpTools.length)return {skills:[],mcpTools:[]};
     let installed:AssemblyProviders|undefined;
-    try {({installed}=await this.inventory());}
+    try {installed=pins ? await catalog() : (await this.inventory()).installed;}
     catch(error) {if(config.mcpTools.length || !(error instanceof ServiceUnavailableException))throw error;}
     return this.db.transaction(async tx=>{
       const result:AssemblyResourceLock={skills:[],mcpTools:[]};
       for(const kind of ['skill','mcp'] as const) {
         for(const token of kind==='skill'?config.skills:config.mcpTools) {
-          const [id,version]=token.split('@'), row=await lockedRow(tx,kind,{id,version},true);
+          const [id,version]=token.split('@');
+          const pin=(kind==='skill'?pins?.skills:pins?.mcpTools)?.find(p=>p.id===id && p.version===version);
+          const row=await lockedRow(tx,kind,{id,version,digest:pin?.digest},selecting);
           if(kind==='skill') {
             const {content,files}=await readSkillBundle(this.root,{digest:row.digest,...row.definition});
             result.skills.push({id,version,digest:row.digest,content,...(files.length && {files})});
@@ -127,6 +165,13 @@ export class AssemblyResourcesService {
       for(const skill of lock.skills)await lockedRow(tx,'skill',skill);
       for(const tool of lock.mcpTools)await lockedRow(tx,'mcp',tool);
     });
+  }
+  resolvePins(pins:Pick<ResourceReferences,'skills'|'mcpTools'>,selecting=false) {
+    return this.lock({skills:pins.skills.map(resourceToken),mcpTools:pins.mcpTools.map(resourceToken)},pins,selecting);
+  }
+  async resolveInstance(instanceId:string,body:unknown) {
+    const scope=await leaseScope(this.db.manager,{instanceId,...parseLease(body)});
+    return this.resolvePins({skills:[...scope.lock.skills],mcpTools:[...scope.lock.mcpTools]});
   }
   async invoke(op:BrokerInvocation) {
     try {return await dispatchTool(this.db,op,this.workspaces);}

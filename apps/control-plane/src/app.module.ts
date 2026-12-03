@@ -64,7 +64,7 @@ export class AppModule {
         FactoryService,
         AssemblyResourcesService,
         {provide:AssemblyService,useFactory:(db:DataSource,cfg:TaskRuntimeConfig,res:AssemblyResourcesService,registry:RegistryService,w:TaskWorkspaceService,i:TaskInputService,s:TaskSessionService,sch:TaskSchedulerService,a:TaskActivityService,transactions:TransactionsService)=>
-          new AssemblyService(db,cfg,res,registry,new AssemblyTrials(db,w,i,s,sch,a,process.env.MG_ASSEMBLY_ROOT||join(dirname(cfg.workspaceRoot),'assembly'),transactions),options.assemblyRunner),
+          new AssemblyService(db,cfg,res,registry,new AssemblyTrials(db,w,i,s,sch,a,process.env.MG_ASSEMBLY_ROOT||join(dirname(cfg.workspaceRoot),'assembly'),transactions,res),options.assemblyRunner),
           inject:[CONTROL_PLANE_DATA_SOURCE,TASK_RUNTIME_CONFIG,AssemblyResourcesService,RegistryService,TaskWorkspaceService,TaskInputService,TaskSessionService,TaskSchedulerService,TaskActivityService,TransactionsService]},
         { provide: CONTROL_PLANE_DATA_SOURCE, useValue: options.dataSource },
         { provide: NODE_MANAGER_CLIENT, useValue: options.nodeManager },

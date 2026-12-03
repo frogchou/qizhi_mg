@@ -10,6 +10,7 @@ import { normalizeDraft } from '../../apps/control-plane/src/assembly/rules.js';
 import { signTrialReceipt } from '../../apps/control-plane/src/assembly-platform/receipt.js';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
 import { RegistryService } from '../../apps/control-plane/src/registry/registry.service.js';
+import { AssemblyResourcesService } from '../../apps/control-plane/src/assembly/resources.service.js';
 import { compile, seal } from '../../packages/assembled-agent/src/package.js';
 import type { GeneratedAgency } from '../../packages/assembled-agent/src/types.js';
 import { archiveDirectory } from './platform-test-archive.js';
@@ -79,3 +80,25 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   expect((await submit(first)).statusCode).toBe(409);
   expect((await submit(await publication('0.9.9'))).statusCode).toBe(409);
 },30_000);
+
+it('registers only references matching the production catalog, retaining its separate approval gate',async()=>{
+  const resource=await app.get(AssemblyResourcesService).register({kind:'skill',id:'formal-rule',version:'1.0.0',label:'验收规则',
+    description:'评估文字',content:'stored only on this control plane'});
+  const config=normalizeDraft({agentId:'formal-references',version:'1.0.0',displayName:'验收',capability:'example.verify',
+    description:'核对文本',workflow:'检查输入文本',criteria:['给出回执'],useRuntimeNative:false,skills:[resource.token]});
+  const source='export function run(job){return {kind:"finish",output:{answer:"ok"}}}';
+  async function submit(digest:string) {
+    const path=join(root,randomUUID());
+    const pins={format:'platform-resource-refs/v1' as const,skills:[{id:resource.id,version:resource.version,digest}],mcpTools:[]};
+    const {packageDigest}=await seal(path,config,pins,{source,inputFields:[],resultFields:[],cases:[]},compile(source));
+    const identity={agentId:config.agentId,version:config.version,packageDigest};
+    const receipt=signTrialReceipt({...identity,trialId:randomUUID(),taskId:randomUUID(),acceptedAt:new Date().toISOString()});
+    return app.inject({method:'POST',url:route,headers,payload:{...identity,receipt,archiveBase64:await archiveDirectory(path)}});
+  }
+  const mismatch=await submit('1'.repeat(64));expect(mismatch.statusCode,mismatch.body).toBe(409);
+  expect(mismatch.body).toContain('skill/'+resource.token);
+  const accepted=await submit(resource.digest);expect(accepted.statusCode,accepted.body).toBe(201);
+  expect(accepted.json().status).toBe('pending_review');
+  const [candidate]=await database.query('SELECT resource_lock FROM assembly_candidates WHERE package_digest=$1',[accepted.json().packageDigest]);
+  expect(candidate.resource_lock).toEqual({format:'platform-resource-refs/v1',skills:[{id:resource.id,version:resource.version,digest:resource.digest}],mcpTools:[]});
+});

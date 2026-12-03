@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
-import { checkedConfig, checkedResources, readSnapshot, sourceFiles } from '../../../../packages/assembled-agent/src/package.js';
+import { checkedConfig, checkedPackageResources, readSnapshot, sourceFiles } from '../../../../packages/assembled-agent/src/package.js';
 import { resourceToken } from '../../../../packages/codex-runtime/src/assembly-resources.js';
 import { newer } from '../registry/managed-release.js';
 import { nextReleaseVersion } from '../registry/next-release-version.js';
@@ -67,7 +67,7 @@ export async function upgradeDraft(db:EntityManager, input:unknown, edits:unknow
     const original=record(JSON.parse(files.get('assembly.json')!.toString('utf8')));
     if (original.agentId!==baseRelease.agentId || original.version!==baseRelease.version) throw new Error();
     config=checkedConfig(normalizeDraft({...original,version}));
-    const locks=checkedResources(config,JSON.parse(files.get('resources.lock.json')!.toString('utf8')));
+    const locks=checkedPackageResources(config,JSON.parse(files.get('resources.lock.json')!.toString('utf8')));
     // Older sealed packages allowed bare resource IDs. Editing must keep the versions those packages actually used.
     for (const key of ['skills','mcpTools'] as const) {
       config[key]=config[key].map(token=>resourceToken(locks[key].find(pin=>pin.id===token || resourceToken(pin)===token)!));

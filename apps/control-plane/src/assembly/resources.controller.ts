@@ -19,6 +19,8 @@ export class AssemblyResourcesController {
 @Controller('/internal/v1/instances/:instanceId/assembly-resources')
 export class AssemblyResourceBrokerController {
   constructor(@Inject(AssemblyResourcesService) private readonly resources:AssemblyResourcesService) {}
+  @Post('resolve') @HttpCode(200)
+  resolve(@Param('instanceId') id:string,@Body() input:unknown) {return this.resources.resolveInstance(id,input);}
   @Post('check') @HttpCode(200)
   check(@Param('instanceId') id:string,@Body() input:unknown) {return this.resources.checkInstance(id,input);}
   @Post('invoke') @HttpCode(200)

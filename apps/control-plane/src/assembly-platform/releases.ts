@@ -92,8 +92,8 @@ export class PlatformReleases {
         }
         await checkAssemblyTarget(manager,ref,null,true);
         if(!compatibleEnvironment(bundle.buildEnvironment)) throw new ConflictException('生产实例与测试包的运行环境不兼容。');
-        for(const skill of bundle.resources.skills) await lockedRow(manager,'skill',skill);
-        for(const tool of bundle.resources.mcpTools) await lockedRow(manager,'mcp',tool);
+        for(const skill of bundle.resources.skills) await lockedRow(manager,'skill',skill,true);
+        for(const tool of bundle.resources.mcpTools) await lockedRow(manager,'mcp',tool,true);
         await installVerifiedDirectory(stage,target,digest);
         const draftId=randomUUID(), candidateId=randomUUID();
         await manager.query('INSERT INTO assembly_drafts(id,description,config,external_package_digest) VALUES($1,$2,$3,$4)',

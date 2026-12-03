@@ -318,8 +318,9 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
     decisionSummary(action)+'。'+technical.join('\n'),hash(JSON.stringify([action.kind==='finish'?action.kind:decisionSummary(action),observations])));
   return {action,advisories,fixedRequests};
 }
-export async function runAssertions(input:{packagePath:string;expectedDigest:string;workspacePath:string;signal?:AbortSignal;onProgress?:Progress;isolated?:IsolatedTurn;traceFixedRequests?:boolean}):Promise<AssertionReport[]> {
-  const snapshot=await executableSnapshot(input.packagePath,input.expectedDigest);
+export async function runAssertions(input:{packagePath:string;expectedDigest:string;workspacePath:string;signal?:AbortSignal;onProgress?:Progress;isolated?:IsolatedTurn;traceFixedRequests?:boolean;
+  resolveResources?:import('./package.js').ResolveResources}):Promise<AssertionReport[]> {
+  const snapshot=await executableSnapshot(input.packagePath,input.expectedDigest,input.resolveResources);
   const reports:AssertionReport[]=[];
   const current=snapshot.config.acceptanceModel==='package_expectations';
   if(current) reports.push({category:'platform',name:'智能体包平台规范',required:true,passed:true,

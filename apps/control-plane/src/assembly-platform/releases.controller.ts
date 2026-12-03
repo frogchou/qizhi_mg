@@ -14,6 +14,9 @@ export class AssemblyPlatformController {
     @Inject(AssemblyResourcesService) private readonly resources:AssemblyResourcesService) {}
 
   @Get('contract') async contract() {return integrationContract(await this.assemblies.options(true));}
+  @Get('resources/skills') skills() {return this.resources.directory('skill');}
+  @Get('resources/mcp-tools') mcpTools() {return this.resources.directory('mcp');}
+  @Get('resources/knowledge-bases') knowledgeBases() {return this.assemblies.knowledgeDirectory();}
 
   @Post('resource-lock') @HttpCode(200)
   lock(@Body() body:unknown) {

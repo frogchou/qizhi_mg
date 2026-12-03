@@ -4,6 +4,12 @@
 
 ## 部署连接
 
+新候选在 `resources.lock.json` 声明 `{"format":"platform-resource-refs/v1","skills":[{"id":"editorial","version":"1.0.0","digest":"<64 位 SHA-256>"}],"mcpTools":[]}`。
+配置中的 Skill/MCP 选择写作 `id@version`，知识库写在 `assembly.json.datasetIds`。各中台独立核对本地登记版本、摘要、状态和知识库可见性。
+实际工单使用本次实例租约和封存摘要解析选定资源，MCP 执行沿用工单授权，知识库再对照工单授权范围。历史内容型锁仍可读取、试跑和发布。
+
+MCP 目录可选的 `resultContract` 描述 SDK 的 `job.reply.value`（中台回执的 `result`）。`encoding: "json-text"` 表示沿 `path` 取出文本后按 JSON 解码，再依 `schema` 校验。已验证的内置篇幅统计适配器路径为 `["content",0,"text"]`，返回三个非负整数 `words`、`nonWhitespaceCharacters`、`paragraphs`。标准 MCP `outputSchema` 描述工具声明的结构化结果。本附加说明沿用现有绑定、回执和摘要。
+
 在专用测试实例设置 `MG_ASSEMBLY_PLATFORM_ROLE=test`，在正式实例设置 `production`。两个实例各设置自己的 `MG_ASSEMBLY_PLATFORM_TOKEN_SHA256`（相应服务 Key 的 SHA-256 十六进制值），并配置相同的 `MG_ASSEMBLY_PLATFORM_PROMOTION_KEY`（至少 32 个 UTF-8 字节的随机值）。装配服务持有测试及正式接口各自的原始 Key，签名密钥仅在两个中台实例保管。每个实例独立配置数据库、目录、资源和节点。中台需要 Python 3.9+，可通过 `MG_ASSEMBLY_PYTHON` 指定解压解释器。节点按既有部署约定安装 Codex、Docker 及 `MG_ASSEMBLY_IMAGE` 对应镜像。
 
 所有下列接口前缀为 `/v1/assembly-platform`，请求使用 `Authorization: Bearer <该实例的装配服务 Key>`。工厂审核、下线、删除继续使用原管理员接口。外部连接应通过 HTTPS 或受信任的服务网络。
@@ -12,6 +18,9 @@
 |---|---|---|
 | GET /contract | 两者 | 返回 apiVersion=1、role、options、agentRules、transactions。options 来自当前部署，就绪能力带输入及输出 JSON Schema、版本和作用类型，另有知识库与资源目录。agentRules 含 manifestSchema、configSchema、SDK 类型声明及构建环境。transactions 描述记忆、输入来源、共享工作文件和试跑模式。 |
 | POST /resource-lock | 两者 | 传符合 configSchema 的完整配置，取得选定的 Skill 内容、MCP 工具描述和版本摘要。连接密钥留在中台。 |
+| GET /resources/skills | 两者 | 返回已登记 Skill 的版本列表 `items`，包括 `id`、`token`（均为 `标识@版本`）、未拼版本的 `resourceId`、`kind`、`name`、`label`、`description`、`version`、`state`、`available`、`digest`、`fileCount`。可选择项须为 active 且 available 为 true。 |
+| GET /resources/mcp-tools | 两者 | 使用相同的稳定标识和版本。工具另有 `toolId`、`effect`、公开的 `inputSchema`、可选 `outputSchema` 和 `simulationToolId`。内部调用配置由中台保存。 |
+| GET /resources/knowledge-bases | 两者 | `items` 仅含本实例配置且当前可见的知识库。以原生知识库 ID 作为 `id` 与 `token`，`version` 为 null。返回名称、描述、可用状态以及上游提供的文档和分块数量。顶层 `connection.status` 为 connected、unavailable 或 unconfigured。 |
 | POST /trials/uploads | 测试 | multipart 的 file 字段暂存样例附件。返回 upload 对象，引用其 id。 |
 | POST /trials | 测试 | 传封存包和试跑请求。返回 trialId、taskId、state、trialMode 和 transactionId。 |
 | GET /trials/{trialId} | 测试 | 返回工单状态、run 和 readyForPromotion，符合发布条件时含签名 receipt。 |

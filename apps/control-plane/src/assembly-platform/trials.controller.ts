@@ -7,6 +7,7 @@ import type { DataSource, EntityManager } from 'typeorm';
 import { verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 import { AssemblyService } from '../assembly/assembly.service.js';
 import { AssemblyResourcesService } from '../assembly/resources.service.js';
+import { lockedRow } from '../assembly/resources.broker.js';
 import { assertPublishable, fingerprint, record, required, stringList } from '../assembly/rules.js';
 import { runView, trialReport, verifyBusinessCriteria, type TrialRow } from '../assembly/trials.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
@@ -114,6 +115,8 @@ export class AssemblyPlatformTrialsController {
     if (exists) await verifyCandidate(destination,digest);
     else await rename(staged,destination);
     const draftId=randomUUID(),config=JSON.stringify(pkg.config);
+    for (const skill of pkg.resources.skills) await lockedRow(tx,'skill',skill,true);
+    for (const tool of pkg.resources.mcpTools) await lockedRow(tx,'mcp',tool,true);
     await tx.query('INSERT INTO assembly_drafts(id,description,config,external_package_digest) VALUES($1,$2,$3::jsonb,$4)',[draftId,pkg.config.description,config,digest]);
     await tx.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
       VALUES($1,$2,1,$3::jsonb,$4,$5,$6::jsonb,$7)`,[candidateId,draftId,config,destination,digest,JSON.stringify(pkg.resources),pkg.buildEnvironment]);

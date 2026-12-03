@@ -56,6 +56,12 @@ export class AssemblyService {
   }
   start(){this.jobs.start();void this.recoverReleases().catch(e=>console.error('[assembly] release recovery',e.message));}
   onModuleDestroy(){return this.jobs.close();}
+  async knowledgeDirectory(){
+    const {items,connection}=await this.datasets.snapshot();
+    return {items:items.map(d=>({id:d.id,token:d.id,kind:'knowledge-base',name:d.name,label:d.name,description:d.description??'',
+      version:null,state:'active',available:true,documentCount:d.documentCount,chunkCount:d.chunkCount})),
+      connection:{status:connection.status,configuredCount:connection.configuredCount,visibleCount:connection.visibleCount}};
+  }
   async options(includeCapabilitySchemas=false){
     const [chosen,catalog,datasets,nativeSkills,runtimeNative]=await Promise.all([this.resources.options(),new CapabilityCatalogService(this.db).listReady(),this.datasets.snapshot(),this.native.list(),this.native.runtime()]);
     return {...chosen,supportsPartialResourceSelections:true,nativeSkills,runtimeNative,capabilities:catalog.map(c=>({

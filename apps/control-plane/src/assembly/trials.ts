@@ -131,7 +131,8 @@ export function trialReport(row:TrialRow) {
 }
 export class AssemblyTrials {
   constructor(private db:DataSource,private workspaces:TaskWorkspaceService,private inputs:TaskInputService,private sessions:TaskSessionService,
-    private scheduler:TaskSchedulerService,private activities:TaskActivityService,private assemblyRoot:string,private transactions:TransactionsService) {}
+    private scheduler:TaskSchedulerService,private activities:TaskActivityService,private assemblyRoot:string,private transactions:TransactionsService,
+    private resources:import('./resources.service.js').AssemblyResourcesService) {}
   async create(draftId:string,raw:unknown,inputOwner=TASK_INPUT_OWNER) {
     const body=record(raw),candidateId=required(body.candidateId,'候选编号',80),requestKey=required(body.requestId,'请求编号',160);
     const goal=required(body.goal,'样例需求'),inputIds=stringList(body.inputIds,'测试附件',100),input=record(body.input??{});
@@ -233,7 +234,8 @@ export class AssemblyTrials {
       let assertions: Awaited<ReturnType<typeof runAssertions>> = run.assertions;
       if(!assertions.length) {
         await progress('正在逐项运行智能体的固定测试。');
-        assertions=await runAssertions({packagePath:c.package_path,expectedDigest:c.package_digest,workspacePath:join(this.assemblyRoot,'tests',op.id),signal,onProgress:progress}).catch(platformFailure);
+        assertions=await runAssertions({packagePath:c.package_path,expectedDigest:c.package_digest,workspacePath:join(this.assemblyRoot,'tests',op.id),
+          resolveResources:refs=>this.resources.resolvePins(refs),signal,onProgress:progress}).catch(platformFailure);
         signal.throwIfAborted();
         await this.db.query('UPDATE assembly_runs SET assertions=$2::jsonb WHERE id=$1',[op.id,JSON.stringify(assertions)]);
         await this.activities.append({taskId,kind:'trial_assertions',state:'assembly_preparing',source:'control_plane',message:'固定测试已完成，可查看各项检查结果。',detail:{assertions}});

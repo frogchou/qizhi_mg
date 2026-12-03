@@ -140,7 +140,12 @@ async function capabilityResult(input:RunEnvelopeInput,root:string,resources:Job
 export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
   input.signal?.throwIfAborted();
   const {envelope}=input;
-  const snapshot=await executableSnapshot(input.packagePath,input.expectedDigest);
+  let broker:typeof input.broker;
+  const snapshot=await executableSnapshot(input.packagePath,input.expectedDigest,async ()=>{
+    broker??=input.broker??leaseBroker(envelope,input.expectedDigest,input.signal);
+    if (!broker.resolve) throw new Error('当前工单租约无法解析资源引用。');
+    return broker.resolve();
+  });
   checkContract(snapshot.inputSchema,envelope.input,'工单输入');
   const root=await canonicalDirectory(envelope.workspacePath);
   if (envelope.taskRoot) {
@@ -148,7 +153,7 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
     if (isAbsolute(local) || local==='..' || local.startsWith('..'+sep)) throw new Error('工作目录超出当前工单。');
   }
   const resources=permittedResources(snapshot,envelope);
-  const broker=resources.skills.length || resources.mcpTools.length ? input.broker??leaseBroker(envelope,input.expectedDigest,input.signal) : undefined;
+  if (resources.skills.length || resources.mcpTools.length) broker??=input.broker??leaseBroker(envelope,input.expectedDigest,input.signal);
   const {state,reply,trace}=await restore(input,root);
   const identity={protocolVersion:'v1' as const,taskId:envelope.taskId,taskNodeId:envelope.taskNodeId,instanceId:envelope.instanceId};
   const failed=(message:string)=>({...identity,status:'failed' as const,output:{message},risks:[...new Set([...trace.risks,message])],evidence:trace.evidence,artifacts:[]});

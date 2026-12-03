@@ -16,7 +16,7 @@ import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
 import { checkedScripts, checkScriptPaths, scriptManifest, maxScriptBytes } from './script-files.js';
 import { containerProgram, installedWorkerDigests, lockedDockerTurn, pinnedImage } from './isolation.js';
-import { Config, ResourceLock, type AssemblyConfig, type AssemblyResources, type GeneratedAgency } from './types.js';
+import { Config, ResourceLock, ResourceReferencesSchema, type AssemblyConfig, type AssemblyResources, type GeneratedAgency, type ResourceReferences } from './types.js';
 
 export { checkContract } from './business-contracts.js';
 export const sdkText = readFileSync(join(__dirname,'sdk.d.ts'),'utf8');
@@ -106,6 +106,32 @@ export function checkedResources(config:AssemblyConfig,lock:unknown):AssemblyRes
   }
   return lock;
 }
+export function checkedPackageResources(config:AssemblyConfig,raw:unknown):ResourceReferences|AssemblyResources {
+  if (!Value.Check(ResourceReferencesSchema,raw)) return checkedResources(config,raw);
+  for (const kind of ['skills','mcpTools'] as const) {
+    const tokens=raw[kind].map(pin=>pin.id+'@'+pin.version);
+    if (tokens.length!==config[kind].length || new Set(tokens).size!==tokens.length || config[kind].some(token=>!tokens.includes(token)))
+      throw new Error('封存资源引用与工作说明不符：'+kind);
+  }
+  return raw;
+}
+
+export type ResolveResources=(refs:ResourceReferences)=>Promise<unknown>;
+export async function executableSnapshot(packagePath:string,expectedDigest:string,resolve?:ResolveResources) {
+  return readPackageSnapshot(packagePath,expectedDigest,async (config,raw)=>{
+    const lock=checkedPackageResources(config,raw);
+    if (!('format' in lock)) return lock;
+    if (!lock.skills.length && !lock.mcpTools.length) return {skills:[],mcpTools:[]};
+    if (!resolve) throw new Error('执行引用资源的候选需要中台解析当前工单的授权版本。');
+    const resolved=checkedResources(config,await resolve(lock));
+    for (const kind of ['skills','mcpTools'] as const) for (const pin of lock[kind]) {
+      if (!resolved[kind].some(row=>row.id===pin.id && row.version===pin.version && row.digest===pin.digest))
+        throw new Error('中台返回的资源与封存引用不符：'+kind+'/'+pin.id+'@'+pin.version);
+    }
+    return resolved;
+  });
+}
+
 export function compile(source:string) {
   // Transpilation parses text using the installed compiler. No user configuration, plugin or source module is loaded.
   const ast = ts.createSourceFile('business.ts',source,ts.ScriptTarget.ES2022,true);
@@ -131,7 +157,7 @@ export function compile(source:string) {
 export function trustedCommand() {
   return [resolve(__dirname,'../../../node_modules/.bin/tsx'),resolve(__dirname,'main.ts')];
 }
-export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
+export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources|ResourceReferences,generated:GeneratedAgency,code:string,
   signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
   nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>) {
   const env = buildEnvironment();
@@ -217,7 +243,8 @@ export async function verifyCandidate(packagePath:string,expectedDigest:string):
 export async function sourceFiles(packagePath:string,expectedDigest?:string) {
   return [...await readSnapshot(packagePath,expectedDigest)].map(([path,bytes])=>({path,content:bytes.toString('utf8')}));
 }
-export async function executableSnapshot(packagePath:string,expectedDigest:string) {
+export async function readPackageSnapshot<T>(packagePath:string,expectedDigest:string,
+  parseResources:(config:AssemblyConfig,raw:unknown)=>T|Promise<T>) {
   if (!/^[a-f0-9]{64}$/.test(expectedDigest)) throw new Error('未提供可信的候选摘要。');
   const data=await readSnapshot(packagePath,expectedDigest);
   const parse=(name:string)=>JSON.parse(data.get(name)!.toString('utf8'));
@@ -232,7 +259,7 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
     || build.locks && (build.locks.compilerSha256!==compilerDigest || build.locks.sdkSha256!==sealedSdk || build.locks.nodeImage!==env.image))
     throw new Error('当前 SDK、编译器或执行镜像与候选封存的构建环境不一致。');
   const config=checkedConfig(parse('assembly.json'));
-  const resources=checkedResources(config,parse('resources.lock.json'));
+  const resources=await parseResources(config,parse('resources.lock.json'));
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
   return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
