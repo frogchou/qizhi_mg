@@ -1,0 +1,81 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { AppModule } from '../../apps/control-plane/src/app.module.js';
+import { normalizeDraft } from '../../apps/control-plane/src/assembly/rules.js';
+import { signTrialReceipt } from '../../apps/control-plane/src/assembly-platform/receipt.js';
+import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
+import { RegistryService } from '../../apps/control-plane/src/registry/registry.service.js';
+import { compile, seal } from '../../packages/assembled-agent/src/package.js';
+import type { GeneratedAgency } from '../../packages/assembled-agent/src/types.js';
+import { archiveDirectory } from './platform-test-archive.js';
+import { requiredTestDatabaseUrl } from './test-database.js';
+
+const database=createControlPlaneDataSource(requiredTestDatabaseUrl());
+const token='external-integrator-test';
+const headers={authorization:'Bearer '+token};
+const route='/v1/assembly-platform/releases';
+let app:NestFastifyApplication;
+let root:string;
+
+beforeAll(async()=>{
+  root=await mkdtemp(join(tmpdir(),'assembly-promotion-'));
+  vi.stubEnv('MG_ASSEMBLY_PLATFORM_TOKEN_SHA256',createHash('sha256').update(token).digest('hex'));
+  vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','production');
+  vi.stubEnv('MG_ASSEMBLY_PLATFORM_PROMOTION_KEY','test-environment-promotion-secret-1234');
+  vi.stubEnv('MG_ASSEMBLY_IMAGE','sha256:'+'a'.repeat(64));
+  await database.initialize(); await database.dropDatabase(); await database.runMigrations();
+  app=await NestFactory.create<NestFastifyApplication>(AppModule.register({dataSource:database,
+    adminTokenHash:createHash('sha256').update('operator').digest('hex'),
+    taskRuntime:{agentPackageRoot:join(root,'installed'),workspaceRoot:join(root,'tasks'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
+    nodeManager:{async requestSelfCheck(){},async syncReadyVersion(){},async revokeVersion(){}}}),new FastifyAdapter(),{logger:false});
+  await app.init();
+});
+afterAll(async()=>{
+  await app?.close(); if(database.isInitialized)await database.destroy(); vi.unstubAllEnvs();
+  if(root)await rm(root,{recursive:true,force:true});
+});
+
+async function publication(version:string,description='回传本次请求') {
+  const agentId='portable-summary-test', config=normalizeDraft({agentId,version,displayName:'摘要测试',description,
+    capability:'example.summary',workflow:'返回摘要',criteria:['返回文本'],useRuntimeNative:false});
+  const pkgRoot=join(root,randomUUID());
+  const generated:GeneratedAgency={source:'export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}',
+    inputFields:[],resultFields:[{name:'answer',type:'string',description:'摘要'}],cases:[]};
+  const {packageDigest}=await seal(pkgRoot,config,{skills:[],mcpTools:[]},generated,compile(generated.source));
+  const receipt=signTrialReceipt({agentId,version,packageDigest,trialId:randomUUID(),taskId:randomUUID(),acceptedAt:new Date().toISOString()});
+  return {agentId,version,packageDigest,archiveBase64:await archiveDirectory(pkgRoot),receipt};
+}
+
+it('promotes only the tested bytes once, exposes approval state and fences retired versions',async()=>{
+  const first=await publication('1.0.0');
+  const submit=(payload:typeof first)=>app.inject({method:'POST',url:route,headers,payload});
+  const id=first.agentId;
+  const results=await Promise.all([submit(first),submit(first)]);
+  for(const result of results){
+    expect(result.statusCode,result.body).toBe(201);
+    expect(result.json()).toEqual({agentId:id,version:first.version,packageDigest:first.packageDigest,status:'pending_review'});
+  }
+  expect(await database.query('SELECT count(*)::int AS n FROM assembly_releases')).toEqual([{n:1}]);
+  expect(await database.query('SELECT count(*)::int AS n FROM assembly_runs')).toEqual([{n:0}]);
+  const other=await publication('1.0.0','同一版本的不同源码配置');
+  expect((await submit(other)).statusCode).toBe(409);
+  const registry=app.get(RegistryService);
+  await registry.approve(id,first.version);
+  const read=()=>app.inject({method:'GET',url:route+'/'+id+'/'+first.version,headers});
+  expect((await read()).json().status).toBe('ready');
+  expect((await submit(first)).json().status).toBe('ready');
+  const publishedCode=join(root,'installed','mg-assembled-external-'+first.packageDigest,'dist','business.mjs');
+  const originalBytes=await readFile(publishedCode);
+  await writeFile(publishedCode,'changed after registration');
+  expect((await submit(first)).statusCode).toBe(409);
+  await writeFile(publishedCode,originalBytes);
+  await registry.deleteVersion(id,first.version);
+  expect((await read()).json().status).toBe('deleted');
+  expect((await submit(first)).statusCode).toBe(409);
+  expect((await submit(await publication('0.9.9'))).statusCode).toBe(409);
+},30_000);

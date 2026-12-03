@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
+import { quoteToolId } from '../../../../packages/codex-runtime/src/quote-tool.js';
 import type { EntityManager } from 'typeorm';
 import {
   inspectAssemblyProvider, loadAssemblyProviders, providerOption, resourceId, resourceVersion,
@@ -108,7 +109,8 @@ export async function seedResources(manager:EntityManager,root:string,installed:
     if (present.has('mcp/'+toolId)) continue;
     const entry=installed.providers.get(toolId)!;
     let row:ResourceRow;
-    try { row=await prepareRow({kind:'mcp',id:entry.id,label:entry.label,description:entry.description,version:'1.0.0',toolId},root,installed); }
+    try { row=await prepareRow({kind:'mcp',id:entry.id,label:entry.label,description:entry.description,version:'1.0.0',toolId,
+      ...(toolId===quoteToolId?{simulationToolId:'assembly.simulate_receipt'}:{})},root,installed); }
     catch(error) { if (!(error instanceof BadRequestException)) throw error; unavailable.add(toolId);continue; }
     await manager.transaction(tx=>addVersion(tx,row,true));
   }

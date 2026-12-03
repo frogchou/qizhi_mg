@@ -2,6 +2,7 @@ import type { PackageCatalog, ReadyPackageRecord, SelfCheckSpec } from '../catal
 import type { ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from '../supervisor/supervisor.js';
 import { basename, join, resolve } from 'node:path';
 import { verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
+import { imageBudgetEnvironmentKeys } from '../../../../packages/codex-runtime/src/image-limits.js';
 
 export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean };
 
@@ -9,7 +10,9 @@ async function assembledCommand(path:string,digest:string|undefined,mode?:string
   if(!digest) throw new Error('装配包缺少已核准的摘要。');
   await verifyCandidate(path,digest);
   const root=resolve(__dirname,'../../../..');
-  return [process.execPath,join(root,'node_modules/tsx/dist/cli.mjs'),join(root,'packages/assembled-agent/src/main.ts'),'--package',path,'--digest',digest,...(mode?[mode]:[])];
+  // systemd transient services normally do not inherit the node manager's environment. The node owns its renderer budgets.
+  const budgets=imageBudgetEnvironmentKeys.flatMap(key=>process.env[key]?[key+'='+process.env[key]]:[]);
+  return [...(budgets.length?['/usr/bin/env',...budgets]:[]),process.execPath,join(root,'node_modules/tsx/dist/cli.mjs'),join(root,'packages/assembled-agent/src/main.ts'),'--package',path,'--digest',digest,...(mode?[mode]:[])];
 }
 
 export class ControlService {

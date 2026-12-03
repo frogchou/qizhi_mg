@@ -1,4 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { AgentDeliverySchema } from './delivery.js';
+import { transactionWorkPath } from './transaction-work-files.js';
 
 const Identifier = Type.String({ minLength: 1, maxLength: 160 });
 const JsonValue = Type.Unknown();
@@ -24,7 +26,7 @@ export const AgentManifestSchema = Type.Object({
   version: Type.String({ pattern: '^\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?$' }),
   capabilities: Type.Array(CapabilityDeclarationSchema, { minItems: 1 }),
   resources: Type.Optional(AgentResourcesSchema),
-  protocolFeatures: Type.Optional(Type.Array(Type.Union([Type.Literal('capability_calls'),Type.Literal('verified_files')]),{uniqueItems:true,maxItems:2})),
+  protocolFeatures: Type.Optional(Type.Array(Type.Union([Type.Literal('capability_calls'),Type.Literal('verified_files'),Type.Literal('work_order_context'),Type.Literal('transaction_work_files')]),{uniqueItems:true,maxItems:4})),
   runtime: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('pi'), Type.Literal('native')])),
   entryCommand: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { minItems: 1 })),
   selfCheckCommand: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
@@ -196,6 +198,13 @@ export const TaskEnvelopeSchema = Type.Object({
   nodeWorkspacePath: Type.Optional(Type.String({ minLength: 1 })),
   /** Original user request for a version using a native runtime. input holds this node's assignment. */
   originalGoal: Type.Optional(Type.String({minLength:1})),
+  workOrderContext: Type.Optional(Type.Object({
+    kind:Type.Union([Type.Literal('transaction'),Type.Literal('assembly_trial'),Type.Literal('standalone')]),
+    isAssemblyTrial:Type.Optional(Type.Boolean()),
+    transactionId:Type.Optional(Identifier), transactionName:Type.Optional(Type.String()),
+    guidePath:Type.Optional(Type.String()), memoryPath:Type.Optional(Type.String()), workNotes:Type.Optional(Type.Boolean()),
+    workFiles:Type.Optional(Type.Object({path:Type.Literal(transactionWorkPath),access:Type.Literal('read-write')},{additionalProperties:false})),
+  },{additionalProperties:false})),
   sharingGroup: Type.Optional(Identifier),
   input: Type.Record(Type.String(), JsonValue),
   /** Task-private materials explicitly granted to this node, with node-relative paths only. */
@@ -205,7 +214,7 @@ export const TaskEnvelopeSchema = Type.Object({
     displayName: Type.String({ minLength: 1, maxLength: 255 }),
     sourceType: Identifier,
     mediaType: Type.String({ minLength: 1, maxLength: 255 }),
-    sizeBytes: Type.Integer({ minimum: 1 }),
+    sizeBytes: Type.Integer({ minimum: 0 }),
     sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
     path: Type.String({ minLength: 1, maxLength: 2_000 }),
   }, { additionalProperties: false }))),
@@ -237,6 +246,7 @@ const AgentResultIdentitySchema = Type.Object({
 
 const AgentTerminalResultSchema = Type.Composite([AgentResultIdentitySchema, Type.Object({
   status: Type.Union([Type.Literal('succeeded'), Type.Literal('failed')]),
+  delivery: Type.Optional(AgentDeliverySchema),
   output: Type.Record(Type.String(), JsonValue),
   evidence: Type.Array(EvidenceSchema),
   risks: Type.Array(Type.String()),

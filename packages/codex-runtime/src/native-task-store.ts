@@ -4,8 +4,10 @@ import { lstat, mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile }
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { skillBundleDigest } from './assembly-resources-skill.js';
-import { invocationRoot, nativeImageByteLimit, readNativePng, safeId, sha256 } from './native-image-store.js';
-import { decodePng } from './png.js';
+import { scriptToolName, temporaryInputToolName, validatedPackageScripts } from './native-package-scripts.js';
+import { invocationRoot, nativeImageByteLimit, readNativePng, safeId, samePath, sha256 } from './native-image-store.js';
+import { pngDimensions } from './png.js';
+import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
 import { NativeTaskError, object, TaskFault, wire, type NativeTaskFile, type NativeTaskInput, type NativeTaskResult } from './native-task-types.js';
 
 const countLimit = 32, fileLimit = 24 * 1024 * 1024, totalLimit = 48 * 1024 * 1024;
@@ -45,6 +47,12 @@ export function requestDigest(input: NativeTaskInput) {
     throw new TaskFault('原生任务说明为空或超过 512 KiB。');
   const files = input.files ?? [], skills = input.skills ?? [], tools = input.tools ?? [];
   const names = files.map(f => artifactPath(f.path,true));
+  const scripts=validatedPackageScripts(input.packageScripts??[]);
+  if(input.transactionFiles && (names.some(n=>n.toLowerCase().split('/')[0]==='transaction-library') ||
+      tools.some(t=>['list_transaction_files','read_transaction_file','list_transaction_memory'].includes(t.name))))
+    throw new TaskFault('工单输入占用了事务资料的保留名称。');
+  if(scripts.length && (names.some(n=>n.toLowerCase().split('/')[0]==='package') || tools.some(t=>[scriptToolName,temporaryInputToolName].includes(t.name))))
+    throw new TaskFault('任务资料或工具占用了随包脚本的保留名称。');
   if (files.some(f => !Buffer.isBuffer(f.bytes))) throw new TaskFault('原生任务资料缺少文件内容。');
   checkFiles(names, files.map(f => f.bytes.length));
   if (skills.length > 64 || new Set(skills.map(s => s.id)).size !== skills.length || skills.some(s =>
@@ -57,6 +65,9 @@ export function requestDigest(input: NativeTaskInput) {
   const byName = (a: unknown[], b: unknown[]) => String(a[0]).localeCompare(String(b[0]), 'en');
   return sha256(JSON.stringify(canonical({
     version: 1, prompt: input.prompt, allowImage: input.allowImage !== false,
+    ...(input.transactionFiles?{transactionLibrary:input.transactionFiles.transactionId}:{}),
+    ...(input.transactionWork?{transactionWork:input.transactionWork.transactionId}:{}),
+    ...(scripts.length?{packageScripts:scripts.map(s=>[s.path,s.sha256]).sort(byName)}:{}),
     files: files.map(f => [f.path, sha256(f.bytes)]).sort(byName),
     skills: skills.map(s => [s.id, s.version, skillBundleDigest(s.content, s.files)]).sort(byName),
     tools: tools.map(t => [t.name, t.description, t.inputSchema]).sort(byName),
@@ -64,12 +75,17 @@ export function requestDigest(input: NativeTaskInput) {
 }
 
 /** Work and private state are fresh siblings. The host's claim and completed bytes never enter either mount. */
-export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'>, run: (work: string, home: string) => Promise<T>) {
+export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'>, run: (work: string, home: string) => Promise<T>) {
   const stage = await mkdtemp(join(root, '.native-task-work-'));
   try {
     const work = join(stage, 'work'), home = join(stage, 'private');
     await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs'), {recursive:true}),
       mkdir(join(work,'.agents','skills'), {recursive:true}), mkdir(home)]);
+    for(const script of validatedPackageScripts(input.packageScripts??[])){
+      const path=join(work,'inputs','package',artifactPath(script.path));
+      await mkdir(dirname(path),{recursive:true});
+      await writeFile(path,script.content,{flag:'wx',mode:0o444});
+    }
     for (const f of input.files ?? []) {
       const path = join(work, 'inputs', artifactPath(f.path,true));
       await mkdir(dirname(path), {recursive:true});
@@ -98,12 +114,12 @@ export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'f
     await writeFile(join(home,'scope-sentinel'), randomUUID(), {flag:'wx',mode:0o600});
     return await run(work, home);
   } finally {
-    if (dirname(stage) === root && basename(stage).startsWith('.native-task-work-') && await realpath(stage) === stage)
+    if (samePath(dirname(stage), root) && basename(stage).startsWith('.native-task-work-') && samePath(await realpath(stage), stage))
       await rm(stage, {recursive:true,force:true,maxRetries:3});
   }
 }
 export function skillName(id: string) { return 'mg-'+id.replace(/[._]+/g,'-').slice(0,42)+'-'+sha256(id).slice(0,8); }
-async function readOrdinary(path: string, limit: number) {
+export async function readOrdinary(path: string, limit: number) {
   const before = await lstat(path);
   if (!before.isFile() || before.nlink !== 1 || before.size > limit || relative(path, await realpath(path)))
     throw new TaskFault('原生任务文件经过链接或超出允许大小。');
@@ -225,13 +241,15 @@ export async function replaySlot(root: string, digest: string): Promise<NativeTa
       if (r.nativeImage !== undefined) {
         const proof = wire(r.nativeImage);
         if (type !== 'image/png' || bytes.length > nativeImageByteLimit || proof.threadId !== threadId || proof.turnId !== turnId || !safeId(proof.itemId)) throw new Error();
-        decodePng(bytes); f.nativeImage = {threadId,turnId,itemId:proof.itemId};
+        pngDimensions(bytes,'source'); f.nativeImage = {threadId,turnId,itemId:proof.itemId};
       }
       files.push(f);
     }
     return {threadId,turnId,text,files};
   } catch(e) {
     if (e instanceof NativeTaskError) throw e;
+    if (e instanceof AssemblyPlatformLimitError) throw e.wrap(new NativeTaskError(e.message,false));
+    if (e instanceof ImageBudgetConfigurationError) throw new NativeTaskError(e.message,false);
     throw new NativeTaskError('原生任务的提交记录或产物已损坏，需核对原请求。',false);
   }
 }

@@ -16,6 +16,9 @@ function jsonValue(text:string,label:string):unknown {
   try { return JSON.parse(text); } catch { throw new Error(label+' 需要有效的 JSON。'); }
 }
 function escaped(key:string) { return key.replaceAll('~','~0').replaceAll('/','~1'); }
+export function checksPublicDelivery(path:string):boolean {
+  return /^\/delivery\/items\/\d+\/(?:body|path|summary|receipt)$/.test(path);
+}
 export function pointerParts(path:string) {
   if (!path.startsWith('/') || /~(?![01])/.test(path) || path.length>300) throw new Error('自动断言路径必须是 JSON Pointer。');
   return path.slice(1).split('/').map(s=>s.replaceAll('~1','/').replaceAll('~0','~'));
@@ -160,7 +163,7 @@ export function preserveCheckedRanges(generated:GeneratedAgency,protectedCases:E
   if (!previousJson || !protectedCases.length) return;
   const previous=jsonValue(previousJson,'前版输出定义');
   if (!object(previous) || !object(previous.properties)) return;
-  const assertions=protectedCases.flatMap(c=>c.expect.filter(a=>a.path.startsWith('/output/')));
+  const assertions=protectedCases.filter(c=>c.required).flatMap(c=>c.expect.filter(a=>!a.advisory&&a.path.startsWith('/output/')));
   function merge(now:Record<string,unknown>,old:Record<string,unknown>) {
     if (now.type!==old.type) return;
     for (const [minimum,maximum] of [['minLength','maxLength'],['minItems','maxItems'],['minimum','maximum']]) {
@@ -213,6 +216,7 @@ export function candidateContracts(generated:GeneratedAgency) {
     if (!(data as {brief:string}).brief.trim()) throw new Error(label+' 输入 /brief 需要非空白的用户委托。');
     for (const check of test.expect) {
       const wanted=jsonValue(check.valueJson,label+' '+check.path);
+      if(check.advisory)continue;
       checkExpectation(result,pointerParts(check.path),check,wanted,label+'断言');
     }
   }

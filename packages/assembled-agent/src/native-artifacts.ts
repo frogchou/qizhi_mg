@@ -1,7 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { nativeImageByteLimit, runNativeImage, type NativeImageEvent } from '../../codex-runtime/src/native-image-session.js';
-import { decodePng } from '../../codex-runtime/src/png.js';
+import { pngDimensions } from '../../codex-runtime/src/png.js';
 import { atomicWrite, ensureDirectory, hash, json, readRegular } from './files.js';
 import { renderNativeImage } from './image-export.js';
 import type { Action, ImageRender, RuntimeArtifact, RuntimeExport } from './sdk.js';
@@ -31,6 +31,7 @@ async function verifiedSource(context:NativeImages,receipt:ImageReceipt) {
   if (!Value.Check(imageReceipt,receipt) || receipt.scope!==context.scope) throw new Error('原生图像回执与本节点或候选不匹配。');
   const bytes=await readRegular(context.root,sourcePath(receipt),nativeImageByteLimit);
   if (bytes.length!==receipt.sizeBytes || hash(bytes)!==receipt.sha256) throw new Error('原生图像与本次工具回执的大小或摘要不一致。');
+  pngDimensions(bytes,'source');
   return bytes;
 }
 async function cachedReceipt(root:string,path:string) {
@@ -59,12 +60,11 @@ export async function requestNativeImage(context:NativeImages,prompt:string):Pro
   const workspacePath=await ensureDirectory(context.root,dir+'/session');
   context.signal?.throwIfAborted();
   const image=await context.generate({workspacePath,prompt,signal:context.signal,onEvent:context.onEvent});
-  if (!Buffer.isBuffer(image.png) || !image.png.length || image.png.length>nativeImageByteLimit)
-    throw new Error('原生生图未返回允许大小的 PNG 文件。');
+  if (!Buffer.isBuffer(image.png) || !image.png.length)throw new Error('原生生图未返回 PNG 文件。');
+  pngDimensions(image.png,'source');
   const receipt:ImageReceipt={scope:context.scope,slot,promptSha256,sha256:hash(image.png),sizeBytes:image.png.length,
     threadId:image.threadId,turnId:image.turnId,itemId:image.itemId};
   if (!Value.Check(imageReceipt,receipt)) throw new Error('原生图像缺少可核验的会话或工具回执。');
-  decodePng(image.png);
   await atomicWrite(context.root,dir,'source.png',image.png);
   await atomicWrite(context.root,dir,'receipt.json',json(receipt));
   context.history.push(receipt);
@@ -72,7 +72,7 @@ export async function requestNativeImage(context:NativeImages,prompt:string):Pro
 }
 export function nativeDeliveryProblem(action:Extract<Action,{kind:'finish'}>,required:boolean,granted:boolean,nativeSession=false) {
   if(nativeSession) {
-    if(!action.artifacts?.length&&!action.runtimeArtifacts?.length&&!Object.entries(action.output).some(([key,value])=>
+    if(!action.delivery?.items.length&&!action.artifacts?.length&&!action.runtimeArtifacts?.length&&!Object.entries(action.output).some(([key,value])=>
       key!=='assemblyVerification'&&value!=null&&(typeof value!=='string'||value.trim().length>0)))
       return '本轮原生会话已完成，程序未交回可核验的业务结果或文件。';
     return;
@@ -84,8 +84,8 @@ export async function nativeExportBytes(source:Buffer,render?:ImageRender,signal
   signal?.throwIfAborted();
   if (!render) return source;
   const png=await renderNativeImage(source,render,signal);
-  const {w,h}=decodePng(png);
-  if (w!==render.width || h!==render.height) throw new Error('原生图像导出尺寸与要求不一致。');
+  const {w,h}=pngDimensions(png,'export');
+  if (w!==render.width || h!==render.height) throw new Error(`导出的 PNG 实际尺寸为 ${w}×${h}，排版要求 ${render.width}×${render.height}。`);
   return png;
 }
 export async function exportNativeImage(context:NativeImages,entry:RuntimeExport) {

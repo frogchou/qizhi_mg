@@ -7,6 +7,11 @@ export type ServerReply = {result: unknown; stop?: TaskFault} | {error: {code: n
 const maxFrame = 32 * 1024 * 1024;
 const timeoutMs = 30_000;
 
+/** A protocol deadline, distinct from a rejected request or an unsafe replay. */
+export class TaskRpcTimeout extends TaskFault {
+  constructor(readonly method:string) { super('Codex 未及时确认协议操作（' + method + '）。'); }
+}
+
 /** Local JSON lines only. Server requests may overlap each other or the turn/start acknowledgement. */
 export class TaskRpc {
   onNotice?: (method: string, params: Wire) => void;
@@ -83,7 +88,7 @@ export class TaskRpc {
   async call(method: string, params: Wire): Promise<Wire> {
     if (this.fault) throw this.fault;
     const id = ++this.serial;
-    const timer = setTimeout(() => this.fail(new TaskFault('Codex 未及时确认协议操作（' + method + '）。')), timeoutMs);
+    const timer = setTimeout(() => this.fail(new TaskRpcTimeout(method)), timeoutMs);
     try {
       return await new Promise<Wire>((done, failed) => {
         this.pending.set(id, {method, done, failed});

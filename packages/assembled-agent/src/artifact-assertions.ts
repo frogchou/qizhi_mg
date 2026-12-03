@@ -7,16 +7,20 @@ import type { Artifact } from './sdk.js';
 const obj={additionalProperties:false} as const;
 const color=Type.String({pattern:'^#[0-9a-fA-F]{6}$'}),unit=Type.Number({minimum:0,maximum:1});
 const area=Type.Object({box:Type.Tuple([unit,unit,unit,unit]),color,minPixels:Type.Optional(Type.Integer({minimum:0})),maxPixels:Type.Optional(Type.Integer({minimum:0}))},obj);
+const dimension=Type.Integer({minimum:1}),dimensions={width:dimension,height:dimension},png=Type.Literal('png');
+const pixelChecks={ratio:Type.Tuple([dimension,dimension]),opaque:Type.Boolean(),colors:Type.Array(color,{minItems:1,maxItems:32,uniqueItems:true}),
+  regions:Type.Array(area,{minItems:1,maxItems:16})};
 const spec=Type.Union([
   Type.Object({format:Type.Literal('text'),contains:Type.Array(Type.String({minLength:1,maxLength:2000}),{minItems:1,maxItems:16})},obj),
   Type.Object({format:Type.Literal('sha256'),digest:Type.String({pattern:'^[a-f0-9]{64}$'})},obj),
-  Type.Object({format:Type.Literal('png'),ratio:Type.Tuple([Type.Integer({minimum:1}),Type.Integer({minimum:1})]),opaque:Type.Boolean(),
-    colors:Type.Array(color,{minItems:1,maxItems:32,uniqueItems:true}),regions:Type.Array(area,{minItems:1,maxItems:16})},obj),
+  Type.Object({format:png,...dimensions},obj),
+  Type.Object({format:png,...pixelChecks},obj),
+  Type.Object({format:png,...dimensions,...pixelChecks},obj),
 ]);
 export function artifactSpec(path:string,value:unknown) {
   if (!/^\/artifacts\/(?:0|[1-9]\d?)$/.test(path)||!Value.Check(spec,value)) throw new Error('实际制品断言的路径或字节校验参数无效。');
   if(value.format==='text'&&value.contains.some(s=>!s.trim()))throw new Error('实际文本制品必须检查非空白的内容。');
-  if(value.format==='png'&&value.regions.some(r=>r.box[0]>=r.box[2]||r.box[1]>=r.box[3]||(r.minPixels===undefined&&r.maxPixels===undefined)||(r.minPixels??0)>(r.maxPixels??Infinity)))
+  if('regions' in value&&value.regions.some(r=>r.box[0]>=r.box[2]||r.box[1]>=r.box[3]||(r.minPixels===undefined&&r.maxPixels===undefined)||(r.minPixels??0)>(r.maxPixels??Infinity)))
     throw new Error('实际 PNG 像素断言需有效区域和像素数量范围。');
   return value;
 }
@@ -40,6 +44,9 @@ export function verifyArtifact(file:Artifact|undefined,path:string,wanted:unknow
     if(hash(raw)!==check.digest)throw new Error(path+' 实际制品字节摘要不符。');
   }else{
     const {w,h,pixels,exact8}=data.png??=decodePng(raw);
+    if('width' in check&&(w!==check.width||h!==check.height))
+      throw new Error(`${path} 实际 PNG 尺寸为 ${w}×${h}，要求 ${check.width}×${check.height}。`);
+    if(!('regions' in check))return data.pixelDigest??=hash(pixels);
     const colors=new Set(check.colors.map(c=>parseInt(c.slice(1),16))),seen=new Set<number>();
     let opaque=true;
     for(let i=0;i<pixels.length;i+=4){seen.add(pixels.readUIntBE(i,3));if(pixels[i+3]!==255)opaque=false;if(seen.size>colors.size)break;}

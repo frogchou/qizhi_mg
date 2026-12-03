@@ -13,8 +13,11 @@ import { CodexPlannerService, type PlannerOutput, type PlanningTask } from './co
 import type { CodexRuntimeStatus } from '../../../../packages/codex-runtime/src/index.js';
 import { TaskActivityService } from '../observability/task-activity.service.js';
 import { planningCatalog } from '../tasks/capability-scope.js';
+import { compileTrialRevision } from '../assembly/trial-plan.js';
+import type { TransactionsService } from '../transactions/transactions.service.js';
+import { freezeTransactionBindings, transactionBrief, transactionInputId } from './transaction-inputs.js';
 
-type StoredTask = PlanningTask & { workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
+type StoredTask = PlanningTask & { transactionId?:string; workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; assemblyTrial:boolean; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
 
 /** Compiles the untrusted planner output before anything is scheduled or launched. */
 @Injectable()
@@ -26,10 +29,13 @@ export class PlanningService {
     private readonly workspaces: TaskWorkspaceService,
     private readonly sessions: TaskSessionService,
     private readonly activities?: TaskActivityService,
+    private readonly transactions?: Pick<TransactionsService,'context'>,
   ) {}
 
   public async createAndCompile(taskId: string, signal?: AbortSignal): Promise<CompiledTaskPlan> {
     const task = await this.loadTask(taskId);
+    if(task.assemblyTrial && task.revisionNumber>0)
+      return compileTrialRevision(this.dataSource,this.workspaces,task.id,task.revisionNumber,signal,task.transaction?transactionBrief(task.transaction):undefined);
     const pinned=task.capabilityVersions??{};
     const available=async()=>{
       const versionIds=Object.values(pinned);
@@ -41,7 +47,7 @@ export class PlanningService {
     };
     let capabilities = await available();
     signal?.throwIfAborted();
-    if (!task.revisionNumber && !task.inputs?.length && isCapabilityQuestion(task.goal)) {
+    if (!task.transaction && !task.revisionNumber && !task.inputs?.length && isCapabilityQuestion(task.goal)) {
       const lines = capabilities.map((item) => `• ${item.displayName ?? item.capability}${item.description ? '：' + item.description : ''}`);
       const answer = lines.length ? ['当前已审核并就绪的能力有', ...lines].join('\n') : '当前没有已审核并就绪的智能体。管理员可以在智能体管理中查看待审核版本。';
       return this.answer(task, '查询平台能力', answer);
@@ -60,11 +66,12 @@ export class PlanningService {
         });
         signal?.throwIfAborted();
         const materials=task.inputs??[];
-        validateTaskInputBindings(planned.plan,materials.map(i=>i.id),materials.filter(i=>!i.previousArtifact).map(i=>i.id));
+        const history = task.transaction?.files.map(file => transactionInputId(task.id, file)) ?? [];
+        validateTaskInputBindings(planned.plan,[...materials.map(i=>i.id), ...history],materials.filter(i=>!i.previousArtifact).map(i=>i.id));
         const compiled = validateTaskPlan(planned.plan, capabilities);
         if(task.reviewContext && materials.some(i=>i.previousArtifact)) ensureRevisionSources(compiled,materials,capabilities);
         if (compiled.nodes.every((node) => node.type === 'end')) {
-          if (task.inputs?.length || planned.deliverables.some((item) => /\.(pptx?|pdf|docx?|xlsx?|zip)\b/i.test(item))) throw new Error('文件交付或附件处理需要实际执行节点。');
+          if (task.inputs?.length || planned.deliverables.some((item) => /\.(pptx?|pdf|docx?|xlsx?|zip|html?|css|[cm]?jsx?|tsx?|py|png|jpe?g|svg)\b/i.test(item))) throw new Error('文件交付或附件处理需要实际执行节点。');
           // A model-authored answer is a delivery and must pass the same review gate.
           await this.persistCompiledPlan(task, planned, compiled);
           return compiled;
@@ -117,24 +124,28 @@ export class PlanningService {
 
   private async loadTask(taskId: string): Promise<StoredTask> {
     const rows = await this.dataSource.query<StoredTask[]>(`
-      SELECT id, coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
+      SELECT id, transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
         authorized_capabilities AS "authorizedCapabilities",delegated_capabilities AS "delegatedCapabilities",capability_versions AS "capabilityVersions",
-        coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber"
+        coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber",
+        EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=tasks.id) AS "assemblyTrial"
       FROM tasks WHERE id=$1
     `, [taskId]);
     if (!rows[0]) throw new NotFoundException('Task not found.');
+    if(rows[0].assemblyTrial && rows[0].revisionNumber>0) return rows[0];
     const inputs = await this.dataSource.query<Array<{ id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; previousArtifact:boolean }>>(`
       SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256,
         (provenance->>'submissionPosition')::int AS "submissionPosition",
         (source_type='agent_artifact' AND provenance ? 'artifactId') AS "previousArtifact"
-      FROM task_inputs i WHERE task_id=$1 AND (NOT(source_type='agent_artifact' AND provenance ? 'artifactId') OR EXISTS(
+      FROM task_inputs i WHERE task_id=$1 AND NOT(provenance ? 'resultPath') AND (NOT(source_type='agent_artifact' AND provenance ? 'artifactId') OR EXISTS(
         SELECT 1 FROM task_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.previous_delivery->'artifacts') a
         WHERE r.task_id=i.task_id AND r.revision_number=$2 AND a->>'inputId'=i.id)) ORDER BY created_at, (provenance->>'submissionPosition')::int NULLS LAST, id
     `, [taskId,rows[0].revisionNumber]);
     const task=rows[0];
     const [revision]=task.revisionNumber ? await this.dataSource.query('SELECT decision,message,previous_delivery FROM task_revisions WHERE task_id=$1 AND revision_number=$2',[taskId,task.revisionNumber]) : [];
     const context=revision ? {decision:revision.decision,message:revision.message,previousDelivery:revision.previous_delivery} : undefined;
-    return { ...task, reviewContext:context, inputs: inputs.map((input) => ({ ...input, sizeBytes: Number(input.sizeBytes) })) };
+    if (task.transactionId && !this.transactions) throw new Error('缺少事务上下文服务。');
+    const transaction = task.transactionId ? await this.transactions!.context(task.transactionId) : undefined;
+    return { ...task, transaction, reviewContext:context, inputs: inputs.map((input) => ({ ...input, sizeBytes: Number(input.sizeBytes) })) };
   }
 
   private async persistCompiledPlan(task: StoredTask, planned: PlannerOutput, compiled: CompiledTaskPlan): Promise<void> {
@@ -142,7 +153,8 @@ export class PlanningService {
     const rawPath = await this.workspaces.resolveTaskPath(task.id, join('plans', `plan-v${version}.json`));
     const compiledPath = await this.workspaces.resolveTaskPath(task.id, join('plans', `compiled-plan-v${version}.json`));
     const summary = { ...(compiled.nodes.every(n=>n.type==='end') ? {mode:'direct_answer'} : {}), intent: planned.intent, summary: planned.summary, deliverables: planned.deliverables, assumptions: planned.assumptions, risks: planned.risks };
-    const persisted = { ...compiled, nodeReasons: planned.nodeReasons, planner: summary, revisionNumber:task.revisionNumber };
+    const persisted = { ...compiled, nodeReasons: planned.nodeReasons, planner: summary, revisionNumber:task.revisionNumber,
+      ...(task.transaction ? { transaction:transactionBrief(task.transaction) } : {}) };
 
     await writeFile(rawPath, `${JSON.stringify(planned, null, 2)}\n`, 'utf8');
     await writeFile(compiledPath, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
@@ -157,6 +169,7 @@ export class PlanningService {
       }
       const [, count] = await manager.query(`UPDATE tasks SET state='planned', planner_summary=$2::jsonb, current_plan_version=$3, updated_at=now() WHERE id=$1 AND state IN ('received','planning') AND revision_number=$4`, [task.id, JSON.stringify(summary), version,task.revisionNumber]);
       if (!count) return false;
+      if (task.transaction) await freezeTransactionBindings(manager,task.id,task.workspacePath,task.transaction,compiled);
       await manager.query(`INSERT INTO task_plans (id, task_id, version, plan, state) VALUES ($1,$2,$3,$4::jsonb,'compiled')`, [randomUUID(), task.id, version, JSON.stringify(persisted)]);
       if(task.revisionNumber) await manager.query('UPDATE task_revisions SET plan_version=$3 WHERE task_id=$1 AND revision_number=$2',[task.id,task.revisionNumber,version]);
       return true;

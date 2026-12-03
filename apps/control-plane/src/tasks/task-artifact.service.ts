@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFile, lstat, mkdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { DataSource, EntityManager } from 'typeorm';
+import { atomicWrite, readCreatedOutput } from '../../../../packages/assembled-agent/src/files.js';
 
 import { TaskWorkspaceService } from './task-workspace.service.js';
 
@@ -31,12 +32,12 @@ type ArchiveInput = { taskId: string; taskNodeId: string; taskAttemptId: string;
 export class TaskArtifactService {
   public constructor(private readonly dataSource: DataSource, private readonly workspaces: TaskWorkspaceService) {}
 
-  public async archiveVerifiedArtifacts(input: ArchiveInput): Promise<TaskArtifactRecord[]> {
+  public async archiveVerifiedArtifacts(input: ArchiveInput, recoveryTransaction?: EntityManager): Promise<TaskArtifactRecord[]> {
     if (!input.artifacts.length) return [];
     const seen = new Set<string>();
-    const revision = await this.nextRevision(input.taskNodeId);
+    const revision = await this.nextRevision(input.taskNodeId, recoveryTransaction);
     const records: TaskArtifactRecord[] = [];
-    const taskRoot = this.workspaces.taskRoot(input.taskId);
+    const taskRoot = await this.workspaces.resolveTaskRoot(input.taskId, recoveryTransaction);
     const realTaskRoot = await realpath(taskRoot);
 
     for (const artifact of input.artifacts) {
@@ -50,11 +51,23 @@ export class TaskArtifactService {
       const actualHash = createHash('sha256').update(content).digest('hex');
       if (actualHash !== artifact.sha256) throw new BadRequestException(`Artifact ${artifact.path} SHA-256 does not match.`);
 
-      const storagePath = join('artifacts', 'nodes', safeSegment(input.taskNodeId), `revision-${revision}`, ...segments);
-      const destination = await this.workspaces.resolveTaskPath(input.taskId, storagePath);
-      await mkdir(dirname(destination), { recursive: true });
-      await assertRealContainedDirectory(realTaskRoot, dirname(destination), 'Artifact archive path');
-      await copyFile(source, destination, constants.COPYFILE_EXCL);
+      const storagePath = archiveStoragePath(input.taskNodeId, revision, segments);
+      const destination = await this.workspaces.resolveTaskPath(input.taskId, storagePath, recoveryTransaction);
+      if (recoveryTransaction) {
+        // The recovery caller locks the original node for this transaction. A process exit
+        // after staging but before commit can leave a complete file without a database row.
+        try {
+          await atomicWrite(realTaskRoot, dirname(storagePath), basename(storagePath), content, true);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          const previous=await readCreatedOutput(realTaskRoot,basename(storagePath),content.length,actualHash,false,dirname(storagePath));
+          if (!previous.equals(content)) throw new BadRequestException('Existing archived file differs from the verified recovery bytes.');
+        }
+      } else {
+        await mkdir(dirname(destination), { recursive: true });
+        await assertRealContainedDirectory(realTaskRoot, dirname(destination), 'Artifact archive path');
+        await copyFile(source, destination, constants.COPYFILE_EXCL);
+      }
 
       records.push({
         id: randomUUID(), taskId: input.taskId, taskNodeId: input.taskNodeId, taskAttemptId: input.taskAttemptId,
@@ -64,22 +77,34 @@ export class TaskArtifactService {
       });
     }
 
-    try {
-      await this.dataSource.transaction(async (manager) => {
-        for (const record of records) {
-          await manager.query(`INSERT INTO task_artifacts (id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [
-            record.id, record.taskId, record.taskNodeId, record.taskAttemptId, record.revision, record.originalPath,
-            record.storagePath, record.fileName, record.mediaType, record.sha256, record.sizeBytes, record.createdAt,
-          ]);
-        }
-      });
-    } catch (error) {
-      // The files remain task-local but are intentionally undiscoverable unless
-      // their metadata transaction commits. A later retention job may collect
-      // such orphaned staging copies without risking an unverified download.
-      throw error;
-    }
+    const insert = async (manager: EntityManager) => {
+      for (const record of records) {
+        await manager.query(`INSERT INTO task_artifacts (id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [
+          record.id, record.taskId, record.taskNodeId, record.taskAttemptId, record.revision, record.originalPath,
+          record.storagePath, record.fileName, record.mediaType, record.sha256, record.sizeBytes, record.createdAt,
+        ]);
+      }
+    };
+    if (recoveryTransaction) await insert(recoveryTransaction);
+    else await this.dataSource.transaction(insert);
     return records;
+  }
+
+  /** Read-only check for files left behind by an interrupted recovery, before registering their metadata. */
+  public async verifyRecoveryDestinations(taskId:string, nodeId:string, pending:{path:string;sha256:string;sizeBytes:number}[], db:EntityManager) {
+    if (!pending.length) return;
+    const revision=await this.nextRevision(nodeId,db);
+    const realRoot=await realpath(await this.workspaces.resolveTaskRoot(taskId, db));
+    for (const file of pending) {
+      const path=archiveStoragePath(nodeId,revision,safeArtifactSegments(file.path));
+      try {
+        const bytes=await readCreatedOutput(realRoot,basename(path),file.sizeBytes,file.sha256,true,dirname(path));
+        if (bytes.length!==file.sizeBytes || createHash('sha256').update(bytes).digest('hex')!==file.sha256)
+          throw new BadRequestException('Existing archived file differs from the verified recovery bytes.');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error;
+      }
+    }
   }
 
   public async list(taskId: string): Promise<TaskArtifactRecord[]> {
@@ -87,8 +112,8 @@ export class TaskArtifactService {
     return rows.map(toRecord);
   }
 
-  public async listForAttempt(taskId: string, taskAttemptId: string): Promise<TaskArtifactRecord[]> {
-    const rows = await this.dataSource.query<Array<Record<string, unknown>>>(`SELECT id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at FROM task_artifacts WHERE task_id=$1 AND task_attempt_id=$2 ORDER BY file_name`, [taskId, taskAttemptId]);
+  public async listForAttempt(taskId: string, taskAttemptId: string, db: Pick<EntityManager,'query'>=this.dataSource): Promise<TaskArtifactRecord[]> {
+    const rows = await db.query<Array<Record<string, unknown>>>(`SELECT id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at FROM task_artifacts WHERE task_id=$1 AND task_attempt_id=$2 ORDER BY file_name`, [taskId, taskAttemptId]);
     return rows.map(toRecord);
   }
 
@@ -96,8 +121,8 @@ export class TaskArtifactService {
     const rows = await db.query<Array<Record<string, unknown>>>(`SELECT id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at FROM task_artifacts WHERE task_id=$1 AND id=$2`, [taskId, artifactId]);
     if (!rows[0]) throw new NotFoundException('Artifact was not found for this task.');
     const record = toRecord(rows[0]);
-    const taskRoot = this.workspaces.taskRoot(taskId);
-    const source = await this.workspaces.resolveTaskPath(taskId, record.storagePath);
+    const taskRoot = await this.workspaces.resolveTaskRoot(taskId, db);
+    const source = await this.workspaces.resolveTaskPath(taskId, record.storagePath, db);
     const archiveRoot = resolve(taskRoot, 'artifacts');
     if (!isContained(archiveRoot, source)) throw new BadRequestException('Artifact storage path is invalid.');
     await assertRegularContainedFile(taskRoot, source, 'Artifact storage path');
@@ -108,8 +133,8 @@ export class TaskArtifactService {
     return { ...record, mediaType, content };
   }
 
-  private async nextRevision(taskNodeId: string): Promise<number> {
-    const rows = await this.dataSource.query<Array<{ revision: string | number }>>(`SELECT COALESCE(MAX(revision), 0) + 1 AS revision FROM task_artifacts WHERE task_node_id=$1`, [taskNodeId]);
+  private async nextRevision(taskNodeId: string, db: Pick<EntityManager,'query'>=this.dataSource): Promise<number> {
+    const rows = await db.query<Array<{ revision: string | number }>>(`SELECT COALESCE(MAX(revision), 0) + 1 AS revision FROM task_artifacts WHERE task_node_id=$1`, [taskNodeId]);
     return Number(rows[0]?.revision ?? 1);
   }
 }
@@ -133,6 +158,10 @@ function safeArtifactSegments(path: string): string[] {
 function safeSegment(value: string): string {
   if (!value || value === '.' || value === '..' || /[\\/\0]/.test(value)) throw new BadRequestException('Artifact owner identifier is invalid.');
   return value;
+}
+
+function archiveStoragePath(nodeId:string, revision:number, segments:string[]) {
+  return join('artifacts','nodes',safeSegment(nodeId),`revision-${revision}`,...segments);
 }
 
 function containedPath(root: string, segments: string[], label: string): string {

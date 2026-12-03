@@ -115,7 +115,7 @@
     },
     "protocolFeatures": {
       "uniqueItems": true,
-      "maxItems": 2,
+      "maxItems": 4,
       "type": "array",
       "items": {
         "anyOf": [
@@ -125,6 +125,14 @@
           },
           {
             "const": "verified_files",
+            "type": "string"
+          },
+          {
+            "const": "work_order_context",
+            "type": "string"
+          },
+          {
+            "const": "transaction_work_files",
             "type": "string"
           }
         ]

@@ -1,0 +1,9 @@
+{
+  "type":"object", "additionalProperties":false, "required":["name","description","directories"],
+  "properties":{
+    "name":{"type":"string"},"description":{"type":"string"},
+    "directories":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","purpose"],
+      "properties":{"path":{"type":"string"},"purpose":{"type":"string"}}}}
+  }
+}
+

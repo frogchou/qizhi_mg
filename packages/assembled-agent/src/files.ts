@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Artifact } from './sdk.js';
 
@@ -26,15 +26,24 @@ export function fileName(name:string) {
     || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.]|$)/i.test(name)) throw new Error('制品或样例文件名无效。');
   return name;
 }
-/** Read exactly the verified regular-file bytes. No device, hard link, parent link or growth is accepted. */
-export async function readRegular(root:string, name:string, limit:number):Promise<Buffer> {
+export function collectedFileName(raw:string,taken:Set<string>,index:number) {
+  const parts=localPath(raw).split('/').map(fileName);
+  let name=parts[parts.length-1];
+  if(taken.has(name.normalize('NFC').toLowerCase()))name=fileName(index+'-'+name);
+  if(taken.has(name.normalize('NFC').toLowerCase()))throw new Error('原生会话交付包含重复的文件名。');
+  taken.add(name.normalize('NFC').toLowerCase());
+  return name;
+}
+/** Open the checked inode and read its exact bounded bytes. A second link requires the verified staging/target pair. */
+async function readFileWithLinks(root:string,name:string,limit:number,expectedPair?:{dev:number;ino:number}):Promise<Buffer> {
   const path = join(root,localPath(name));
   const meta = await lstat(path);
-  if (!meta.isFile() || meta.nlink!==1 || meta.size>limit || relative(path,await realpath(path))) throw new Error('授权文件大小、类型或路径不匹配。');
+  const validLinks=(s:typeof meta)=>s.nlink===1||s.nlink===2&&expectedPair?.dev===s.dev&&expectedPair.ino===s.ino;
+  if (!meta.isFile() || !validLinks(meta) || meta.size>limit || relative(path,await realpath(path))) throw new Error('授权文件大小、类型或路径不匹配。');
   const handle = await open(path,constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink!==1 || opened.dev!==meta.dev || opened.ino!==meta.ino || opened.size!==meta.size) throw new Error('读取期间授权文件已变更。');
+    if (!opened.isFile() || !validLinks(opened) || opened.dev!==meta.dev || opened.ino!==meta.ino || opened.size!==meta.size) throw new Error('读取期间授权文件已变更。');
     const bytes = Buffer.alloc(opened.size);
     let offset = 0;
     while (offset<bytes.length) {
@@ -42,9 +51,34 @@ export async function readRegular(root:string, name:string, limit:number):Promis
       if (!bytesRead) throw new Error('读取期间授权文件被截断。');
       offset += bytesRead;
     }
-    if ((await handle.stat()).size!==bytes.length || relative(path,await realpath(path))) throw new Error('读取期间授权文件已变更。');
+    const after=await handle.stat();
+    if (after.size!==bytes.length || !validLinks(after) || relative(path,await realpath(path))) throw new Error('读取期间授权文件已变更。');
     return bytes;
   } finally { await handle.close(); }
+}
+export function readRegular(root:string,name:string,limit:number) {return readFileWithLinks(root,name,limit);}
+
+const exportTmpPrefix=(name:string)=>'.assembly-export-'+hash(name)+'-';
+/** A crash after an exclusive publication may leave exactly one private staging link to the published bytes. */
+export async function readCreatedOutput(root:string,name:string,limit:number,expectedSha:string,verifyOnly=false,directory='outputs') {
+  const relativeName=localPath(directory)+'/'+fileName(name),path=join(root,relativeName),meta=await lstat(path);
+  if(meta.nlink!==2||!meta.isFile()||!meta.ino)return readRegular(root,relativeName,limit);
+  const folder=await canonicalDirectory(dirname(path)),prefix=exportTmpPrefix(name);
+  for await(const entry of await opendir(folder)){
+    if(!entry.name.startsWith(prefix)||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(entry.name.slice(prefix.length)))continue;
+    const temp=join(folder,entry.name),alias=await lstat(temp).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;});
+    if(!alias?.isFile()||alias.nlink!==2||alias.dev!==meta.dev||alias.ino!==meta.ino)continue;
+    const bytes=await readFileWithLinks(root,relativeName,limit,meta);
+    if(hash(bytes)!==expectedSha)throw new Error('已链接的成品与预期摘要不符。');
+    if(verifyOnly)return bytes;
+    const still=await lstat(temp).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;});
+    if(still){
+      if(still.ino!==meta.ino||still.dev!==meta.dev||!still.isFile()||still.nlink!==2)throw new Error('成品临时链接在核验期间改变。');
+      await rm(temp,{force:true});
+    }
+    return readRegular(root,relativeName,limit);
+  }
+  return readRegular(root,relativeName,limit); // A racing publisher may have already removed its staging link.
 }
 export function contentBytes(file:Artifact) {
   if (file.encoding === 'base64') {
@@ -72,13 +106,14 @@ export async function ensureDirectory(root:string,directory:string) {
   return dir;
 }
 /** All callers supply a platform-owned directory and a checked single filename. */
-export async function atomicWrite(root:string,directory:string,name:string,bytes:string|Buffer) {
+export async function atomicWrite(root:string,directory:string,name:string,bytes:string|Buffer,createOnly=false) {
   const dir=await ensureDirectory(root,directory);
   const dest = join(dir,fileName(name));
-  const tmp = join(dirname(dest),'.assembly-'+randomUUID()+'.tmp');
+  const tmp = join(dirname(dest),(createOnly?exportTmpPrefix(name):'.assembly-')+randomUUID()+'.tmp');
   try {
     await writeFile(tmp,bytes,{flag:'wx',mode:0o600});
-    await rename(tmp,dest);
+    if(createOnly)await link(tmp,dest);
+    else await rename(tmp,dest);
   } finally { await rm(tmp,{force:true}); }
   return directory+'/'+name;
 }

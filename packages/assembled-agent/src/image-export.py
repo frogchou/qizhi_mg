@@ -6,7 +6,22 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat, PngImagePlugin
 
-MAX_PIXELS = 8_000_000
+class LimitedOutput:
+    """Keep an encoded export within the host byte budget as Pillow writes its PNG chunks."""
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.limit = limit
+        self.size = 0
+
+    def write(self, data):
+        self.size += len(data)
+        if self.size > self.limit:
+            print(f"IMAGE_EXPORT_BYTES: {self.size}", file=sys.stderr)
+            sys.exit(3)
+        return self.stream.write(data)
+
+    def flush(self):
+        self.stream.flush()
 
 
 def text_region(width, height, position):
@@ -81,23 +96,30 @@ def caption_image(image, caption, font_path):
 
 def main():
     settings = json.loads(sys.argv[1])
-    source = sys.stdin.buffer.read(32 * 1024 * 1024 + 1)
-    if len(source) > 32 * 1024 * 1024:
+    limits = json.loads(sys.argv[3])
+    target = (settings["width"], settings["height"])
+    if not all(type(n) is int and limits["minEdge"] <= n <= limits["maxEdge"] for n in target):
+        raise ValueError("导出图片的宽高超过允许范围。")
+    if target[0] * target[1] > limits["maxPixels"]:
+        raise ValueError("导出图片超过本节点像素预算。")
+    if (target[0] * 3 + 1) * target[1] > limits["maxScanlineBytes"]:
+        raise ValueError("导出图片超过本节点解压扫描线预算。")
+    source = sys.stdin.buffer.read(limits["exportBytes"] + 1)
+    if len(source) > limits["exportBytes"]:
         raise ValueError("原生图片超出允许的文件大小。")
     with Image.open(io.BytesIO(source), formats=["PNG"]) as original:
-        if original.width * original.height > MAX_PIXELS or getattr(original, "n_frames", 1) != 1:
+        if original.width * original.height > limits["maxPixels"] or getattr(original, "n_frames", 1) != 1:
             raise ValueError("原生底图超出像素限制或包含多帧。")
         rgba = original.convert("RGBA")
         image = Image.new("RGB", rgba.size, "white")
         image.paste(rgba, mask=rgba.getchannel("A"))
-    target = (settings["width"], settings["height"])
     image = ImageOps.fit(image, target, method=Image.Resampling.LANCZOS)
     receipt = {"sourceSha256": hashlib.sha256(source).hexdigest(), "width": image.width, "height": image.height}
     if "caption" in settings:
         receipt["caption"] = caption_image(image, settings["caption"], sys.argv[2])
     info = PngImagePlugin.PngInfo()
     info.add_itxt("qizhi.layout", json.dumps(receipt, ensure_ascii=False, separators=(",", ":")))
-    image.save(sys.stdout.buffer, format="PNG", pnginfo=info)
+    image.save(LimitedOutput(sys.stdout.buffer, limits["exportBytes"]), format="PNG", pnginfo=info)
 
 
 if __name__ == "__main__":

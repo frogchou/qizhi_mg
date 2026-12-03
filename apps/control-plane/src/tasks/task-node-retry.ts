@@ -10,6 +10,7 @@ import { toTypeBoxSchema } from '../planning/capability-schema.js';
 import { newer } from '../registry/managed-release.js';
 import type { TaskSessionService } from './task-session.service.js';
 import { trialAgent, trialCapability, trialVersion } from '../assembly/rules.js';
+import { verifiedTrialRetrySeal, type TrialSeal } from '../assembly/trial-plan.js';
 
 type Query = Pick<EntityManager, 'query'>;
 type RetryRequest = { nodeId:string; expectedAttemptId:string; agentVersion?:string };
@@ -22,7 +23,7 @@ export type FailedNodeRetryReceipt = {
   previousVersion:string; agentVersion:string; replayed:boolean;
 };
 type Decision = Omit<FailedNodeRetryReceipt,'replayed'> & {
-  planId:string; planVersion:number; revisionNumber:number; nodeKey:string; frozenVersion:string; pinnedVersion:string|null;
+  planId:string; planVersion:number; revisionNumber:number; nodeKey:string; frozenVersion:string; pinnedVersion:string|null; assemblyTrial?:TrialSeal;
 };
 type Task = { id:string; state:string; revision_number:number; current_plan_version:number|null;
   workspace_path:string; authorized_capabilities:string[]|null; capability_versions:Record<string,string> };
@@ -32,7 +33,7 @@ type Node = { id:string; node_key:string; state:string; node_type:string; agent_
   capability:string; workspace_path:string|null; input:unknown; definition:Record<string,unknown>;
   depends_on:string[]; child:boolean; attempted:boolean };
 type Version = { version:string; status:string; approved_at:Date|null; useRuntimeNative?:boolean|null; nativeSkills?:string[]|null; manifest:AgentManifest & { inputSchema:unknown; resultSchema:unknown } };
-type RetryContext = { options:FailedNodeRetryOptions; node:Node; frozen:Definition & {agentVersion:string} };
+type RetryContext = { options:FailedNodeRetryOptions; node:Node; frozen:Definition & {agentVersion:string}; assemblyTrial?:TrialSeal };
 type Pin = { taskId:string; nodeId:string; capability:string; agentId:string; agentVersion:string; pinnedVersion:string|null };
 
 const action = 'task.failed_node_retry_requested';
@@ -124,6 +125,7 @@ function compatible(previous:Version,candidate:Version,node:Node):boolean {
       (previous.useRuntimeNative!==true && !subset(candidate.nativeSkills??[],previous.nativeSkills??[])) ||
       !subset(next.resources?.mcpTools,old.resources?.mcpTools) || !subset(next.resources?.skills,old.resources?.skills) ||
       !!old.protocolFeatures?.includes('capability_calls')!==!!next.protocolFeatures?.includes('capability_calls') ||
+      !!old.protocolFeatures?.includes('transaction_work_files')!==!!next.protocolFeatures?.includes('transaction_work_files') ||
       old.protocolFeatures?.includes('verified_files') && !next.protocolFeatures?.includes('verified_files')) return false;
   try {
     toTypeBoxSchema(next.resultSchema);
@@ -180,12 +182,9 @@ async function retryContext(manager:EntityManager,task:Task,plan:Plan):Promise<R
     agentId:node.agent_id,capability:node.capability,currentVersion:node.agent_version};
   const binding={...frozen,agentVersion:frozen.agentVersion};
   if(node.agent_id===trialAgent) {
-    if(node.node_key!=='candidate'||node.capability!==trialCapability||node.agent_version!==trialVersion||task.revision_number!==0) return null;
-    const [snapshot]=await manager.query(`SELECT c.id FROM assembly_runs r
-      JOIN assembly_candidates c ON c.id=r.candidate_id AND c.package_digest=r.package_digest
-      JOIN assembly_drafts d ON d.id=c.draft_id AND d.deleted_at IS NULL
-      WHERE r.task_id=$1 AND (c.config->'nativeSkills' ? 'codex.imagegen' OR c.config->'useRuntimeNative'='true'::jsonb) FOR SHARE OF r,c,d`,[task.id]);
-    return snapshot?{node,frozen:binding,options:{...options,versions:[trialVersion]}}:null;
+    if(node.node_key!=='candidate'||node.capability!==trialCapability||node.agent_version!==trialVersion||frozen.agentVersion!==trialVersion) return null;
+    const assemblyTrial=await verifiedTrialRetrySeal(manager,task.id,plan.id);
+    return assemblyTrial?{node,frozen:binding,assemblyTrial,options:{...options,versions:[trialVersion]}}:null;
   }
   const [identity] = await manager.query('SELECT lifecycle FROM agents WHERE id=$1 FOR SHARE',[node.agent_id]);
   if (identity?.lifecycle!=='active') return null;
@@ -239,7 +238,7 @@ export async function retryFailedNode(db:DataSource,sessions:Pick<TaskSessionSer
     const decision:Decision={taskId,nodeId:node.id,nodeKey:node.node_key,expectedAttemptId:request.expectedAttemptId,
       agentId:node.agent_id,capability:node.capability,previousVersion:node.agent_version,agentVersion:selected,
       planId:plan.id,planVersion:plan.version,revisionNumber:plan.revision,frozenVersion:frozen.agentVersion,
-      pinnedVersion:task.capability_versions[node.capability]??null};
+      pinnedVersion:task.capability_versions[node.capability]??null,...(context.assemblyTrial?{assemblyTrial:context.assemblyTrial}:{})};
     const [audit]=await manager.query<Array<{id:string}>>('INSERT INTO audit_events(actor,action,payload) VALUES($1,$2,$3::jsonb) RETURNING id::text',
       ['administrator',action,JSON.stringify(decision)]);
     const entry={kind,message:`管理员从已有工作区重试节点 ${node.node_key}，保留失败尝试及其资料。执行版本从 ${decision.previousVersion} 选定为 ${selected}。`,
@@ -250,6 +249,10 @@ export async function retryFailedNode(db:DataSource,sessions:Pick<TaskSessionSer
     await manager.query("UPDATE tasks SET state='running',updated_at=now() WHERE id=$1",[taskId]);
     await manager.query('INSERT INTO task_sessions(task_id,kind,payload) VALUES($1,$2,$3::jsonb)',[taskId,kind,JSON.stringify(entry)]);
     return {receipt:receipt(decision,false),entry};
+  }).catch((error: unknown) => {
+    if ((error as {driverError?:{constraint?:string}})?.driverError?.constraint === 'transaction_active')
+      throw new ConflictException('请先恢复事务，再重试工单。');
+    throw error;
   });
   if (result.entry) {
     try { await sessions.append(taskId,result.entry); }

@@ -1,3 +1,4 @@
+import { AssemblyPlatformLimitError, ImageBudgetConfigurationError, nodeImageLimits } from './image-limits.js';
 import { checkCancellation, NativeImageAppServer, record } from './native-image-app-server.js';
 import {
   claimTurn, ImageFault, invocationRoot, NativeImageSessionError, persistResult, previousResult, readNativePng, recordTurn,
@@ -12,7 +13,8 @@ const imageInstructions='请按用户的画面描述，仅调用一次系统 ima
 
 function publicError(e:unknown,submitted:boolean) {
   if(e instanceof NativeImageSessionError) return e;
-  const message=e instanceof ImageFault ? e.message : '无法读取或保存本次原生图片任务。';
+  if(e instanceof AssemblyPlatformLimitError)return e.wrap(new NativeImageSessionError(e.message,!submitted));
+  const message=e instanceof ImageFault||e instanceof ImageBudgetConfigurationError ? e.message : '无法读取或保存本次原生图片任务。';
   return new NativeImageSessionError(message,!submitted);
 }
 async function withServer<T>(root:string,signal:AbortSignal|undefined,work:(server:NativeImageAppServer,cwd:string)=>Promise<T>) {
@@ -25,6 +27,7 @@ async function withServer<T>(root:string,signal:AbortSignal|undefined,work:(serv
 export async function probeNativeImageSkill(input:ProbeInput):Promise<{available:boolean;reason?:string}> {
   try {
     checkCancellation(input.signal);
+    nodeImageLimits();
     const root=await invocationRoot(input.workspacePath);
     await withServer(root,input.signal,(server,cwd)=>server.discover(cwd));
     return {available:true};
@@ -123,11 +126,12 @@ export async function runNativeImage(input:RunInput):Promise<NativeImageResult> 
       emit({stage:'cached',message:'已复用校验通过的原生图片。',threadId,turnId,itemId});
       return cached;
     }
+    nodeImageLimits();
     return await withServer(root,input.signal,async (server,cwd)=>{
       const skill=await server.discover(cwd);
       const thread=await server.call('thread/start',{
         cwd,approvalPolicy:'never',sandbox:'read-only',ephemeral:true,developerInstructions:imageInstructions,
-        config:{skills:{include_instructions:true,config:[...skill.disabledSkills,{path:skill.path,enabled:true}]}},
+        config:{'features.memories':false,skills:{include_instructions:true,config:[...skill.disabledSkills,{path:skill.path,enabled:true}]}},
       });
       const threadId=record(thread.thread).id;
       const sandbox=record(thread.sandbox);

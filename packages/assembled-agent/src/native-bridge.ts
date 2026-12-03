@@ -7,13 +7,17 @@ import { capabilityParameters } from './capability-contracts.js';
 import { atomicWrite, boundedJson, encoded, fileName, hash, readRegular } from './files.js';
 import type { Action, Job } from './sdk.js';
 import { checkedAction } from './turn.js';
+import { quoteCreation } from './quote-result.js';
+import { runtimeInputQuestionIssue } from './runtime-requirements.js';
 import { object, type AssemblyResources, type ResourceBroker, type ResourceReceipt } from './types.js';
 
 export type NativeTaskRunner=(input:NativeTaskInput)=>Promise<NativeTaskResult>;
 type NativeTool=NativeTaskTool;
-export type AuditReceipt=Pick<ResourceReceipt,'resource'|'effect'|'mode'|'provider'|'reason'>;
+export type AuditReceipt=Pick<ResourceReceipt,'resource'|'effect'|'mode'|'provider'|'reason'> & {quoteCreated?:ReturnType<typeof quoteCreation>};
 export function receiptAudit(receipt:ResourceReceipt):AuditReceipt {
+  const quoteCreated=quoteCreation(receipt);
   return {resource:receipt.resource,mode:receipt.mode,effect:receipt.effect,
+    ...(quoteCreated?{quoteCreated}:{}),
     ...(receipt.provider?{provider:receipt.provider}:{}),...(receipt.reason?{reason:receipt.reason.slice(0,1_000)}:{})};
 }
 const obj={additionalProperties:false};
@@ -75,6 +79,8 @@ export async function nativeBridge(input:{
   }
   tool('ask_user','向本工单用户询问会影响交付的缺项，登记后结束本轮。',user,async args=>{
     if(!Value.Check(user,args))throw new Error('请填写清楚的澄清问题。');
+    const issue=runtimeInputQuestionIssue(args.question);
+    if(issue)return {status:'unavailable',message:issue+' 如该能力是完成任务的必要条件，请报告阻塞；业务上尚需用户决定的事项可单独提问。'};
     return suspend({kind:'user',...args});
   });
   for(const capability of input.resources.capabilities){
@@ -96,6 +102,7 @@ export async function nativeBridge(input:{
         if(receipt.resource!==token||receipt.effect!==pin.effect || input.trial&&pin.effect==='external_write'&&receipt.mode==='real'){
           fatal=new Error('企业工具回执不符合本轮授权或模拟范围。');throw fatal;
         }
+        if(receipt.confirmation)return suspend({kind:'user',...receipt.confirmation});
         const audit=receiptAudit(receipt);
         log.receipts.push(audit);
         try {await save();}catch(error){fatal=error;throw error;}

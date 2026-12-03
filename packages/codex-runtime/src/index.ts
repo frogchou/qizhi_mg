@@ -93,6 +93,7 @@ export class CodexCliRunner implements CodexRunner {
       ...(input.researchMode === 'discovery' && !scoped ? ['--search'] : []),
       ...(input.researchMode || scoped ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
       'exec',
+      '-c', 'features.memories=false',
       ...(scoped?.args ?? []),
       ...(input.researchMode ? ['--json'] : []),
       ...(input.researchMode === 'synthesis' ? ['-c', 'web_search="disabled"'] : []),
@@ -154,7 +155,7 @@ async function writingInvocation(input: CodexRunInput, command: string, prefix: 
   const args = ['--ignore-user-config', '--ignore-rules', '--ephemeral',
     '-c', 'web_search="disabled"', '-c', 'skills.include_instructions=false', '-c', 'skills.bundled.enabled=false',
     '-c', 'project_doc_max_bytes=0', '-c', 'projects={' + JSON.stringify(cwd) + '={trust_level="untrusted"}}',
-    ...['apps', 'plugins', 'remote_plugin', 'hooks', 'skill_mcp_dependency_install', 'multi_agent', 'browser_use', 'computer_use', 'code_mode', 'code_mode_host', 'tool_suggest', 'memories', 'image_generation'].flatMap(name => ['-c', 'features.' + name + '=false']),
+    ...['apps', 'plugins', 'remote_plugin', 'hooks', 'skill_mcp_dependency_install', 'multi_agent', 'browser_use', 'computer_use', 'code_mode', 'code_mode_host', 'tool_suggest', 'image_generation'].flatMap(name => ['-c', 'features.' + name + '=false']),
     // --ignore-user-config can remove a server entirely; a disabled entry still requires a valid transport.
     ...inherited.flatMap(server => ['-c', 'mcp_servers.' + server.name + '={enabled=false,'
       + (server.transport === 'stdio' ? 'command=' + JSON.stringify(process.execPath) : 'url="http://127.0.0.1"') + '}']),

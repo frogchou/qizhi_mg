@@ -1,6 +1,10 @@
 import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, relative, resolve, join } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, join, sep } from 'node:path';
+import type { DataSource } from 'typeorm';
+import { atomicWrite, canonicalDirectory, ensureDirectory } from '../../../../packages/assembled-agent/src/files.js';
+import type { TaskEnvelope } from '../../../../packages/agent-protocol/src/index.js';
+import { nodeWorkspaceGuide, type WorkOrderContext } from './work-order-context.js';
 
 export type TaskWorkspace = {
   taskId: string;
@@ -12,40 +16,74 @@ export type TaskWorkspace = {
   qualityPath: string;
 };
 
-export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string };
+export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string; transactionId?: string };
+type WorkspaceDatabase = Pick<DataSource, 'query'>;
 
 /** Owns the safe, durable on-disk layout for one control-plane task. */
 export class TaskWorkspaceService {
   private readonly root: string;
 
-  public constructor(input: { root: string }) { this.root = resolve(input.root); }
+  private readonly db?: WorkspaceDatabase;
+  public constructor(input: { root: string; db?: WorkspaceDatabase }) {
+    this.root = resolve(input.root);
+    this.db = input.db;
+  }
+
+  public transactionRoot(transactionId: string): string {
+    return join(this.root, 'transactions', safeSegment(transactionId));
+  }
 
   public async create(task: TaskWorkspaceInput): Promise<TaskWorkspace> {
-    const workspace = this.describe(task.id);
+    const workspace = this.describe(task.id, task.transactionId);
+    if (task.transactionId) {
+      const transaction = await canonicalDirectory(this.transactionRoot(task.transactionId));
+      await ensureDirectory(transaction, 'tasks');
+      await mkdir(workspace.root, {mode:0o700});
+    }
+    try {
+      await this.initializeWorkspace(workspace, task);
+      return workspace;
+    } catch (error) {
+      if (task.transactionId) await this.removeTaskWorkspace(task.id, task.transactionId);
+      throw error;
+    }
+  }
+
+  private async initializeWorkspace(workspace: TaskWorkspace, task: TaskWorkspaceInput) {
     await Promise.all([
       mkdir(workspace.plansPath, { recursive: true }),
       mkdir(workspace.sessionPath, { recursive: true }),
       mkdir(workspace.nodesPath, { recursive: true }),
       mkdir(workspace.artifactsPath, { recursive: true }),
       mkdir(workspace.qualityPath, { recursive: true }),
-      mkdir(join(workspace.sessionPath, 'memory'), { recursive: true }),
+      ...(task.transactionId ? [] : [mkdir(join(workspace.sessionPath, 'memory'), { recursive: true })]),
       mkdir(join(workspace.root, 'interactions'), { recursive: true }),
     ]);
     await this.writeJson(join(workspace.root, 'task.json'), {
       id: task.id,
+      ...(task.transactionId ? { transactionId: task.transactionId } : {}),
       goal: task.goal,
       acceptanceMode: task.acceptanceMode,
       createdAt: new Date().toISOString(),
     });
     await this.writeJson(join(workspace.root, 'state.json'), { taskId: task.id, state: 'received', updatedAt: new Date().toISOString() });
-    return workspace;
   }
 
-  public taskRoot(taskId: string): string { return this.describe(taskId).root; }
+  public taskRoot(taskId: string, transactionId?: string): string {
+    if (safeSegment(taskId).toLowerCase() === 'transactions') throw new Error('Reserved task identifier.');
+    return transactionId ? join(this.transactionRoot(transactionId), 'tasks', taskId) : join(this.root, taskId);
+  }
+
+  /** Reconstruct the platform-owned path using the persisted relationship, including after restart. */
+  public async resolveTaskRoot(taskId: string, db = this.db): Promise<string> {
+    const [task] = db ? await db.query<{transaction_id:string|null}[]>('SELECT transaction_id FROM tasks WHERE id=$1', [taskId]) : [];
+    return this.taskRoot(taskId, task?.transaction_id ?? undefined);
+  }
 
   /** Removes only the freshly-created workspace for an aborted task creation. */
-  public async removeTaskWorkspace(taskId: string): Promise<void> {
-    await rm(this.taskRoot(taskId), { recursive: true, force: true });
+  public async removeTaskWorkspace(taskId: string, transactionId?: string): Promise<void> {
+    if (transactionId) await canonicalDirectory(join(this.transactionRoot(transactionId),'tasks'));
+    await rm(this.taskRoot(taskId, transactionId), { recursive: true, force: true });
   }
 
   public async createNodeWorkspace(taskId: string, nodeKey: string, revisionNumber=0): Promise<string> {
@@ -64,8 +102,14 @@ export class TaskWorkspaceService {
     return path;
   }
 
-  public async writeNodeEnvelope(taskId: string, nodeKey: string, envelope: unknown, revisionNumber=0): Promise<string> {
-    const path = join(await this.createNodeWorkspace(taskId, nodeKey, revisionNumber),'envelope.json');
+  public async writeNodeEnvelope(taskId: string, nodeKey: string, envelope: unknown, revisionNumber=0, guideContext?: WorkOrderContext): Promise<string> {
+    const root=await this.createNodeWorkspace(taskId,nodeKey,revisionNumber);
+    const message=envelope as Partial<TaskEnvelope>;
+    if (guideContext) {
+      const guide = nodeWorkspaceGuide(guideContext, message, guideContext.memoryPath);
+      await atomicWrite(root, 'input', 'work-order-context.json', JSON.stringify(guide, null, 2));
+    }
+    const path = join(root,'envelope.json');
     await this.writeJson(path, envelope);
     return path;
   }
@@ -100,7 +144,7 @@ export class TaskWorkspaceService {
     const temporary = path+'.'+randomUUID()+'.tmp';
     await writeFile(temporary, checkpoint, { mode: 0o600,flag:'wx' });
     await rename(temporary,path);
-    return { workspaceRelativePath: relative(nodeWorkspace, path), sha256: createHash('sha256').update(checkpoint).digest('hex') };
+    return { workspaceRelativePath: relative(nodeWorkspace, path).split(sep).join('/'), sha256: createHash('sha256').update(checkpoint).digest('hex') };
   }
 
   /** Writes a versioned local input made from an already archived prior delivery. */
@@ -129,16 +173,16 @@ export class TaskWorkspaceService {
     return path;
   }
 
-  public async resolveTaskPath(taskId: string, taskRelativePath: string): Promise<string> {
+  public async resolveTaskPath(taskId: string, taskRelativePath: string, db?: WorkspaceDatabase): Promise<string> {
     if (!taskRelativePath || isAbsolute(taskRelativePath)) throw new Error('Task path must be a contained relative path.');
-    const root = this.taskRoot(taskId);
+    const root = await this.resolveTaskRoot(taskId, db);
     const candidate = resolve(root, taskRelativePath);
     if (relative(root, candidate).startsWith('..') || isAbsolute(relative(root, candidate))) throw new Error('Task path must remain contained in the task root.');
     return candidate;
   }
 
-  private describe(taskId: string): TaskWorkspace {
-    const root = join(this.root, safeSegment(taskId));
+  private describe(taskId: string, transactionId?: string): TaskWorkspace {
+    const root = this.taskRoot(taskId, transactionId);
     return {
       taskId,
       root,

@@ -1,18 +1,21 @@
-import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DataSource } from 'typeorm';
 
 import { redactOperatorValue, TaskActivityService } from '../observability/task-activity.service.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { projectWorkflowStages } from './task-monitor.js';
+import { workNoteFields } from './work-notes.js';
+import { isAssemblyTrialSql, workOrderKindSql } from './work-order-context.js';
 import { TaskOrchestrationService } from './task-orchestration.service.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { TaskArtifactService } from './task-artifact.service.js';
 import { TaskSchedulerService } from './task-scheduler.service.js';
-import { TaskInputService } from './task-input.service.js';
+import { TASK_INPUT_OWNER, TaskInputService } from './task-input.service.js';
 import { TaskInteractionService } from './task-interaction.service.js';
-import { requestRevision, type RevisionRequest } from './task-revision.js';
+import { requestRevision, retryTrialRevision, type RevisionRequest } from './task-revision.js';
+import { retryableTrialRevision } from '../assembly/trial-plan.js';
 import { getFailedNodeRetryOptions, retryFailedNode } from './task-node-retry.js';
 import { buildTaskDelivery } from './delivery-content.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
@@ -56,22 +59,44 @@ export class TaskService {
     }));
   }
 
-  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}): Promise<{ taskId: string; state: string }> {
+  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string): Promise<{ taskId: string; state: string }> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
-    const {grants,versions} = await authorizeIntake(this.dataSource, scope);
-    const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode });
-    let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>> = [];
+    if (requestKey !== undefined && (!transactionId || !/^[A-Za-z0-9._-]{1,160}$/.test(requestKey))) {
+      throw new BadRequestException('事务工单的 Idempotency-Key 必须是 1 至 160 位的字母、数字、点、下划线或连字符。');
+    }
+    const requestHash = requestKey ? createHash('sha256').update(JSON.stringify([
+      goal,acceptanceMode,inputIds,sourceSystem,scope.authorizedCapabilities?.slice().sort() ?? null,
+      scope.authorizedDatasetIds?.slice().sort() ?? null,(scope.authorizedMcpTools ?? []).slice().sort(),
+    ])).digest('hex') : null;
+    let preparingWorkspace = false;
+    let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>>;
     try {
-      await this.dataSource.transaction(async manager=>{
+      const creation = await this.inputs.withFrozenUploads(taskId, inputIds, TASK_INPUT_OWNER, async (manager, freeze) => {
+        if (transactionId !== undefined) {
+          const [transaction] = await manager.query('SELECT status FROM factory_transactions WHERE id=$1 AND test_candidate_id IS NULL ' + (requestKey ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId]);
+          if (!transaction) throw new NotFoundException('事务不存在。');
+          if (requestKey) {
+            const [prior] = await manager.query('SELECT id,state,transaction_request_hash FROM tasks WHERE transaction_id=$1 AND transaction_request_key=$2',[transactionId,requestKey]);
+            if (prior) {
+              if (prior.transaction_request_hash !== requestHash) throw new ConflictException('该 Idempotency-Key 已用于不同的工单内容。');
+              return {replay:{taskId:String(prior.id),state:String(prior.state)}};
+            }
+          }
+          if (transaction.status !== 'active') throw new ConflictException('事务已完成，请先重新打开再提工单。');
+        }
+        const {grants,versions} = await authorizeIntake(manager, scope);
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
-        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools)
-          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[]]);
+        const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId });
+        preparingWorkspace = true;
+        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash)
+          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash]);
+        return {inputs:await freeze()};
       });
-      frozenInputs = await this.inputs.freezeForTask(taskId, inputIds);
+      if (creation.replay) return creation.replay;
+      frozenInputs = creation.inputs;
     } catch (error) {
-      await this.dataSource.query(`DELETE FROM tasks WHERE id=$1`, [taskId]);
-      await this.workspaces.removeTaskWorkspace(taskId);
+      if (preparingWorkspace) await this.workspaces.removeTaskWorkspace(taskId, transactionId);
       throw error;
     }
     await this.sessions.append(taskId, { kind: 'requirement_received', message: '已接收需求信号，正在由中台分析可用能力并编排任务。' });
@@ -149,12 +174,13 @@ export class TaskService {
   }
 
   public async listTasks(): Promise<unknown[]> {
-    return this.dataSource.query(`SELECT id, goal, state, acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks ORDER BY created_at DESC LIMIT 50`);
+    return this.dataSource.query(`SELECT id, goal, state, transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks ORDER BY created_at DESC LIMIT 50`);
   }
 
   public async getTaskDetail(taskId: string): Promise<unknown> {
-    const task = (await this.dataSource.query<Record<string, unknown>[]>(`SELECT * FROM tasks WHERE id = $1`, [taskId]))[0];
-    if (!task) throw new NotFoundException('Task not found.');
+    const row = (await this.dataSource.query<Record<string, unknown>[]>(`SELECT tasks.*,${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial" FROM tasks WHERE id = $1`, [taskId]))[0];
+    if (!row) throw new NotFoundException('Task not found.');
+    const {workOrderKind,isAssemblyTrial,...task}=row;
     const plans = await this.dataSource.query<Record<string, unknown>[]>(`SELECT * FROM task_plans WHERE task_id=$1 ORDER BY version DESC`, [taskId]);
     const nodes = await this.dataSource.query<Record<string, unknown>[]>(`SELECT n.*,c.parent_node_id,parent.node_key AS parent_node_key,
       v.manifest->>'runtime' AS runtime FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
@@ -173,14 +199,16 @@ export class TaskService {
     const artifacts = (await this.artifacts.list(taskId)).map(({ storagePath: _storagePath, ...artifact }) => artifact);
     const inputs = await this.inputs.listForTask(taskId);
     const interactions = await this.interactions.listForTask(taskId);
+    const notes=await this.dataSource.query(`SELECT ${workNoteFields} FROM task_work_notes WHERE task_id=$1 ORDER BY created_at DESC,id DESC`,[taskId]);
     const acceptanceRounds=await this.dataSource.query('SELECT id,round,revision_number,criteria,assessment,decision,created_at,decided_at FROM task_acceptance_rounds WHERE task_id=$1 ORDER BY round',[taskId]);
     const revisions=await this.dataSource.query(`SELECT id,revision_number AS "revisionNumber",decision,message,input_ids AS "inputIds",review_id AS "reviewId",
       plan_version AS "planVersion",effective_goal AS "effectiveGoal",previous_delivery AS "previousDelivery",created_at AS "createdAt"
       FROM task_revisions WHERE task_id=$1 ORDER BY revision_number`,[taskId]);
     const latest=acceptanceRounds.filter((r:{revision_number:number})=>r.revision_number===task.revision_number).at(-1);
     const currentReviewId=task.state==='awaiting_review' && latest && !latest.decision ? latest.id : null;
-    const delivery = buildTaskDelivery({task,plans,nodes:nodes.filter(n=>!n.parent_node_id),artifacts,revisions,acceptanceRounds});
-    return { delivery, capabilityCalls, acceptanceRounds, revisions, currentReviewId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: interactions.map((interaction) => ({ id: interaction.id, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
+    const retryableTrialRevisionId=task.state==='planning_failed'?(await retryableTrialRevision(this.dataSource,taskId))?.id??null:null;
+    const delivery = buildTaskDelivery({task,plans,nodes:nodes.filter(n=>!n.parent_node_id),artifacts,revisions,acceptanceRounds,interactions});
+    return { workOrderKind, isAssemblyTrial, notes, delivery, capabilityCalls, acceptanceRounds, revisions, currentReviewId, retryableTrialRevisionId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: interactions.map((interaction) => ({ id: interaction.id, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
   }
 
   public async listInteractions(taskId: string) {
@@ -192,8 +220,8 @@ export class TaskService {
     return this.interactions.get(taskId, interactionId);
   }
 
-  public async respondToInteraction(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string }): Promise<{ interactionId: string; state: 'resuming' }> {
-    const accepted = await this.interactions.respond({ ...input, actorSubject: 'administrator' });
+  public async respondToInteraction(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string }, actorSubject='administrator'): Promise<{ interactionId: string; state: 'resuming' }> {
+    const accepted = await this.interactions.respond({ ...input, actorSubject });
     await this.scheduler.resumeInteraction(input.taskId, input.interactionId);
     return { interactionId: accepted.interaction.id, state: 'resuming' };
   }
@@ -214,6 +242,9 @@ export class TaskService {
 
   public requestRevision(taskId: string, request: RevisionRequest, key: string|undefined) {
     return requestRevision(taskId,request,key,this.inputs,this.orchestration,this.artifacts);
+  }
+  public retryTrialRevision(taskId:string,body:Record<string,unknown>,key:string|undefined) {
+    return retryTrialRevision(taskId,body,key,this.dataSource,this.orchestration);
   }
 
   public async approveTask(taskId: string): Promise<{ state: 'accepted'; decision: 'accept' }> {
@@ -257,7 +288,7 @@ export class TaskService {
       if(!agent) throw new ConflictException('本任务所需资料范围内没有可用的补查能力。');
       const assessment=latest.assessment;
       const criteria=latest.criteria as Array<{id:string;requirement:string;priority:string}>;
-      const requested=assessment.items.filter((i:{status:string})=>i.status!=='met').map((i:{id:string;reason:string})=>{
+      const requested=assessment.items.filter((i:{status:string})=>i.status!=='met'&&i.status!=='not_applicable').map((i:{id:string;reason:string})=>{
         const criterion=criteria.find(c=>c.id===i.id);
         return (criterion?.requirement??i.id)+' — '+i.reason;
       });

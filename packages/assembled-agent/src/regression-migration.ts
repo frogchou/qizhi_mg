@@ -1,6 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { isDeepStrictEqual } from 'node:util';
 import { hash } from './files.js';
+import { checksPublicDelivery } from './business-contracts.js';
 import { Generated, object, type Example, type PreviousCandidate } from './types.js';
 
 const opts={additionalProperties:false} as const;
@@ -13,7 +14,7 @@ export const Eligibility=Type.Array(eligibility,{maxItems:32});
 const test=Generated.properties.cases.items;
 // Companion orders verify a finished delivery. Migration metadata is outside the business Action.
 const fileAssertion=Type.Object({...test.properties.expect.items.properties,
-  path:Type.String({maxLength:300,description:'文件交付 Action 的 JSON 指针，只能从 /kind、/output、/artifacts、/risks 取值。',pattern:'^/(?:kind|output|artifacts|risks)(?:/|$)'})},opts);
+  path:Type.String({maxLength:300,description:'文件交付 Action 的 JSON 指针，可从 /kind、/output、/delivery、/artifacts、/risks 取值。',pattern:'^/(?:kind|output|delivery|artifacts|risks)(?:/|$)'})},opts);
 const companion=Type.Object({...test.properties,required:Type.Literal(true),
   expect:Type.Array(fileAssertion,{minItems:1,maxItems:24})},opts);
 const mapping=Type.Object({index,reason:text(500),replacement:Type.Array(test.properties.expect.items,{minItems:1,maxItems:8})},opts);
@@ -41,28 +42,34 @@ export function location(source:string,quote:string) {
 }
 export function authorizeMigrations(targets:Eligible,previous:PreviousCandidate,baseline:Example[],confirmed:string) {
   if(!targets.length)return [];
-  const prior:unknown=JSON.parse(previous.cases),seen=new Set<string>();
+  const prior:unknown=JSON.parse(previous.cases),seen=new Set<string>(),authorized:Eligible=[];
   for(const t of targets) {
+    if(!t.modelProtocol&&!t.assertions.length) continue;
     const old=baseline.find(c=>c.name===t.caseName);
     if(!old||!Array.isArray(prior)||!prior.some(c=>isDeepStrictEqual(c,old))||seen.has(t.caseName))
       throw new Error('回归迁移只能针对所选原包中与受保护基线一致的必需用例。');
-    seen.add(t.caseName);
-    location(previous.source,t.sourceQuote);
     const indices=new Set<number>();
-    for(const issue of t.assertions){
+    const modelProtocol=t.modelProtocol&&old.replies.some(reply=>reply.kind==='model');
+    const assertions=t.assertions.filter(issue=>{
       const check=old.expect[issue.index];
       if(!check||indices.has(issue.index)) throw new Error('回归迁移的旧断言索引缺失或重复。');
       indices.add(issue.index);
+      // Runtime file references and export recipes are SDK contracts. Keep the entire assertion on the original order.
+      if(check.path==='/runtimeArtifacts'||check.path.startsWith('/runtimeArtifacts/'))return false;
       const value:unknown=JSON.parse(check.valueJson);
       const eligible=issue.kind==='wording'?typeof value==='string'&&/^\/(?:output\/|question$|message$|title$)/.test(check.path)
         :check.path.startsWith('/output/')&&typeof value!=='number';
       const field=check.path.split('/')[2];
       if(!eligible||issue.kind==='private_field'&&field&&confirmed.includes('"'+field+'"')||typeof value==='string'&&value.length>1&&confirmed.includes(value))
         throw new Error('保留已确认文字、实际制品、数值与调用契约的原断言，不能列为迁移项：'+check.path);
-    }
-    if(!t.modelProtocol&&!t.assertions.length) throw new Error('回归迁移需定位旧模型协议或具体断言。');
+      return true;
+    });
+    if(!modelProtocol&&!assertions.length)continue;
+    seen.add(t.caseName);
+    location(previous.source,t.sourceQuote);
+    authorized.push({...t,modelProtocol,assertions});
   }
-  return targets;
+  return authorized;
 }
 export function retainedChecks(cases:Example[],eligible:Eligible) {
   return cases.map(c=>{
@@ -77,7 +84,7 @@ export function obsoleteFields(baseline:Example[],eligible:Eligible) {
 function meaningful(a:Example['expect'][number]) {
   if(a.operator==='artifact') return true;
   const value:unknown=JSON.parse(a.valueJson);
-  return /^\/(?:output\/|artifacts\/\d+\/content$|question$|message$|prompt$|input\/|files\/\d+\/content$)/.test(a.path)
+  return (checksPublicDelivery(a.path)||/^\/(?:output\/|artifacts\/\d+\/content$|question$|message$|prompt$|input\/|files\/\d+\/content$)/.test(a.path))
     &&value!==null&&value!==''&&!(Array.isArray(value)&&!value.length);
 }
 export function sameWorkOrder(a:Example,b:Example){

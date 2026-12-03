@@ -17,6 +17,8 @@ import { TaskService } from './tasks/tasks.service.js';
 import { TaskLivenessService } from './tasks/task-liveness.service.js';
 import { DEFAULT_MAX_TASK_INPUT_FILE_BYTES } from './tasks/task-input.service.js';
 import { AssemblyService } from './assembly/assembly.service.js';
+import { transactionWorkUploadLimit } from './internal/transaction-work-files.controller.js';
+import { assemblyUploadLimit } from './assembly-platform/archive.js';
 
 async function main(): Promise<void> {
   const env = loadControlPlaneEnv(process.env);
@@ -24,6 +26,8 @@ async function main(): Promise<void> {
   await dataSource.initialize();
   await runMigrations(dataSource);
   const app = await NestFactory.create(AppModule.register({ dataSource, adminTokenHash: env.adminTokenHash, nodeManager: new HttpNodeManagerClient(env.nodeManagerUrl, env.nodeManagerInternalToken), taskRuntime: { ragflowBaseUrl: env.ragflowBaseUrl, ragflowApiKey: process.env.RAGFLOW_API_KEY ?? '', datasetIds: env.ragflowDatasetIds, workspaceRoot: process.env.MG_WORKSPACE_ROOT || '/home/middleground/data/workspaces', codexPlannerTimeoutMs: env.codexPlannerTimeoutMs, callbackBaseUrl: `http://127.0.0.1:${env.port}`, instanceRuntimeRoot: process.env.MG_INSTANCE_RUNTIME_ROOT || '/home/middleground/data/runtime/instances', agentPackageRoot: env.agentPackageRoot, taskInputMaxFileBytes: env.taskInputMaxFileBytes, taskInputMaxCount: env.taskInputMaxCount, taskInputMaxTotalBytes: env.taskInputMaxTotalBytes } }), new FastifyAdapter());
+  app.getHttpAdapter().getInstance().addHook('onRoute',transactionWorkUploadLimit);
+  app.getHttpAdapter().getInstance().addHook('onRoute',assemblyUploadLimit);
   await app.getHttpAdapter().getInstance().register(multipart, { limits: { files: 1, fileSize: env.taskInputMaxFileBytes ?? DEFAULT_MAX_TASK_INPUT_FILE_BYTES, fields: 4, parts: 5, fieldNameSize: 100, fieldSize: 4_096 } });
   const consoleRoot = join(process.cwd(), 'apps', 'console', 'dist');
   if (existsSync(consoleRoot)) {

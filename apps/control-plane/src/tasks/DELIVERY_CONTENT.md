@@ -4,7 +4,9 @@
 
 ## 数据约定
 
-智能体使用 `AgentResult.output.answer` 返回完整 Markdown 正文；`output.text` 是兼容的正文入口。`output.summary` 只用于简述，不覆盖非空正文。真实交付文件仍由协议 `artifacts` 声明路径和 SHA-256，可选 `output.deliveryArtifactPaths` 指明其中哪些文件直接交给用户。文件分析智能体同时返回正文和内容一致的 Markdown 报告。
+新智能体包用 `AgentResult.delivery` 列出交给用户审阅的内容。装配生成器将同一契约写进 SDK，业务程序从 `finish.delivery` 提交。一次可以交多段正文、多个文件以及操作结果。每个文件引用必须匹配本节点 `artifacts` 中的实际归档，其他工件归入辅助记录。文字按声明保留完整正文和格式。操作可以只交执行摘要，按需附业务回执编号。平台继续独立核验外部操作的执行证据。[字段定义](../../../../packages/agent-protocol/README.md#user-facing-delivery-content)
+
+读取既有工单时，中台继续识别 `output.answer`、`output.text`、`output.deliveryArtifactPaths` 和旧版审阅结论。
 
 `GET /v1/tasks/:id` 的 `delivery` 字段为权威展示模型：
 

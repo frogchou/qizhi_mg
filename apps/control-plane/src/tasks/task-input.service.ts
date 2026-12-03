@@ -166,7 +166,7 @@ export class TaskInputService {
           const totalBytes = uploads.reduce((sum, upload) => sum + Number(upload.sizeBytes), 0);
           if (totalBytes > this.maxTotalBytes) throw new BadRequestException(`附件总量超过任务限制（${this.maxTotalBytes} 字节）。`);
           const [existing] = await manager.query<Array<{count:string;bytes:string}>>(
-            "SELECT count(*) AS count,coalesce(sum(size_bytes),0) AS bytes FROM task_inputs WHERE task_id=$1 AND NOT(source_type='agent_artifact' AND provenance ? 'artifactId')",[taskId]);
+            "SELECT count(*) AS count,coalesce(sum(size_bytes),0) AS bytes FROM task_inputs WHERE task_id=$1 AND NOT(provenance ? 'resultPath') AND NOT(source_type='agent_artifact' AND provenance ? 'artifactId')",[taskId]);
           if (Number(existing.count)+uploads.length>this.maxInputCount || Number(existing.bytes)+totalBytes>this.maxTotalBytes)
             throw new BadRequestException('本次新增资料超过工单附件数量或总字节限制。');
           // Lock rows in database order, but bind files in the order chosen by the operator.
@@ -181,7 +181,7 @@ export class TaskInputService {
             const id = randomUUID();
             const storageName = storedFileName(upload.originalFilename);
             const workspaceRelativePath = join('inputs', id, 'original', storageName);
-            const destination = await this.workspaces.resolveTaskPath(taskId, workspaceRelativePath);
+            const destination = await this.workspaces.resolveTaskPath(taskId, workspaceRelativePath, manager);
             await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
             createdDirectories.push(dirname(dirname(destination)));
             await copyFile(source, destination);
@@ -195,7 +195,7 @@ export class TaskInputService {
             });
           }
           for (const copy of copies) {
-            const workspaceRelativePath = relative(this.workspaces.taskRoot(taskId), copy.destination);
+            const workspaceRelativePath = relative(await this.workspaces.resolveTaskRoot(taskId, manager), copy.destination);
             await manager.query(
               `INSERT INTO task_inputs (id, task_id, source_type, display_name, original_filename, media_type, size_bytes, sha256, workspace_relative_path, source_ref, provenance)
                VALUES ($1,$2,$11,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb)`,

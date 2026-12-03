@@ -1,0 +1,36 @@
+import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, Inject, Param, Post, UseGuards } from '@nestjs/common';
+import { checkedConfig } from '../../../../packages/assembled-agent/src/package.js';
+import { AssemblyService } from '../assembly/assembly.service.js';
+import { AssemblyResourcesService } from '../assembly/resources.service.js';
+import { integrationContract } from './contract.js';
+import { AssemblyPlatformAuthGuard } from './platform-auth.guard.js';
+import { PlatformReleases } from './releases.js';
+
+@Controller('/v1/assembly-platform')
+@UseGuards(AssemblyPlatformAuthGuard)
+export class AssemblyPlatformController {
+  constructor(@Inject(PlatformReleases) private readonly releases:PlatformReleases,
+    @Inject(AssemblyService) private readonly assemblies:AssemblyService,
+    @Inject(AssemblyResourcesService) private readonly resources:AssemblyResourcesService) {}
+
+  @Get('contract') async contract() {return integrationContract(await this.assemblies.options(true));}
+
+  @Post('resource-lock') @HttpCode(200)
+  lock(@Body() body:unknown) {
+    let config:ReturnType<typeof checkedConfig>;
+    try {config=checkedConfig(body);} catch (error) {throw new BadRequestException((error as Error).message);}
+    return this.resources.lock(config);
+  }
+
+  @Post('releases')
+  install(@Body() body:unknown) {
+    if (process.env.MG_ASSEMBLY_PLATFORM_ROLE !== 'production') throw new ForbiddenException('发布登记仅在生产实例提供。');
+    return this.releases.install(body);
+  }
+
+  @Get('releases/:agentId/:version')
+  status(@Param('agentId') agentId:string,@Param('version') version:string) {
+    if (process.env.MG_ASSEMBLY_PLATFORM_ROLE !== 'production') throw new ForbiddenException('发布状态由生产实例提供。');
+    return this.releases.status(agentId,version);
+  }
+}

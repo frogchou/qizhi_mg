@@ -17,7 +17,7 @@ Codex 调用没有隐式的总时限：只有调用方明确传入 `timeoutMs` �
 
 调用方为每次获准的图片请求分配一个私有目录，重试和服务重启后继续使用原目录和原提示词。`runNativeImage` 在提交 `turn/start` 前独占写入请求摘要与会话号。Codex 确认轮次后补记轮次号。成功时另存校验后的 PNG 和含文件摘要、字节数、会话号、轮次号、工具项目号的回执。重试会核对回执并复用图片。已有提交记录但缺少有效完成回执时，适配层返回 `NativeImageSessionError`，其 `retrySafe` 为 `false`。调用方可据原会话和轮次核查状态。提交前的可用性故障允许在原目录重试。
 
-每次生成在独立的工作目录中以只读权限启动临时会话，并显式选中系统技能。会话关闭 shell、网页搜索、插件、应用、钩子和继承的 MCP 服务。只有本轮 `imageGeneration` 项目完成、报告保存路径并收到本轮成功终态后，适配层才读取原图。允许的位置为本次工作目录，或 `CODEX_HOME/generated_images/<本次会话号>/` 下的直接子文件。文件须通过路径、普通单链接文件、新鲜度和 PNG 解码检查。原图上限为 12 MiB、800 万像素、32 MiB 解压扫描线，支持非隔行 PNG。
+每次生成在独立的工作目录中以只读权限启动临时会话，并显式选中系统技能。会话关闭 shell、网页搜索、插件、应用、钩子和继承的 MCP 服务。只有本轮 `imageGeneration` 项目完成、报告保存路径并收到本轮成功终态后，适配层才读取原图。允许的位置为本次工作目录，或 `CODEX_HOME/generated_images/<本次会话号>/` 下的直接子文件。文件须通过路径、普通单链接文件、新鲜度和单帧非隔行 PNG 解码检查。原图上限为 12 MiB。节点图像预算默认支持 16,777,216 像素和 80 MiB 解压扫描线。解析器在分配像素缓冲区前检查预算，并校验完整的压缩数据和扫描线。[节点图像配置](../../docs/runbooks/assembled-native-image.md)
 
 调用方用 `AbortSignal` 取消任务，并负责定时心跳。`onEvent` 提供阶段和关联编号。适配层为启动协议应答设置 30 秒上限，等待作图时由调用方管理生命周期。退出时关闭会话进程并清理临时工作目录。
 
@@ -35,11 +35,15 @@ Codex 调用没有隐式的总时限：只有调用方明确传入 `timeoutMs` �
 
 ### Linux 节点
 
-219 使用 Codex CLI 0.167.0 自带的 bubblewrap。任务的 app-server 在独立用户、进程和挂载命名空间中运行。里面有本次工作目录、临时 Codex home、系统命令、运行库、字体和证书。管理员一侧用本机登录向 app-server 的内存登录接口传递短期账号凭证。原账号文件和刷新凭证保留在宿主。工单子进程使用 `middleground-task` 权限方案，只读任务资料、系统技能和本次生成的原图，可写任务工作目录和临时目录。每次启动用真实的 `command/exec` 检查零进程能力、禁止提权、宿主目录和其他进程的不可见性、输入只读、产物可写及命令网络限制。探测或执行遇到不支持的内核、CLI、Python 环境或登录时返回具体阶段的原因。[Codex 权限配置](https://developers.openai.com/blog/securing-persistent-agents-like-openclaw-at-openai) · [内存登录与续期协议](https://learn.chatgpt.com/docs/app-server)
+219 使用 Codex CLI 0.167.0 自带的 bubblewrap。任务的 app-server 在独立用户、进程和挂载命名空间中运行。里面有本次工作目录、临时 Codex home、系统命令、运行库、字体和证书。管理员一侧用本机登录向 app-server 的内存登录接口传递短期账号凭证。原账号文件和刷新凭证保留在宿主。工单子进程可以读取已绑定的资料和技能，并写入本次工作目录。每次启动用真实的 `command/exec` 检查进程与文件隔离和所选网络模式。探测或执行遇到不支持的内核、CLI、Python 环境或登录时返回具体阶段的原因。[Codex 权限配置](https://developers.openai.com/blog/securing-persistent-agents-like-openclaw-at-openai) · [内存登录与续期协议](https://learn.chatgpt.com/docs/app-server)
 
 | 可信节点配置 | 行为 |
 | --- | --- |
-| `MG_NATIVE_WEB_SEARCH` | 默认 `cached`，使用提供方的缓存索引。选择 `live` 请求实时搜索，选择 `disabled` 关闭网页搜索。提供方、账号及所选模型决定实际可用性。命令的直接网络访问受限，企业内网操作经工单授权的工具办理。 |
+| `MG_NATIVE_WEB_SEARCH` | 默认 `live` 请求实时搜索。`cached` 使用提供方的缓存索引，`disabled` 关闭托管网页搜索。 |
+| `MG_NATIVE_NETWORK_MODE` | `proxy`（默认）通过工单代理访问公开站点。`host` 使用节点已有的网络地址、出口和获准的内网范围。`direct` 支持命名空间及原有直连配置。 |
+| `MG_NATIVE_NETWORK_NAMESPACE` | 直连模式下使用管理员预先配置的 Linux 网络命名空间。设置名称并将两个地址清单留空时，工单的可达范围由该网络的路由和防火墙决定。DNS 优先采用 `/etc/netns/<名称>/resolv.conf` 普通文件，缺省时沿用节点的解析器。 |
+| `MG_NATIVE_ALLOWED_DESTINATIONS` | 直连模式的目标清单，用逗号分隔 IPv4、IPv6 主机地址和 CIDR。可在命名网络或共享宿主网络单独使用。填写后，仅放行命中的 IPv4、IPv6 目标，须包含工作所需的 DNS 和公网服务地址。共享宿主上的本机及保留地址仍受保护。 |
+| `MG_NATIVE_LAN_HOSTS` | 本机网络可在公网之外访问的 RFC 1918 IPv4 或 IPv6 ULA 地址、网段。在 `host` 模式，目标清单留空时沿用此范围；填写后进一步收窄。在 `direct` 模式，非空值与命名空间、目标清单互斥。[节点配置与探测](../../docs/runbooks/assembled-native-runtime.md) |
 | `MG_NATIVE_CODEX_VENDOR` | 可选，指向含 `bin/codex`、`bin/codex-code-mode-host` 和 `codex-resources/bwrap` 的安装目录。219 可从已安装的 npm CLI 自动发现。 |
 | `MG_NATIVE_CODEX_MODEL` | 可选的已授权模型名。未设置时由当前账号、节点 Codex 和提供方选择。 |
 | `CODEX_HOME` | 宿主侧已登录 Codex 的文件凭据目录，默认使用服务账号的 `.codex`。任务工作进程的 Codex home 由宿主另行分配。 |

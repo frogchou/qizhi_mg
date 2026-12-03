@@ -8,6 +8,7 @@ import type { TaskActivityInput } from '../observability/task-activity.service.j
 import { TaskInteractionService } from './task-interaction.service.js';
 import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
 import { assessDelivery, type Criterion, type DeliveryNode } from './delivery-acceptance.js';
+import { imageBudgetEnvironmentKeys } from '../../../../packages/codex-runtime/src/image-limits.js';
 import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
@@ -16,6 +17,11 @@ import { assemblyScopes, nativeScope, runtimeNativeScope } from '../assembly/sco
 import { nativeImageEnabled, nativeRuntimeEnabled } from '../assembly/native-skills.js';
 import { intersectDatasets, trialAgent } from '../assembly/rules.js';
 import { assemblyEvidence } from '../assembly/trial-evidence.js';
+import { atomicWrite } from '../../../../packages/assembled-agent/src/files.js';
+import type { transactionBrief } from '../planning/transaction-inputs.js';
+import { copyTransactionFile } from '../transactions/files.js';
+import { isAssemblyTrialSql, workOrderKindSql, type WorkOrderContext } from './work-order-context.js';
+import { transactionWorkPath } from '../../../../packages/agent-protocol/src/transaction-work-files.js';
 
 export type NodeManagerLauncher = {
   startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
@@ -31,9 +37,15 @@ export type SchedulerConfig = {
 };
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
+const nativeNetworkDefaults = {
+  MG_NATIVE_NETWORK_MODE: 'proxy',
+  MG_NATIVE_NETWORK_NAMESPACE: '',
+  MG_NATIVE_ALLOWED_DESTINATIONS: '',
+  MG_NATIVE_LAN_HOSTS: '',
+};
 
-type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string> };
-type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string> } };
+type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
+type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string>; transaction?:ReturnType<typeof transactionBrief> } };
 type NodeRow = {
   parentId:string|null; definition?:AgentNode; callFiles?:TaskEnvelope['artifactInputs'];
   id: string; nodeKey: string; state: string; input: Record<string, unknown>; output: Record<string, unknown> | null;
@@ -41,7 +53,7 @@ type NodeRow = {
 };
 type AgentNode = Extract<CompiledTaskPlan['nodes'][number], { type: 'agent_call' }>;
 type HumanInteractionNode = Extract<CompiledTaskPlan['nodes'][number], { type: 'human_interaction' }>;
-type BoundTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; workspaceRelativePath: string };
+type BoundTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; workspaceRelativePath: string; resultPath?:string };
 type MaterializedNodeInput = { input: Record<string, unknown>; taskInputs: NonNullable<TaskEnvelope['taskInputs']>; artifactInputs: NonNullable<TaskEnvelope['artifactInputs']> };
 
 /**
@@ -121,10 +133,6 @@ export class TaskSchedulerService {
     }
 
     const topLevel = nodes.filter(n=>!n.parentId);
-    if (await this.processQualityDecision(task, topLevel)) {
-      await this.advance(taskId);
-      return;
-    }
     const failed = topLevel.filter(n=>n.state==='failed');
     if (failed.length && topLevel.every(n=>['completed','failed'].includes(n.state)) &&
         failed.every(n=>n.capability==='research.web' || n.nodeKey.startsWith('supplement-')) && topLevel.some(n=>n.output)) {
@@ -198,25 +206,15 @@ export class TaskSchedulerService {
     signal.throwIfAborted();
     const trial=await assemblyEvidence(this.dataSource,this.workspaces,task.id,material);
     if(trial) executionProofs.push(...trial.proofs);
-    const reviewGoal=trial?.criteria.length?task.goal+'\n候选工作说明的验收条件：\n'+trial.criteria.join('\n'):task.goal;
-    const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,reviewGoal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
+    const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,task.goal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
       if (signal.aborted) return;
       const action = stage === 'criteria' ? '提取验收标准' : '核对交付证据';
       const seconds = Math.floor(status.elapsedMs / 1_000);
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical,task.goal);
-    if(trial?.failed.length) {
-      assessment.review=true;
-      assessment.reportedGaps.push(...trial.failed.map(name=>'候选必需固定用例失败：'+name));
-    }
-    if(trial?.nativeGaps.length) {
-      assessment.review=true;
-      assessment.reportedGaps.push(...trial.nativeGaps);
-    }
-    const unresolved=criteria.some(c=>c.priority==='required' && assessment.items.find(i=>i.id===c.id)?.status!=='met');
-    const state=assessment.review || unresolved || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
+    },executionProofs,trial?.reviewImages,trial?.physical);
+    const state=assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
     const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
     signal.throwIfAborted();
     const saved=await this.dataSource.transaction(async manager=>{
@@ -325,6 +323,19 @@ export class TaskSchedulerService {
       const version=trial?{status:'ready',features:['verified_files','capability_calls']}:storedVersion;
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey,scopes.some(s=>s.current));
+      const kind=task.workOrderKind??(trial?'assembly_trial':'standalone');
+      const workOrderContext:WorkOrderContext={kind,guidePath:'input/work-order-context.json',workNotes:true};
+      if(kind==='transaction' && task.transactionId){
+        workOrderContext.transactionId=task.transactionId;
+        if(plan.plan.transaction && plan.plan.transaction.id!==task.transactionId)throw new Error('事务计划与工单归属不符。');
+        workOrderContext.transactionName=plan.plan.transaction?.name;
+      }
+      if (kind==='transaction' && plan.plan.transaction) {
+        const brief = JSON.stringify(plan.plan.transaction, null, 2);
+        const path = await atomicWrite(node.workspacePath,'input','transaction-memory.json',brief);
+        workOrderContext.memoryPath=path;
+        if(scopes.some(s => s.current && s.config.useRuntimeNative))materialized.artifactInputs.push({target:'transactionMemory',path,sha256:createHash('sha256').update(brief).digest('hex')});
+      }
       const input = materialized.input;
       const instanceId = randomUUID();
       const leaseToken = `${randomUUID()}${randomUUID()}`;
@@ -333,26 +344,36 @@ export class TaskSchedulerService {
       const deadlineAt = new Date(Date.now() + this.leaseSeconds * 1_000).toISOString();
       const resume = await this.interactions?.resumeContextForNode({ taskId: task.id, taskNodeId: node.id });
       const supportsCalls = version?.features?.includes('capability_calls')===true;
+      const assembled = scopes.some(scope => scope.current);
+      const supportsWorkFiles = assembled || version?.features?.includes('transaction_work_files') === true;
+      const supportsWorkOrderContext = supportsWorkFiles || version?.features?.includes('work_order_context') === true;
+      if(supportsWorkFiles && kind==='transaction' && task.transactionId){
+        workOrderContext.workFiles={path:transactionWorkPath,access:'read-write'};
+      }
+      // Third-party providers may validate the original closed workOrderContext schema.
+      const guideContext = kind==='transaction' && task.isAssemblyTrial ? {...workOrderContext,isAssemblyTrial:true} : workOrderContext;
       const capabilityResume = supportsCalls ? await capabilityResumeForNode(this.dataSource,this.workspaces,task.id,node.id,node.workspacePath) : undefined;
       const allowedDelegation=task.grants.filter(name=>scopes.every(s=>s.config.capabilities.includes(name)));
       const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null) : undefined;
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
+        ...(supportsWorkOrderContext ? { workOrderContext: assembled ? guideContext : workOrderContext } : {}),
         input, ...(scopes.some(s=>s.current&&s.config.useRuntimeNative)?{originalGoal:task.goal}:{}),
         ...(materialized.taskInputs.length ? { taskInputs: materialized.taskInputs } : {}), callback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/events` },
         resultCallback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/result` }, deadlineAt,
         ...(materialized.artifactInputs.length && version?.features?.includes('verified_files') ? {artifactInputs:materialized.artifactInputs} : {}),
         ...(resume && !capabilityResume ? { resume } : {}), ...(delegation ? {delegation} : {}), ...(capabilityResume ? {capabilityResume}:{}),
       };
-      const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope,task.revisionNumber);
+      const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope, task.revisionNumber, guideContext);
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const datasetScope=scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
       if(scopes.length&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
       const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
         nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()));
       attemptId = randomUUID();
-      await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state) VALUES ($1,$2,$3,$4,$5,$6,'leased')`, [attemptId, node.id, instanceId, attemptNumber, leaseToken, deadlineAt]);
+      await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state, transaction_work_files)
+        VALUES ($1,$2,$3,$4,$5,$6,'leased',$7)`, [attemptId,node.id,instanceId,attemptNumber,leaseToken,deadlineAt,!!workOrderContext.workFiles]);
       await this.dataSource.query(`UPDATE task_nodes SET state='running', input=$2::jsonb, updated_at=now() WHERE id=$1`, [node.id, JSON.stringify(input)]);
       const [, active] = await this.dataSource.query(`UPDATE tasks SET state=CASE WHEN state='awaiting_user_input' THEN state ELSE 'running' END, updated_at=now() WHERE id=$1 AND state IN ('running','planned','awaiting_user_input')`, [task.id]);
       if (!active) {
@@ -362,7 +383,7 @@ export class TaskSchedulerService {
       if (materialized.taskInputs.length > 0) {
         await Promise.all(materialized.taskInputs.map((material) => this.dataSource.query(
           `INSERT INTO task_input_audits (task_id, task_input_id, action, actor_subject, detail) VALUES ($1,$2,'bound_to_node','control_plane',$3::jsonb)`,
-          [task.id, material.id, JSON.stringify({ nodeKey: node.nodeKey, capability: node.capability, relativePath: material.path, sha256: material.sha256 })],
+          [task.id, material.id, JSON.stringify({ taskNodeId:node.id, nodeKey: node.nodeKey, capability: node.capability, relativePath: material.path, sha256: material.sha256 })],
         )));
         await this.sessions.append(task.id, { kind: 'task_inputs_bound', message: `已向节点 ${node.nodeKey} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputIds: materialized.taskInputs.map((item) => item.id) } });
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
@@ -444,7 +465,7 @@ export class TaskSchedulerService {
     }
     for (const binding of bindings) {
       const rows = await this.dataSource.query<BoundTaskInput[]>(`
-        SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256, workspace_relative_path AS "workspaceRelativePath"
+        SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256, workspace_relative_path AS "workspaceRelativePath",provenance->>'resultPath' AS "resultPath"
         FROM task_inputs WHERE task_id=$1 AND id=$2
       `, [task.id, binding.inputId]);
       const material = rows[0];
@@ -452,9 +473,15 @@ export class TaskSchedulerService {
       const sourcePath = await this.workspaces.resolveTaskPath(task.id, material.workspaceRelativePath);
       const inputDirectory = join(node.workspacePath, 'input', 'task-inputs');
       await mkdir(inputDirectory, { recursive: true });
-      const destination = join(inputDirectory, `${safeFile(material.id)}-${safeFile(basename(sourcePath))}`);
-      await copyFile(sourcePath, destination);
-      if(assembled||material.sourceType==='agent_artifact') {
+      const destination = material.resultPath ? join(inputDirectory, 'transaction', material.resultPath)
+        : join(inputDirectory, `${safeFile(material.id)}-${safeFile(basename(sourcePath))}`);
+      if (material.resultPath) {
+        await copyTransactionFile(task.workspacePath,material.workspaceRelativePath,node.workspacePath,relative(node.workspacePath,destination),
+          {sizeBytes:Number(material.sizeBytes),sha256:material.sha256});
+      } else {
+        await copyFile(sourcePath, destination);
+      }
+      if(!material.resultPath && (assembled||material.sourceType==='agent_artifact')) {
         const bytes=await readFile(destination);
         if(bytes.length!==Number(material.sizeBytes)||createHash('sha256').update(bytes).digest('hex')!==material.sha256)
           throw new Error('归档资料校验失败，无法授予该节点。');
@@ -474,13 +501,6 @@ export class TaskSchedulerService {
     return { input, taskInputs: [...taskInputs.values()], artifactInputs };
   }
 
-  private async processQualityDecision(task: TaskRow, nodes: NodeRow[]): Promise<boolean> {
-    const quality = nodes.find((node) => node.capability === 'quality.define_and_verify' && node.state === 'completed' && qualityFailed(node.output));
-    if (!quality) return false;
-    await this.finishTask(task, 'awaiting_review', '质量验收未通过，已保留当前交付与质检意见，等待管理员确认当前交付或发起返工。');
-    return true;
-  }
-
   private async finishTask(task: TaskRow, state: 'accepted' | 'failed' | 'awaiting_review', message: string): Promise<void> {
     const [, changed] = await this.dataSource.query(`UPDATE tasks SET state=$2, updated_at=now() WHERE id=$1 AND state IN ('planned','running','awaiting_user_input')`, [task.id, state]);
     if (!changed) return;
@@ -492,6 +512,7 @@ export class TaskSchedulerService {
   private async loadTask(taskId: string): Promise<TaskRow> {
     const rows = await this.dataSource.query<TaskRow[]>(`SELECT id, coalesce(effective_goal,goal) AS goal, revision_number AS "revisionNumber",
       delegated_capabilities AS grants,authorized_capabilities AS authorized,authorized_dataset_ids AS "datasetIds",capability_versions AS pins,
+      transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
       CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
     if (!rows[0]) throw new Error('Task not found.');
     return rows[0];
@@ -517,11 +538,19 @@ export class TaskSchedulerService {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
     const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
+    for(const key of imageBudgetEnvironmentKeys)delete values[key];
     delete values.MG_ASSEMBLY_NATIVE_SKILLS;
     delete values.MG_ASSEMBLY_RUNTIME_NATIVE;
+    for (const key of Object.keys(nativeNetworkDefaults)) delete values[key];
     if(useRuntimeNative!==undefined) {
       values.MG_ASSEMBLY_RUNTIME_NATIVE=useRuntimeNative?'1':'0';
       for(const key of ['MG_NATIVE_WEB_SEARCH','MG_NATIVE_CODEX_VENDOR','MG_NATIVE_CODEX_MODEL','CODEX_HOME']) if(process.env[key]) values[key]=process.env[key]!;
+    }
+    if (useRuntimeNative) {
+      // Native capability probes and scheduled agents must use the same node policy.
+      for (const [key, fallback] of Object.entries(nativeNetworkDefaults)) {
+        values[key] = process.env[key] ?? fallback;
+      }
     }
     if(nativeSkills!==undefined) {
       values.MG_ASSEMBLY_NATIVE_SKILLS=JSON.stringify(nativeSkills);
@@ -545,7 +574,6 @@ function endReached(plan: CompiledTaskPlan, nodes: NodeRow[]): boolean {
 }
 function dependencyCompleted(dependency: string, byKey: Map<string, NodeRow>): boolean { return byKey.get(dependency)?.state === 'completed'; }
 function requiredNodeId(interaction: { taskNodeId?: string }): string { if (!interaction.taskNodeId) throw new Error('Plan interaction has no runtime node.'); return interaction.taskNodeId; }
-function qualityFailed(output: Record<string, unknown> | null): boolean { return output?.status === 'succeeded' && object(output.output).passed === false; }
 function json(value: unknown): unknown { return typeof value === 'string' ? JSON.parse(value) : value; }
 function object(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function array(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }

@@ -30,7 +30,7 @@ type ReadyVersionRow = {
  */
 @Injectable()
 export class CapabilityCatalogService {
-  public constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly dataSource: DataSource) {}
+  public constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly dataSource: Pick<DataSource,'query'>) {}
 
   public async listReady(versionIds?:string[]): Promise<ReadyCapability[]> {
     const rows = await this.dataSource.query<ReadyVersionRow[]>(`

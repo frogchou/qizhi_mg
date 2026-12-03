@@ -20,7 +20,7 @@
 | `assembly_drafts.config.nativeSkills` | 版本声明的运行时依赖，可由助手根据委托推断或由用户编辑。旧记录省略时按空集处理。 |
 | `assembly_candidates.config.nativeSkills` | 候选生成时锁定的声明。试跑由 `assembly_runs.candidate_id` 绑定候选，正式工单按 `assembly_releases` 绑定版本。 |
 | `task_nodes.output.output.assemblyVerification.runtimeArtifacts[]` | 宿主填入原生能力标识、作用域文件引用、threadId、turnId、itemId、提示摘要、底图和成品的相对路径与 SHA-256，以及可选的尺寸和楷体排版配方。 |
-| `task_nodes.output.output.assemblyVerification.preDeliveryReview` | 智能体交付前查看最终 PNG 的结果。`files` 绑定成品相对路径和 SHA-256，`items` 保存每条封存标准的编号、状态、所见依据。`reviewed`、`needs_review`、`unavailable` 分别表示自审完成、存在缺项和未取得完整自审；中台另行验收。 |
+| `task_nodes.output.output.assemblyVerification.preDeliveryReview` | 旧版工单保存的成品自审记录。新工单由运行时自主检查交付。`files` 绑定成品相对路径和 SHA-256，`items` 保存每条封存标准的编号、状态、所见依据。`reviewed`、`needs_review`、`unavailable` 分别表示自审完成、存在缺项和未取得完整自审；中台另行验收。 |
 | `task_artifacts.task_node_id / original_path / sha256 / media_type` | 归档登记。验收将本次节点的路径、PNG 类型和摘要与宿主回执匹配，下载按任务与产物双标识鉴权。 |
 | `task_acceptance_rounds.assessment` | 每轮业务验收的逐项判断、可引用的图像工具证据和缺项。固定回归通过次数存储在对应试跑的断言记录中。 |
 
@@ -36,12 +36,23 @@
 | `assembly_operations` | `id` 为作业编号，`draft_id/revision` 指明发起时的草稿。`kind` 为 suggest、generate、trial。`request_key` 与草稿及类型联合唯一，`fingerprint` 检出同一编号的不同内容，`snapshot` 为执行所用冻结输入。对话作业的 `generateWhenReady` 表示本轮可以自动生成，子作业的 `assistantTurnId` 关联发起它的对话作业。`state/message` 和两个时间字段支持重启扫描与实时状态查询。 |
 | `assembly_candidates` | `id` 为生成作业编号，`draft_id/revision/config` 记录设计来源，`package_path/package_digest` 引用不可变包，`resource_lock` 保存精确资源版本与摘要，`build_environment` 固定镜像、SDK 和编译器标识。`trial_concerns`（0015，JSON 数组，默认 `[]`）从校验摘要后的封存清单读取，每项含源码行 `line`、需实测的现象 `reason` 和试测方法 `verification`。旧记录默认空，`created_at` 为封存时间。 |
 | `assembly_runs` | `id` 为试跑编号，`candidate_id/package_digest` 是被测快照，`task_id` 唯一引用执行工单。`request_key/fingerprint` 保护样例的重复提交，`assertions` 保存必需标记、期望比较结果和说明，`accepted/feedback` 保存装配者决定，`created_at` 为受理时间。 |
-| `assembly_releases` | `agent_id/version` 联合主键，`candidate_id` 唯一，`run_id` 指向对应的已认可试跑。`package_digest/package_path` 固定发布内容及唯一目录，`state` 区分登记中和已登记，`request_key/created_at` 记录提交。正式审批状态以 `agent_versions.status` 为准。 |
+| `assembly_releases` | `agent_id/version` 联合主键，`candidate_id` 唯一。本地发布的 `run_id` 指向已认可的试跑。跨环境发布的 `external_trial_receipt` 保存测试中台签发并经生产中台验签的回执。两种来源由数据库约束保证各占其一。`package_digest/package_path` 固定发布内容及唯一目录，`state` 区分登记中和已登记，`request_key/created_at` 记录提交。正式审批状态以 `agent_versions.status` 为准。 |
 | `assembly_resource_versions` | `kind/id/version` 联合主键。`label/description` 用于选材，`digest` 固定内容或工具绑定，`state` 为 active、unlisted、disabled。`definition` 保存类型相关内容及服务端适配信息，`created_at` 为登记时间。 |
 | `assembly_tool_receipts` | `task_id/caller_id/request_key` 联合主键，`fingerprint` 区分调用输入，`status` 记录执行状态，`receipt` 保存 real、simulated 或 unverified 等返回信息，`created_at` 记录调用时间。写入效果不确定时保留记录供人工核对。 |
 | `tasks.authorized_mcp_tools` | 工单显式授权的精确工具版本数组，既有记录及省略字段的工单默认为空。对外写入需要同时命中该数组和版本资源锁。 |
 
 字段级接口与执行步骤见[装配模块说明](../assembly/README.md)。
+
+## 装配草稿工作区（迁移 0016）
+
+| 存储位置 | 字段 | 说明 |
+|---|---|---|
+| `assembly_drafts` | `workspace_inputs` | 非空 JSON 数组，初始为 `[]`。每项保存 `path`（草稿内相对路径）、`sha256`（不可变文件副本的内容摘要）和 `bytes`（UTF-8 字节数）。修改资料会增加草稿 `revision`。 |
+| `assembly_drafts` | `workspace_candidate_id` | 可空 text 外键，指向该草稿当前采用的 `assembly_candidates.id`。升级草稿首次生成前从指定的 `base_release` 还原。迁移时为已有草稿设置最近一次生成的候选。 |
+| `assembly_drafts` | `workspace_edit_request` | 待落实的业务修改。保存已采纳的对话要求或手工业务字段变更，补选资源时继续保留。当前候选更新后清空。提问与答复保存在对话历史中。 |
+| `assembly_operations.snapshot` | `workspace` | 新装配作业在入队时保存 `inputs`、`candidateId` 和 `packageDigest`。重启及异步运行使用这份选择。每个候选由同编号的生成作业追溯其输入；升级已发布版本时从该次作业复制资料。 |
+
+更新当前候选时锁定草稿行，同时校验开始生成时的修订号和源码基线。未取得当前指针的并发候选仍可独立查看和测试。工作区文件字节和只读展示用的源码副本保存在装配目录，表中保存其选择和校验依据。
 
 ## 根据测试反馈优化（迁移 0014）
 

@@ -1,5 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type { DataSource } from 'typeorm';
+import { declaredTrialArtifact, retryableTrialRevision } from '../assembly/trial-plan.js';
 import { TASK_INPUT_OWNER, type TaskInputService } from './task-input.service.js';
 import type { TaskOrchestrationService } from './task-orchestration.service.js';
 import type { TaskArtifactService } from './task-artifact.service.js';
@@ -12,20 +14,25 @@ export type RevisionReceipt = {taskId:string; state:'planning'; decision:Revisio
 const invalid = (message: string) => new BadRequestException({code:'invalid_revision',message});
 const stale = () => new ConflictException({code:'stale_review',message:'该工单或验收轮次已变化，请刷新后再提交。'});
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function revisionKey(key:string|undefined):string {
+  if (!key || !/^[A-Za-z0-9._-]{1,160}$/.test(key)) throw invalid('请提供有效的 Idempotency-Key。');
+  return key;
+}
 
 export async function requestRevision(taskId: string, body: RevisionRequest, key: string|undefined,
   inputs: TaskInputService, orchestration: TaskOrchestrationService, archive:TaskArtifactService): Promise<RevisionReceipt> {
-  if (!key || !/^[A-Za-z0-9._-]{1,160}$/.test(key)) throw invalid('请提供有效的 Idempotency-Key。');
+  revisionKey(key);
   if (body.message !== undefined && (typeof body.message!=='string'||body.message.length>4000||body.message.includes('\0'))) throw invalid('反馈文字限 4000 字。');
   if (body.reviewId!=null && (typeof body.reviewId!=='string'||!uuid.test(body.reviewId))) throw invalid('验收轮次标识无效。');
   const message = typeof body.message==='string' ? body.message.trim() : '';
   const reviewId = typeof body.reviewId==='string' ? body.reviewId.toLowerCase() : null;
   const ids = body.inputIds===undefined ? [] : body.inputIds;
   if (!Array.isArray(ids)||ids.some(id=>typeof id!=='string'||!uuid.test(id))||new Set(ids).size!==ids.length) throw invalid('附件列表必须为不同的暂存上传标识。');
+  // Historical request keys compare the set of uploads; materialize their contents in submission order.
   const uploadIds: string[] = [...ids].sort();
   if (body.decision==='amend' && !message && !uploadIds.length) throw invalid('补充需求至少需要文字说明或一份附件。');
 
-  const { receipt, enqueue } = await inputs.withFrozenUploads(taskId,uploadIds,TASK_INPUT_OWNER,async(manager,freeze)=>{
+  const { receipt, enqueue } = await inputs.withFrozenUploads(taskId,ids,TASK_INPUT_OWNER,async(manager,freeze)=>{
     const [task] = await manager.query(`SELECT id,state,goal,revision_number,effective_goal,planner_summary,current_plan_version
       FROM tasks WHERE id=$1 FOR UPDATE`,[taskId]);
     if (!task) throw new NotFoundException('未找到工单。');
@@ -53,6 +60,7 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
     const artifacts = await manager.query(`SELECT DISTINCT ON (a.task_node_id,a.original_path) a.id,a.file_name AS "fileName",a.sha256,a.revision,n.node_key AS node FROM task_artifacts a
       JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.task_id=$1 AND
       NOT EXISTS(SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) AND
+      (NOT EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=a.task_id) OR (${declaredTrialArtifact})) AND
       p.version=coalesce($2,(SELECT max(version) FROM task_plans WHERE task_id=$1))
       ORDER BY a.task_node_id,a.original_path,a.revision DESC,a.id`,[taskId,task.current_plan_version]);
     for(const artifact of artifacts) {
@@ -87,4 +95,31 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
   });
   if (enqueue) orchestration.enqueueRevision(taskId,receipt.revisionNumber);
   return receipt;
+}
+
+/** Replay the same committed work order revision after its planning phase failed. */
+export async function retryTrialRevision(taskId:string,body:Record<string,unknown>,key:string|undefined,db:DataSource,orchestration:TaskOrchestrationService) {
+  const requestKey=revisionKey(key);
+  if(typeof body.revisionId!=='string'||!uuid.test(body.revisionId)||Object.keys(body).some(k=>!['decision','revisionId'].includes(k)))
+    throw invalid('继续试跑需要指定已保存的修订编号。');
+  const revisionId=body.revisionId.toLowerCase();
+  const {revisionNumber,enqueue}=await db.transaction(async manager=>{
+    const [task]=await manager.query('SELECT state,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+    if(!task) throw new NotFoundException('未找到工单。');
+    const [prior]=await manager.query(`SELECT detail FROM task_activity_events WHERE task_id=$1 AND kind='trial_revision_retried' AND detail->>'requestKey'=$2`,[taskId,requestKey]);
+    if(prior) {
+      if(prior.detail.revisionId!==revisionId) throw new ConflictException({code:'idempotency_conflict',message:'同一请求标识已用于其他修订。'});
+      return {revisionNumber:Number(prior.detail.revisionNumber),enqueue:task.state==='planning'&&task.revision_number===prior.detail.revisionNumber};
+    }
+    const revision=await retryableTrialRevision(manager,taskId);
+    if(revision?.id!==revisionId) throw stale();
+    await manager.query("UPDATE tasks SET state='planning',updated_at=now() WHERE id=$1",[taskId]);
+    const detail={requestKey,revisionId,revisionNumber:revision.revisionNumber};
+    await manager.query(`INSERT INTO task_activity_events(task_id,kind,state,message,detail,source)
+      VALUES($1,'trial_revision_retried','planning','已继续本轮试跑，将按原封存候选和已提交的修改意见重新编排。',$2,'control_plane')`,[taskId,detail]);
+    await manager.query("INSERT INTO audit_events(actor,action,payload) VALUES('administrator','task.trial_revision_retried',$1)",[{taskId,...detail}]);
+    return {revisionNumber:revision.revisionNumber,enqueue:true};
+  });
+  if(enqueue) orchestration.enqueueRevision(taskId,revisionNumber);
+  return {taskId,decision:'retry_trial_revision',state:'planning',revisionId,revisionNumber};
 }

@@ -15,7 +15,7 @@ export class AdminAuthGuard implements CanActivate {
   }
 }
 
-function matchesHash(token: string, expectedHash: string): boolean {
+export function matchesHash(token: string, expectedHash: string): boolean {
   const actual = Buffer.from(createHash('sha256').update(token).digest('hex'), 'hex');
   const expected = Buffer.from(expectedHash, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);

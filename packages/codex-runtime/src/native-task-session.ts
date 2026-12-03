@@ -1,11 +1,17 @@
 import Ajv from 'ajv';
+import { TransactionWorkFileError } from '../../agent-protocol/src/transaction-work-files.js';
+import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
 import Ajv2019 from 'ajv/dist/2019.js';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { safeId, sha256 } from './native-image-store.js';
-import { type ServerReply, type TaskRpc } from './native-task-rpc.js';
-import { disabledFeatures, isolationCheck, launchTask, nativeWebSearch, permissionProfile, readTaskAccount,
+import { TaskRpcTimeout, type ServerReply, type TaskRpc } from './native-task-rpc.js';
+import { packageScriptTool, temporaryInputTool } from './native-package-scripts.js';
+import { transactionFileTools } from './native-transaction-files.js';
+import { checkoutTransactionWork, commitTransactionWork } from './transaction-work.js';
+import { disabledFeatures, isolationCheck, launchTask, nativeNetworkMode, nativeWebSearch, permissionProfile, readTaskAccount,
   refreshTaskAccount, taskCwd, taskHome } from './native-task-sandbox.js';
 import { bindTurn, claimSlot, collectOutputs, inTaskArea, replaySlot, requestDigest, saveResult, skillName, taskRoot, textLimit,
   type GeneratedImage } from './native-task-store.js';
@@ -17,9 +23,10 @@ export type { NativeTaskEvent, NativeTaskFile, NativeTaskInput, NativeTaskResult
 type Probe = {workspacePath:string; signal?:AbortSignal};
 type Emit = (event:NativeTaskEvent) => void;
 const namespace = 'middleground';
-const instructions = '根据本次用户目标自行选择可用的原生工具、Skill 和获准的企业工具。任务资料在 inputs/，需要交付的普通文件写入 outputs/，只需要文字时直接答复。需要外部企业操作时使用本工单提供的 middleground 工具。最终答复说明实际完成的工作及需要用户处理的事项。';
+const instructions = '根据本次用户目标自行选择可用的原生工具、Skill 和获准的企业工具。任务资料在 inputs/，需要交付的普通文件写入 outputs/，只需要文字时直接答复。需要外部企业操作时使用本工单提供的 middleground 工具。工单网络取决于节点策略，文件工作区由中台分配。工单答复不能切换沙盒、挂载宿主目录或改变网络策略。若包中沿用了这类环境要求，请使用当前授权能完成的步骤，报告实际阻塞和观测结果。最终答复说明实际完成的工作及需要用户处理的事项。';
 const operatorError = (e:unknown, submitted:boolean) => e instanceof NativeTaskError ? e :
-  new NativeTaskError(e instanceof TaskFault ? e.message : '无法核验或保存本次 Codex 原生任务。', !submitted);
+  e instanceof AssemblyPlatformLimitError ? e.wrap(new NativeTaskError(e.message,!submitted)) :
+  new NativeTaskError(e instanceof TaskFault||e instanceof ImageBudgetConfigurationError||e instanceof TransactionWorkFileError ? e.message : '无法核验或保存本次 Codex 原生任务。', !submitted);
 function ready<T>() {
   let resolve!: (v:T) => void, reject!: (e:Error) => void;
   const promise = new Promise<T>((done,failed) => { resolve=done; reject=failed; });
@@ -27,16 +34,36 @@ function ready<T>() {
   return {promise,resolve,reject};
 }
 
-async function connect(rpc:TaskRpc, input:Pick<NativeTaskInput,'skills'|'allowImage'>, search:string, emit:Emit) {
+/** A fresh session is safe only before the model has received the work order. */
+async function retryStartup<T>(run:()=>Promise<T>,safeToRetry:()=>boolean,signal?:AbortSignal,onRetry?:(attempt:number,method:string)=>void):Promise<T> {
+  let attempts=0;
+  for(;;){
+    try { return await run(); }
+    catch(error){
+      if(!(error instanceof TaskRpcTimeout)||!safeToRetry()||signal?.aborted)throw error;
+      if(attempts>=2)throw new TaskFault('Codex 初始化未完成，已自动重试 2 次（'+error.method+'）；本次工单尚未开始执行。');
+      attempts++;
+      onRetry?.(attempts,error.method);
+      try {await delay(attempts*250,undefined,{signal});} catch(e){checkSignal(signal);throw e;}
+      checkSignal(signal);
+    }
+  }
+}
+
+async function connect(rpc:TaskRpc, input:Pick<NativeTaskInput,'skills'|'allowImage'>, search:string, networkMode:ReturnType<typeof nativeNetworkMode>, emit:Emit) {
   const init = await rpc.initialize();
   if (init.codexHome !== taskHome || init.platformOs !== 'linux') throw new TaskFault('Codex 未确认独立的 Linux 任务环境。');
   const config = wire((await rpc.call('config/read',{cwd:taskCwd,includeLayers:false})).config);
   const features = wire(config.features);
+  const network = wire(wire(wire(config.permissions)[permissionProfile]).network);
+  const proxy=networkMode==='proxy';
   if (config.default_permissions !== permissionProfile || config.web_search !== search || config.cli_auth_credentials_store !== 'ephemeral' ||
+      features.network_proxy !== proxy || network.enabled !== true || (proxy && (network.mode !== 'full' || network.allow_local_binding !== false ||
+      network.allow_upstream_proxy !== false || wire(network.domains)['*'] !== 'allow')) ||
       disabledFeatures.some(name => features[name] !== false) || Object.keys(wire(config.mcp_servers)).length ||
       (input.allowImage === false && features.image_generation !== false))
     throw new TaskFault('Codex 未确认任务权限、工具范围或临时登录设置。');
-  const isolation = await rpc.call('command/exec',{cwd:taskCwd,permissionProfile,command:['/usr/bin/python3','-c',isolationCheck],timeoutMs:10_000,outputBytesCap:512});
+  const isolation = await rpc.call('command/exec',{cwd:taskCwd,permissionProfile,command:['/usr/bin/python3','-c',isolationCheck(networkMode)],timeoutMs:10_000,outputBytesCap:512});
   if (isolation.exitCode !== 0 || String(isolation.stdout).trim() !== 'task-scope-ok')
     throw new TaskFault('当前节点未通过原生命令的文件、网络和进程权限检查。');
   let account = await readTaskAccount();
@@ -68,7 +95,7 @@ async function connect(rpc:TaskRpc, input:Pick<NativeTaskInput,'skills'|'allowIm
       throw new TaskFault('Codex 发现了本工单范围外的技能。');
   }
   if (!systems.length || expected.size) throw new TaskFault('节点的系统技能或本工单授权的 Skill 未能加载。');
-  emit({stage:'ready',message:'原生工具隔离检查通过，可用系统 Skill 包括 '+systems.join('、')+'。网页搜索模式为 '+search+'。'});
+  emit({stage:'ready',message:'工单文件权限检查通过，命令网络采用'+(proxy?'节点代理':'节点直连')+'。可用系统 Skill 包括 '+systems.join('、')+'。网页搜索模式为 '+search+'。'});
   return controls;
 }
 function denyRequest(method:string): ServerReply {
@@ -102,7 +129,10 @@ function toolBridge(tools:ReturnType<typeof prepareTools>, threadId:string, turn
     checkSignal(signal);
     const args = p.arguments, entry = tools.get(name)!;
     const json = JSON.stringify(args);
-    if (Buffer.byteLength(json) > 256*1024 || !entry.validate(args)) return blocked();
+    if (Buffer.byteLength(json) > 256*1024 || !entry.validate(args)) {
+      entry.tool.onInvalidArguments?.(callId);
+      return blocked();
+    }
     const sign = sha256(JSON.stringify([name,json])), old = replies.get(callId);
     if (old) return old.signature === sign ? old.reply : blocked();
     const call = async ():Promise<ServerReply> => {
@@ -203,11 +233,11 @@ function watch(threadId:string,allowImage:boolean,emit:Emit) {
 export async function probeNativeTask(input:Probe):Promise<{available:boolean;reason?:string}> {
   try {
     checkSignal(input.signal);
-    const root = await taskRoot(input.workspacePath), search = nativeWebSearch();
-    await inTaskArea(root,{},async(work,home) => {
-      const rpc = await launchTask(work,home,true,search,input.signal);
-      try { await connect(rpc,{},search,() => {}); } finally { await rpc.close(); }
-    });
+    const root = await taskRoot(input.workspacePath), search = nativeWebSearch(), networkMode=nativeNetworkMode();
+    await retryStartup(()=>inTaskArea(root,{},async(work,home) => {
+      const rpc = await launchTask(work,home,true,search,networkMode,input.signal);
+      try { await connect(rpc,{},search,networkMode,() => {}); } finally { await rpc.close(); }
+    }),()=>true,input.signal);
     checkSignal(input.signal);
     return {available:true};
   } catch(e) { return {available:false,reason:operatorError(e,false).message}; }
@@ -225,19 +255,28 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
       emit({stage:'cached',message:'已按摘要复用本步骤的原生回复和文件。',threadId:cached.threadId,turnId:cached.turnId});
       return cached;
     }
-    const allowImage = input.allowImage !== false, search = nativeWebSearch(), tools = prepareTools(input.tools ?? []);
-    return await inTaskArea(root,input,async(work,home) => {
-      const rpc = await launchTask(work,home,allowImage,search,input.signal), bound = ready<string>();
+    const allowImage = input.allowImage !== false, search = nativeWebSearch(), networkMode=nativeNetworkMode();
+    return await retryStartup(()=>inTaskArea(root,input,async(work,home) => {
+      const checkout=input.transactionWork?await checkoutTransactionWork(work,input.transactionWork):undefined;
+      const rpc = await launchTask(work,home,allowImage,search,networkMode,input.signal), bound = ready<string>();
       let validated:{threadId:string;turnId:string;startedAt:number;text:string;images:GeneratedImage[]};
       try {
-        const control = await connect(rpc,input,search,emit);
+        const control = await connect(rpc,input,search,networkMode,emit);
+        const scriptTool=packageScriptTool(input.packageScripts??[],rpc,(scriptExecution,itemId)=>emit({stage:'package_script_completed',
+          message:'随包脚本 '+scriptExecution.path+' 已退出，退出码 '+scriptExecution.exitCode+'。',itemId,scriptExecution}),
+          (scriptIssue,itemId)=>emit({stage:'package_script_issue',message:{
+            invalid_arguments:'脚本参数未通过校验，未交给运行时执行。',
+            execution_unconfirmed:'运行时未能确认脚本执行请求。',
+            exit_unconfirmed:'运行时返回了响应，其中缺少有效的脚本退出状态。',
+          }[scriptIssue.code],itemId,scriptIssue}));
+        const tools=prepareTools([...(input.tools??[]),...(scriptTool?[scriptTool,temporaryInputTool(work)]:[]),...transactionFileTools(input,work)]);
         const dynamicTools = tools.size ? [{type:'namespace',name:namespace,description:'本工单授权的企业工具和工单操作。',tools:
           [...tools.values()].map(({tool}) => ({type:'function',name:tool.name,description:tool.description,inputSchema:tool.inputSchema}))}] : [];
         const thread = await rpc.call('thread/start',{cwd:taskCwd,runtimeWorkspaceRoots:[taskCwd],approvalPolicy:'never',
-          permissions:permissionProfile,ephemeral:true,developerInstructions:instructions,dynamicTools});
+          permissions:permissionProfile,ephemeral:true,config:{'features.memories':false},developerInstructions:instructions,dynamicTools});
         const threadId = wire(thread.thread).id, sandbox=wire(thread.sandbox);
         if (!safeId(threadId) || thread.cwd !== taskCwd || thread.approvalPolicy !== 'never' || wire(thread.activePermissionProfile).id !== permissionProfile ||
-            sandbox.type !== 'workspaceWrite' || sandbox.networkAccess !== false || JSON.stringify(thread.runtimeWorkspaceRoots) !== JSON.stringify([taskCwd]))
+            sandbox.type !== 'workspaceWrite' || sandbox.networkAccess !== true || JSON.stringify(thread.runtimeWorkspaceRoots) !== JSON.stringify([taskCwd]))
           throw new TaskFault('Codex 未确认本工单的执行目录和命名权限配置。');
         const generated = join(home,'generated_images',threadId);
         try { await lstat(generated); throw new TaskFault('原生工具的会话目录已存在，无法确认文件来源。'); }
@@ -275,12 +314,18 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
       const {threadId,turnId,startedAt,text,images} = validated;
       const files = await collectOutputs(work,home,threadId,turnId,images,startedAt);
       if (!text.trim() && !files.length) throw new TaskFault('Codex 没有返回文字或可核验的交付文件。');
+      if(input.transactionWork&&checkout){
+        checkSignal(input.signal);
+        const saved=await commitTransactionWork(work,input.transactionWork,checkout);
+        if(saved.changed)emit({stage:'transaction_work_saved',message:'事务工作文件已保存 '+saved.changed+' 项变更，版本 '+saved.revision+'。',threadId,turnId});
+      }
       const result = {threadId,turnId,text,files};
       await saveResult(root,digest,result);
       emit({stage:'turn_completed',message:'Codex 已完成任务，已核验 '+files.length+' 个文件。',threadId,turnId});
       checkSignal(input.signal);
       return result;
-    });
+    }),()=>!submitted,input.signal,(attempt,method)=>emit({stage:'initialization_retry',
+      message:'Codex 启动时响应超时（'+method+'），工单尚未开始，正在重试（'+attempt+'/2）。'}));
   } catch(e) { throw operatorError(e,submitted); }
   finally {
     if (input.signal && !input.signal.aborted) {

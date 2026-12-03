@@ -1,14 +1,34 @@
-import { Body, Controller, Get, Inject, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, CanActivate, ConflictException, Controller, ExecutionContext, Get, Inject, Injectable, Param, Post, UseGuards } from '@nestjs/common';
+import type { DataSource } from 'typeorm';
 import { AdminAuthGuard } from '../config/auth.guard.js';
+import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { AssemblyService } from './assembly.service.js';
+import { workspaceResponse } from './draft-workspaces.js';
+@Injectable()
+class LocalAssemblyDraftGuard implements CanActivate {
+  constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly db:DataSource) {}
+  async canActivate(context:ExecutionContext) {
+    const req=context.switchToHttp().getRequest<{method:string;params:{id?:string};routeOptions:{url:string}}>();
+    if (req.method==='POST' && req.params.id && !req.routeOptions.url.endsWith('/workspace/read')) {
+      const [external]=await this.db.query('SELECT 1 FROM assembly_drafts WHERE id=$1 AND external_package_digest IS NOT NULL',[req.params.id]);
+      if (external) throw new ConflictException('请从独立装配平台操作外部封包。');
+    }
+    return true;
+  }
+}
+
 @Controller('/v1/factory/assemblies')
-@UseGuards(AdminAuthGuard)
+@UseGuards(AdminAuthGuard,LocalAssemblyDraftGuard)
 export class AssemblyController {
   constructor(@Inject(AssemblyService) private service:AssemblyService) {}
   @Get() list(){return this.service.list();}
   @Get('options') options(){return this.service.options();}
   @Post() create(@Body() body:unknown){return this.service.create(body);}
   @Get(':id') detail(@Param('id') id:string){return this.service.detail(id);}
+  @Get(':id/fixed-case-baseline') fixedCaseBaseline(@Param('id') id:string){return this.service.fixedCaseBaseline(id);}
+  @Get(':id/workspace') workspace(@Param('id') id:string){return workspaceResponse(()=>this.service.workspaces.view(id));}
+  @Post(':id/workspace/read') readFile(@Param('id') id:string,@Body() body:unknown){return workspaceResponse(()=>this.service.workspaces.read(id,body));}
+  @Post(':id/workspace/import') importFiles(@Param('id') id:string,@Body() body:unknown){return workspaceResponse(()=>this.service.workspaces.import(id,body));}
   @Post(':id/save') save(@Param('id') id:string,@Body() b:unknown){return this.service.save(id,b);}
   @Post(':id/delete') remove(@Param('id') id:string,@Body() b:unknown){return this.service.remove(id,b);}
   @Post(':id/suggest') suggest(@Param('id') id:string,@Body() b:unknown){return this.service.request(id,'suggest',b);}

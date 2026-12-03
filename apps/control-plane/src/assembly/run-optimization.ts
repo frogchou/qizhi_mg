@@ -7,6 +7,8 @@ import { completeConfig, field, fingerprint, required, type DraftConfig } from '
 import { optimizationNeedsFeedback, runView, type TrialRow } from './trials.js';
 import { candidateSource, checkAssemblyTarget, upgradeDraft } from './upgrade.js';
 import { latestGenerationFailure } from './generation-history.js';
+import { DraftWorkspaces, frozenWorkspace, workspaceSelection } from './draft-workspaces.js';
+import { checkFixedCasePolicy, fixedCaseSelection, promotionRequest } from './fixed-case-selection.js';
 
 type Draft = {id:string;revision:number;description:string;config:DraftConfig;baseRelease:Pick<DraftConfig,'agentId'|'version'>|null;deletedAt:Date|null};
 type Candidate = {id:string;revision:number;config:DraftConfig;releaseState:string|null;releaseAgent:string|null;releaseVersion:string|null;releaseRun:string|null};
@@ -57,10 +59,12 @@ function snapshotReview(run:TrialRow):NonNullable<Snapshot['optimizationReview']
   };
 }
 
-export async function enqueueRunOptimization(m:EntityManager,sourceDraftId:string,runId:string,body:Record<string,unknown>,expected:number):Promise<Receipt> {
+export async function enqueueRunOptimization(m:EntityManager,sourceDraftId:string,runId:string,body:Record<string,unknown>,expected:number,workspaces:DraftWorkspaces):Promise<Receipt> {
   const key=required(body.requestId,'请求编号',160), candidateId=required(body.candidateId,'候选编号',100);
   const packageDigest=required(body.packageDigest,'包摘要',100), feedback=field(body.feedback,'优化意见',4000);
-  const payload={runId,candidateId,packageDigest,revision:expected,feedback,...(body.reviewId!==undefined && {reviewId:body.reviewId})};
+  const selection=fixedCaseSelection(body.fixedCaseSelection),promotion=promotionRequest(body.promoteFixedCase);
+  const payload={runId,candidateId,packageDigest,revision:expected,feedback,...(body.reviewId!==undefined && {reviewId:body.reviewId}),
+    ...(selection&&{fixedCaseSelection:selection}),...(promotion&&{promoteFixedCase:promotion})};
   const requestKey='optimize:'+key;
   const [draft]=await m.query<Draft[]>(`SELECT id,revision,description,config,base_release AS "baseRelease",deleted_at AS "deletedAt"
     FROM assembly_drafts WHERE id=$1 FOR UPDATE`,[sourceDraftId]);
@@ -81,18 +85,24 @@ export async function enqueueRunOptimization(m:EntityManager,sourceDraftId:strin
     throw new ConflictException('验收轮次已变化，请刷新测试记录后重试。');
   if(!completedTestStates.includes(run.state))
     throw new ConflictException('本次测试仍在进行，请等测试结束或出现验收结果后再优化。');
-  if(!feedback && optimizationNeedsFeedback(run))
+  if(!feedback && !promotion && !selection && optimizationNeedsFeedback(run))
     throw new BadRequestException('请填写希望改进的内容，再按本次测试反馈优化。');
   const [source]=await m.query<Candidate[]>(`SELECT c.id,c.revision,c.config,r.state AS "releaseState",r.agent_id AS "releaseAgent",
     r.version AS "releaseVersion",r.run_id AS "releaseRun" FROM assembly_candidates c
     LEFT JOIN assembly_releases r ON r.candidate_id=c.id WHERE c.id=$1`,[candidateId]);
   const target=await repairTarget(m,draft,source,packageDigest);
+  await checkFixedCasePolicy(m,{candidateId,packageDigest},target.config,selection,promotion);
+  if(target.id!==draft.id) await workspaces.inheritInputs(m,target.id,candidateId);
+  const workspace=frozenWorkspace(await workspaceSelection(m,target.id));
+  if(workspace.candidateId && workspace.candidateId!==candidateId)
+    throw new ConflictException('当前草稿采用了另一次生成的代码，请从当前候选的测试记录发起优化。');
   const id=randomUUID();
-  const message={role:'user',content:feedback || '请根据这次测试的失败记录和验收发现优化。',requestId:key,operationId:id,sourceRunId:runId};
+  const message={role:'user',content:feedback || (selection||promotion?'请按本次选择更新版本固定用例。':'请根据这次测试的失败记录和验收发现优化。'),requestId:key,operationId:id,sourceRunId:runId};
   const op=await enqueue(m,target.id,target.revision,'generate',requestKey,payload,{
-    config:target.config,description:target.description,messages:[message],priorCandidateId:candidateId,priorPackageDigest:packageDigest,
+    config:target.config,description:target.description,messages:[message],workspace,priorCandidateId:candidateId,priorPackageDigest:packageDigest,
     priorRunId:runId,priorReviewId:run.reviewId,optimizationFeedback:feedback,optimizationReview:snapshotReview(run),
     regressionCandidateId:candidateId,regressionPackageDigest:packageDigest,...await latestGenerationFailure(m,target.id,target.config),
+    ...(selection&&{fixedCaseSelection:selection}),...(promotion&&{promoteFixedCase:{...promotion,runId}}),
   },id);
   await m.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[target.id,JSON.stringify([message])]);
   return {draftId:target.id,operationId:op.id,state:op.state,revision:target.revision};

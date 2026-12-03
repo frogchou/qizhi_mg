@@ -3,17 +3,25 @@ import { randomUUID } from 'node:crypto';
 import type { DataSource, EntityManager } from 'typeorm';
 import type { Criterion, Finding } from '../tasks/delivery-acceptance.js';
 import { fingerprint, type DraftConfig } from './rules.js';
+import type { WorkspaceSelection } from './draft-workspaces.js';
+import type { TrialStage } from '../../../../packages/assembled-agent/src/acceptance-policy.js';
+import { normalizeDraft } from './rules.js';
+import type { OperatorRegressionPlan } from '../../../../packages/assembled-agent/src/operator-regression.js';
+import type { OperatorSource } from '../../../../packages/assembled-agent/src/operator-source.js';
+import type { FixedCaseSelection, PromotedFixedCase } from '../../../../packages/assembled-agent/src/fixed-case-policy.js';
 
-export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string}[];taskId?:string;candidateId?:string;
-  generateWhenReady?:boolean;assistantTurnId?:string;
-  optimizationFeedback?:string;priorReviewId?:string|null;
+export type Snapshot={config:DraftConfig;description:string;messages:{role:string;content:string;sourceRunId?:string}[];taskId?:string;candidateId?:string;
+  generateWhenReady?:boolean;assistantTurnId?:string;workspace?:WorkspaceSelection;requestedChange?:string;
+  pendingRequirement?:{requirement:string;reason:string};
+  optimizationFeedback?:string;priorReviewId?:string|null;fixedCaseSelection?:FixedCaseSelection;promoteFixedCase?:PromotedFixedCase;
   optimizationReview?:{criteria:Criterion[];findings:Finding[];state:string;reviewDecision:string|null;reviewRound:number|null;feedback:string|null};
   repairOperationId?:string;priorCandidateId?:string;priorPackageDigest?:string;priorRunId?:string;regressionCandidateId?:string;regressionPackageDigest?:string;
-  inputIds?:string[];input?:Record<string,unknown>;goal?:string};
+  inputIds?:string[];inputOwner?:string;input?:Record<string,unknown>;goal?:string;acceptanceStage?:TrialStage;regressionMigration?:OperatorRegressionPlan;operatorSource?:OperatorSource};
 export type Operation={id:string;draft_id:string;revision:number;kind:'suggest'|'generate'|'trial';snapshot:Snapshot};
 type Handler=(op:Operation,signal:AbortSignal,progress:(text:string)=>Promise<void>)=>Promise<void>;
 export async function enqueue(manager:EntityManager,draftId:string,revision:number,kind:Operation['kind'],key:string,payload:unknown,snapshot:Snapshot,id=randomUUID()) {
   const digest=fingerprint(payload);
+  if(kind==='generate') snapshot={...snapshot,config:normalizeDraft(snapshot.config)};
   const [op]=await manager.query(`INSERT INTO assembly_operations(id,draft_id,revision,kind,request_key,fingerprint,snapshot,optimization_run_id)
     VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) ON CONFLICT(draft_id,kind,request_key) DO UPDATE SET request_key=excluded.request_key
     RETURNING id,state,fingerprint`,[id,draftId,revision,kind,key,digest,JSON.stringify(snapshot),snapshot.optimizationFeedback===undefined?null:snapshot.priorRunId]);
@@ -77,9 +85,12 @@ export class AssemblyOperations {
         const message=errorText(e);
         // A failed test must become visible together with its task state and the reason shown in the timeline.
         await lock.manager.transaction(async tx=>{
+          const appendReply=op.snapshot.generateWhenReady||op.snapshot.assistantTurnId||op.snapshot.optimizationFeedback!==undefined;
+          // Completion and cancellation also lock the draft before its operations.
+          if(appendReply) await tx.query('SELECT id FROM assembly_drafts WHERE id=$1 FOR UPDATE',[op.draft_id]);
           const [,changed]=await tx.query("UPDATE assembly_operations SET state='failed',message=$2,updated_at=now() WHERE id=$1 AND state='running'",[op.id,message]);
           if(!changed) return;
-          if(op.snapshot.generateWhenReady || op.snapshot.assistantTurnId || op.snapshot.optimizationFeedback!==undefined) {
+          if(appendReply) {
             const reply={role:'assistant',content:(op.kind==='generate'?'生成失败。':'这轮装配未完成。')+message,operationId:op.id};
             await tx.query('UPDATE assembly_drafts SET messages=messages||$2::jsonb,updated_at=now() WHERE id=$1',[op.draft_id,JSON.stringify([reply])]);
           }

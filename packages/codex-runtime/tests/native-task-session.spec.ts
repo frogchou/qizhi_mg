@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sha256 } from '../src/native-image-store.js';
 import { TaskRpc } from '../src/native-task-rpc.js';
 import { probeNativeTask, runNativeTask, type NativeTaskEvent, type NativeTaskTool } from '../src/native-task-session.js';
 
@@ -10,31 +11,132 @@ let root:string, workspacePath:string, mode:string;
 vi.mock('../src/native-task-sandbox.js', async original => ({
   ...await original<typeof import('../src/native-task-sandbox.js')>(),
   readTaskAccount:async () => ({accessToken:'fixture-access-token',chatgptAccountId:'fixture-account'}),
-  launchTask:async (work:string, home:string, allowed:boolean, search:string, signal?:AbortSignal) => new TaskRpc(spawn(process.execPath,
-    [resolve(__dirname,'native-task-fixture.cjs'),work,home,root,mode,allowed?'yes':'no',search],
+  launchTask:async (work:string, home:string, allowed:boolean, search:string, networkMode:string, signal?:AbortSignal) => new TaskRpc(spawn(process.execPath,
+    [resolve(__dirname,'native-task-fixture.cjs'),work,home,root,mode,allowed?'yes':'no',search,networkMode],
     {cwd:work,env:{},stdio:['pipe','pipe','ignore'],detached:process.platform !== 'win32',windowsHide:true}),signal),
 }));
 const history = async () => (await readFile(join(root,'wire.jsonl'),'utf8')).trim().split('\n').map(l => JSON.parse(l));
 const tool = (invoke = vi.fn(async (_args:Record<string,unknown>, _id:string) => ({reply:'yes'}))):NativeTaskTool => ({
   name:'lookup',description:'Search the granted archive.',inputSchema:{type:'object',additionalProperties:false,properties:{topic:{type:'string'}},required:['topic']},invoke});
 const prompt = '根据资料自行完成本次任务。';
+// Keep the real JSON-lines timeout behavior but make its 30-second deadline practical in tests.
+function shortenRpcTimeout(){
+  const real=globalThis.setTimeout;
+  return vi.spyOn(globalThis,'setTimeout').mockImplementation(((callback: (...args:any[])=>void,delay?:number,...args:any[])=>
+    real(callback,delay===30_000?500:delay,...args)) as typeof setTimeout);
+}
 beforeEach(async () => { root=await mkdtemp(join(tmpdir(),'mg-native-task-test-'));workspacePath=join(root,'slot');mode='text'; });
 afterEach(async () => { vi.unstubAllEnvs(); await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:60}); });
 
 describe('native task session', () => {
+  it('provides a temporary input file for a bundled script and removes it after the session',async()=>{
+    mode='temporary-input';
+    const content='print("fixture")\n';
+    const script={path:'scripts/report.py',content,sha256:sha256(content)};
+    const events:NativeTaskEvent[]=[];
+    const result=await runNativeTask({workspacePath,prompt,packageScripts:[script],onEvent:e=>{events.push(e);}});
+    expect(result.text).toBe('临时输入已交给脚本。');
+    const log=await history();
+    const tools=log.find(r=>r.method==='thread/start').params.dynamicTools[0].tools;
+    expect(tools.map((t:{name:string})=>t.name)).toEqual(expect.arrayContaining(['create_temporary_input_file','run_package_script']));
+    expect(log.some(r=>r.response===201&&r.success)).toBe(true);
+    expect(JSON.stringify(events)).not.toContain('fixture-only-secret');
+    expect((await readdir(workspacePath)).some(name=>name.startsWith('.native-task-work-'))).toBe(false);
+  });
+  it('restarts an unsubmitted session after an account-read timeout and executes the request once',async()=>{
+    const timers=shortenRpcTimeout(); mode='account-timeout-once';
+    try{
+      const events:NativeTaskEvent[]=[];
+      const result=await runNativeTask({workspacePath,prompt,onEvent:e=>{events.push(e);}})
+        .then(value=>({kind:'success',value}),error=>({kind:'error',message:error.message}));
+      expect(result.kind).toBe('success');
+      const methods=(await history()).map(r=>r.method);
+      expect(methods.filter(m=>m==='account/read')).toHaveLength(2);
+      expect(methods.filter(m=>m==='turn/start')).toHaveLength(1);
+      expect(events.some(e=>e.stage==='initialization_retry')).toBe(true);
+    }finally{timers.mockRestore();}
+  },10_000);
+  it('retries transient account-read timeouts in the readiness probe without starting a turn',async()=>{
+    const timers=shortenRpcTimeout(); mode='account-timeout-once';
+    try{
+      expect(await probeNativeTask({workspacePath})).toEqual({available:true});
+      const methods=(await history()).map(r=>r.method);
+      expect(methods.filter(m=>m==='account/read')).toHaveLength(2);
+      expect(methods).not.toContain('turn/start');
+    }finally{timers.mockRestore();}
+  },10_000);
+  it('stops after three startup timeouts without submitting any business turn',async()=>{
+    const timers=shortenRpcTimeout(); mode='account-timeout-always';
+    try{
+      const error=await runNativeTask({workspacePath,prompt}).catch(e=>e);
+      expect(error).toMatchObject({retrySafe:true,message:expect.stringContaining('已自动重试')});
+      const methods=(await history()).map(r=>r.method);
+      expect(methods.filter(m=>m==='account/read')).toHaveLength(3);
+      expect(methods).not.toContain('turn/start');
+    }finally{timers.mockRestore();}
+  },10_000);
+  it('never replays a turn after its submission acknowledgement times out',async()=>{
+    const timers=shortenRpcTimeout(); mode='turn-timeout';
+    try{
+      const events:NativeTaskEvent[]=[];
+      await expect(runNativeTask({workspacePath,prompt,onEvent:e=>{events.push(e);}})).rejects.toMatchObject({retrySafe:false});
+      expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
+      expect(events.some(e=>e.stage==='initialization_retry')).toBe(false);
+    }finally{timers.mockRestore();}
+  },10_000);
+  it('stops initialization retries when the operator cancels',async()=>{
+    const timers=shortenRpcTimeout(),cancel=new AbortController(); mode='account-timeout-always';
+    try{
+      await expect(runNativeTask({workspacePath,prompt,signal:cancel.signal,onEvent:e=>{
+        if(e.stage==='initialization_retry')cancel.abort();
+      }})).rejects.toBeDefined();
+      expect(cancel.signal.aborted).toBe(true);
+      const methods=(await history()).map(r=>r.method);
+      expect(methods.filter(m=>m==='account/read')).toHaveLength(1);
+      expect(methods).not.toContain('turn/start');
+    }finally{timers.mockRestore();}
+  },10_000);
   it('probes the actual native command scope, account and skills without a model turn',async () => {
     expect(await probeNativeTask({workspacePath})).toEqual({available:true});
     const methods=(await history()).map(r=>r.method);
     expect(methods).toEqual(expect.arrayContaining(['command/exec','account/login/start','skills/list']));
     expect(methods).not.toContain('thread/start'); expect(methods).not.toContain('turn/start');
   });
-  it.each(['insecure','signed-out','inherited-mcp'])('stops before submission for %s, then permits a safe retry',async scenario => {
+  it.each(['insecure','signed-out','inherited-mcp','account-memories','missing-proxy','host-network'])('stops before submission for %s, then permits a safe retry',async scenario => {
     mode=scenario;
     expect((await probeNativeTask({workspacePath})).available).toBe(false);
     await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
     mode='text';
     expect((await runNativeTask({workspacePath,prompt})).text).toBe('完成任务。');
     expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
+  });
+  it('requires network access on the thread that executes the model tools',async () => {
+    mode='offline-thread';
+    await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
+    expect((await history()).some(r=>r.method==='turn/start')).toBe(false);
+  });
+  it('uses the node connection directly while retaining the named work-order filesystem profile',async()=>{
+    vi.stubEnv('MG_NATIVE_NETWORK_MODE','direct');
+    const events:NativeTaskEvent[]=[];
+    expect((await runNativeTask({workspacePath,prompt,onEvent:e=>{events.push(e);}})).text).toBe('完成任务。');
+    const log=await history();
+    const check=log.find(r=>r.method==='command/exec')?.params;
+    expect(check.permissionProfile).toBe('middleground-task');
+    expect(check.command[2]).toContain('Unexpected proxy configured for direct connections');
+    expect(check.command[2]).toContain('pwd.getpwuid');
+    expect(check.command[2]).toContain('/private/auth.json');
+    expect(log.find(r=>r.method==='thread/start')?.params.permissions).toBe('middleground-task');
+    expect(events.find(e=>e.stage==='ready')?.message).toContain('节点直连');
+  });
+  it.each(['unexpected-proxy','unconfined-files','offline-thread','insecure'])('rejects a direct job whose environment differs from node policy: %s',async scenario=>{
+    vi.stubEnv('MG_NATIVE_NETWORK_MODE','direct'); mode=scenario;
+    await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
+    expect((await history()).some(r=>r.method==='turn/start')).toBe(false);
+  });
+  it('reports an invalid node network mode before launching the provider',async()=>{
+    vi.stubEnv('MG_NATIVE_NETWORK_MODE','unknown');
+    expect(await probeNativeTask({workspacePath})).toMatchObject({available:false,reason:expect.stringContaining('MG_NATIVE_NETWORK_MODE')});
+    await expect(readFile(join(root,'wire.jsonl'))).rejects.toMatchObject({code:'ENOENT'});
   });
   it.each(['text','early'])('returns the final text, including %s events, with automatic skill selection',async scenario => {
     mode=scenario;
@@ -46,7 +148,9 @@ describe('native task session', () => {
     expect(first).toEqual({text:'完成任务。',files:[],threadId:'thread-actual',turnId:'turn-actual'});
     const log=await history();
     expect(log.find(r=>r.method==='turn/start')?.params.input).toEqual([{type:'text',text:prompt,text_elements:[]}]);
-    expect(log.find(r=>r.method==='thread/start')?.params).toMatchObject({permissions:'middleground-task',approvalPolicy:'never',dynamicTools:[]});
+    expect(log.find(r=>r.method==='thread/start')?.params).toMatchObject({
+      permissions:'middleground-task',approvalPolicy:'never',ephemeral:true,dynamicTools:[],config:{'features.memories':false},
+    });
     expect(events.find(e=>e.stage==='ready')?.message).toMatch(/live/);
     expect(JSON.stringify(events)).not.toMatch(/fixture-access-token|本次材料|其他轮次/);
     mode='signed-out';

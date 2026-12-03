@@ -46,6 +46,120 @@
             }
           ]
         },
+        "delivery": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "version",
+            "items"
+          ],
+          "properties": {
+            "version": {
+              "const": 1,
+              "type": "number"
+            },
+            "items": {
+              "minItems": 1,
+              "maxItems": 64,
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "body",
+                      "format"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "text",
+                        "type": "string"
+                      },
+                      "title": {
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "\\S",
+                        "type": "string"
+                      },
+                      "body": {
+                        "minLength": 1,
+                        "maxLength": 524288,
+                        "pattern": "\\S",
+                        "type": "string"
+                      },
+                      "format": {
+                        "anyOf": [
+                          {
+                            "const": "text",
+                            "type": "string"
+                          },
+                          {
+                            "const": "markdown",
+                            "type": "string"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "path"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "file",
+                        "type": "string"
+                      },
+                      "path": {
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "\\S",
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "summary"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "operation",
+                        "type": "string"
+                      },
+                      "title": {
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "\\S",
+                        "type": "string"
+                      },
+                      "summary": {
+                        "minLength": 1,
+                        "maxLength": 4000,
+                        "pattern": "\\S",
+                        "type": "string"
+                      },
+                      "receipt": {
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "pattern": "\\S",
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
         "output": {
           "type": "object",
           "patternProperties": {

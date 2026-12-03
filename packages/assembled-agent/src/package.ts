@@ -10,9 +10,11 @@ import { toTypeBoxSchema } from '../../../apps/control-plane/src/planning/capabi
 import { skillBundleDigest } from '../../codex-runtime/src/assembly-resources-skill.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts } from './business-contracts.js';
+import { policiesFor } from './acceptance-policy.js';
 import type { GeneralityAudit } from './generality.js';
 import type { Job } from './sdk.js';
 import { canonicalDirectory, hash, json, readRegular } from './files.js';
+import { checkedScripts, checkScriptPaths, scriptManifest, maxScriptBytes } from './script-files.js';
 import { containerProgram, installedWorkerDigests, lockedDockerTurn, pinnedImage } from './isolation.js';
 import { Config, ResourceLock, type AssemblyConfig, type AssemblyResources, type GeneratedAgency } from './types.js';
 
@@ -24,7 +26,20 @@ const files = ['agent.yaml','assembly.json','build.json','dist/business.mjs','re
 const maxSnapshot = 10 * 1024 * 1024;
 const sdkDigest=hash(sdkText);
 const lfSdk=sdkText.replace(/\r\n/g,'\n');
-const currentSdkDigests=new Set([sdkDigest,hash(lfSdk),hash(lfSdk.replace(/\n/g,'\r\n'))]);
+const currentSdkDigests=new Set([sdkDigest,hash(lfSdk),hash(lfSdk.replace(/\n/g,'\r\n')),
+  // SDK used before transaction work-file actions (LF and CRLF).
+  'e314cf984e1edd01890fd6fc0c707deafb39af014345ab7fbca96bb5685b8a88',
+  '6a442cc75a87f7f8fab0ddaaa2137f2ee4e06f5e12e92176f307bfff8d2a46ed',
+  // SDK immediately preceding work order context and optional note actions, in LF and CRLF checkouts.
+  'f7c926b26b97774898366916265ed7ef92c93cb6555b033d3c26521cc638813f',
+  'ac8e2c3a117e982db4b0934a1e9d4d729e30f695659caa4978d50fa822b756a2',
+  // SDK immediately preceding the optional public delivery contract, in LF and CRLF checkouts.
+  '13a2cb763c1e04a10e203d22cb6288860b848f3e724106e020d4f2c6160232a8',
+  '6221bb76808e2beb9e7ead63de1f88ea9ea3c7a363978aa6baad302ab3f926b6',
+  // The native-session SDK before optional host-verified deliverables (LF and CRLF).
+  '6a905338f6d830471fee57172d0ec23cf35287547605a751bdf791a98d95c369',
+  '6b2c6bb1196ac11a2977e6d893bf6f05fa384d2b2d0eb8df0cc47aed72d93d64',
+]);
 const workerDigest=hash(containerProgram);
 // Text-only SDK v1 packages use this exact executable and compiler. Adding optional Skill files keeps their entire API.
 const legacySdkDigests=new Set([
@@ -71,6 +86,8 @@ export function checkedConfig(value:unknown): AssemblyConfig {
     throw new Error('工作说明格式不符合装配要求：'+(error?.path || '/')+' '+(error?.schema?.description || error?.message || '字段无效'));
   }
   if (value.capabilities.includes(value.capability)) throw new Error('/capabilities 不可包含本智能体自己的能力标识。');
+  checkScriptPaths(value.bundledScriptPaths??[]);
+  if (value.criterionPolicies) policiesFor(value.criteria,value.criterionPolicies);
   if (value.useRuntimeNative!==undefined && value.nativeSkills!==undefined) throw new Error('新版运行时开关和历史原生能力声明不能同时封存。');
   return value;
 }
@@ -116,19 +133,23 @@ export function trustedCommand() {
 }
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources,generated:GeneratedAgency,code:string,
   signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
-  nativeLegacyCases:ReadonlySet<string>=new Set()) {
+  nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
-    runtime:'native',entryCommand:command,selfCheckCommand:[...command,'--self-check'].join(' '),protocolFeatures:['capability_calls','verified_files'],
+    runtime:config.acceptanceModel==='package_expectations' && config.useRuntimeNative ? 'codex' : 'native',entryCommand:command,selfCheckCommand:[...command,'--self-check'].join(' '),protocolFeatures:['capability_calls','verified_files'],
     capabilities:[{name:config.capability,description:config.description.slice(0,2_000),effect:'compose'}],
     resources:{skills:config.skills,mcpTools:config.mcpTools,preferredCapabilities:config.capabilities}};
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
   const {inputSchema,resultSchema}=contracts;
+  const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths);
+  const packageFiles=[...files,...scripts.map(s=>s.path)];
   const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
+    ...Object.fromEntries(scripts.map(s=>[s.path,s.content])),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,
+      ...(scripts.length?{scripts:scripts.map(({path,sha256})=>({path,sha256}))}:{}),
       ...(config.useRuntimeNative&&generated.nativeInstructions?{nativeInstructions:generated.nativeInstructions}:{}),
-      ...(config.useRuntimeNative&&nativeLegacyCases.size?{nativeLegacyCases:[...nativeLegacyCases]}:{}),locks:{
+      ...(config.useRuntimeNative&&nativeLegacyCases.size?{nativeLegacyCases:[...nativeLegacyCases],legacyCaseGrants}:{}),locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
     'dist/business.mjs':code,'schemas/input.schema.json':json(inputSchema),'schemas/result.schema.json':json(resultSchema),'tests/cases.json':json(generated.cases)};
   const dest = resolve(packagePath);
@@ -138,12 +159,12 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   if (exists) throw new Error('候选快照目录已存在。');
   const staging = await mkdtemp(join(base,'.assembly-'));
   try {
-    for (const name of files) {
+    for (const name of packageFiles) {
       signal?.throwIfAborted();
       await mkdir(dirname(join(staging,name)),{recursive:true,mode:0o700});
       await writeFile(join(staging,name),contents[name],{flag:'wx',mode:0o600});
     }
-    const packageDigest = digestFiles(new Map(files.map(name=>[name,Buffer.from(contents[name])])));
+    const packageDigest = digestFiles(new Map(packageFiles.map(name=>[name,Buffer.from(contents[name])])));
     await writeFile(join(staging,'seal.json'),json({packageDigest}),{flag:'wx',mode:0o600});
     await verifyCandidate(staging,packageDigest);
     signal?.throwIfAborted();
@@ -158,31 +179,35 @@ function digestFiles(contents:Map<string,Buffer>) {
   }
   return digester.digest('hex');
 }
-async function scan(root:string,dir:string,found:string[]) {
+async function scan(root:string,dir:string,found:string[],allowed:readonly string[]) {
   for (const entry of await readdir(join(root,dir),{withFileTypes:true})) {
     const name = dir ? dir+'/'+entry.name : entry.name;
-    if (entry.isDirectory() && files.some(f=>f.startsWith(name+'/'))) await scan(root,name,found);
-    else if (entry.isFile() && (name==='seal.json' || files.includes(name))) found.push(name);
+    if (entry.isDirectory() && allowed.some(f=>f.startsWith(name+'/'))) await scan(root,name,found,allowed);
+    else if (entry.isFile() && (name==='seal.json' || allowed.includes(name))) found.push(name);
     else throw new Error('候选快照存在未封存的文件、目录或链接。');
   }
 }
 /** Verification and execution use the very same read buffers, avoiding a verify-then-reopen race. */
 export async function readSnapshot(packagePath:string,expectedDigest?:string) {
   const root = await canonicalDirectory(packagePath);
+  const build=await readRegular(root,'build.json',maxSnapshot);
+  const scripts=scriptManifest(JSON.parse(build.toString('utf8')));
+  const packageFiles=[...files,...scripts.map(s=>s.path)];
   const found:string[]=[];
-  await scan(root,'',found);
-  if (found.length!==files.length+1) throw new Error('候选快照不完整。');
+  await scan(root,'',found,packageFiles);
+  if (found.length!==packageFiles.length+1) throw new Error('候选快照不完整。');
   const seal = JSON.parse((await readRegular(root,'seal.json',256)).toString('utf8'));
   if (!seal || typeof seal.packageDigest!=='string' || !/^[a-f0-9]{64}$/.test(seal.packageDigest) ||
     Object.keys(seal).length!==1 || expectedDigest!==undefined && expectedDigest!==seal.packageDigest) throw new Error('候选封存摘要与指定版本不一致。');
   const contents=new Map<string,Buffer>();
-  let remaining=maxSnapshot;
-  for (const name of files) {
-    const bytes=await readRegular(root,name,remaining);
+  let remaining=maxSnapshot-build.length;
+  for (const name of packageFiles) {
+    const bytes=name==='build.json'?build:await readRegular(root,name,name.startsWith('scripts/')?Math.min(maxScriptBytes,remaining):remaining);
     contents.set(name,bytes);
-    remaining-=bytes.length;
+    if(name!=='build.json') remaining-=bytes.length;
   }
   if (digestFiles(contents)!==seal.packageDigest) throw new Error('候选快照内容或文件名与已核准的摘要不一致。');
+  for(const {path,sha256} of scripts) if(hash(contents.get(path)!)!==sha256) throw new Error('封存清单中的脚本摘要与实际文件不一致。');
   return contents;
 }
 export async function verifyCandidate(packagePath:string,expectedDigest:string):Promise<void> {
@@ -211,8 +236,10 @@ export async function executableSnapshot(packagePath:string,expectedDigest:strin
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
   return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
+    scripts:scriptManifest(build).map(entry=>({...entry,content:data.get(entry.path)!.toString('utf8')})),
     nativeInstructions:config.useRuntimeNative&&typeof build.nativeInstructions==='string'?build.nativeInstructions:undefined,
     nativeLegacyCases:new Set<string>(config.useRuntimeNative&&Array.isArray(build.nativeLegacyCases)?build.nativeLegacyCases:[]),
+    legacyCaseGrants:build.legacyCaseGrants as Record<string,string[]>|undefined,
     capabilityCatalog:publicCapabilityCatalog(build.capabilityCatalog,config.capabilities),
     inputSchema:toTypeBoxSchema(parse('schemas/input.schema.json')),resultSchema:toTypeBoxSchema(parse('schemas/result.schema.json'))};
 }

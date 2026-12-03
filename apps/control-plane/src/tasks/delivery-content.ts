@@ -1,3 +1,6 @@
+import { Value } from '@sinclair/typebox/value';
+import { AgentDeliverySchema } from '../../../../packages/agent-protocol/src/delivery.js';
+
 /** The user-facing result projection. Full result bodies are never replaced by execution acknowledgements. */
 export type DeliveryResultNode = {
   nodeKey: string; capability: string | null; output: Record<string, unknown> | null; dependsOn?: string[];
@@ -7,6 +10,7 @@ export type TaskDelivery = {
   answers: Array<{ nodeKey: string; title: string; body: string; format: 'markdown' | 'text' }>;
   artifactIds: string[];
   supportingArtifactIds: string[];
+  previousArtifactIds?: string[];
 };
 type Row = Record<string, unknown>;
 const object = (v: unknown): Row => v && typeof v === 'object' && !Array.isArray(v) ? v as Row : {};
@@ -15,7 +19,12 @@ const text = (v: unknown) => typeof v === 'string' ? v.trim() : '';
 const strings = (v: unknown): string[] => Array.isArray(v) ? v.map(text).filter(Boolean) : [];
 const quality = (node: DeliveryResultNode) => node.capability?.startsWith('quality.') === true;
 
-export function nodeAnswer(node: DeliveryResultNode): string {
+function declaredDelivery(node: DeliveryResultNode) {
+  const delivery = node.output?.delivery;
+  return Value.Check(AgentDeliverySchema, delivery) ? delivery : undefined;
+}
+
+function legacyAnswer(node: DeliveryResultNode): string {
   if (node.output?.status === 'failed') return '';
   const data = object(node.output?.output);
   for (const key of ['answer', 'text']) if (text(data[key])) return text(data[key]);
@@ -27,6 +36,26 @@ export function nodeAnswer(node: DeliveryResultNode): string {
     return `### ${i + 1}. ${location || '分析结论'}\n\n${text(f.message)}`;
   }).join('\n\n');
   return text(data.summary) || text(data.message);
+}
+
+function nodeAnswers(node: DeliveryResultNode, fallbackTitle: string): TaskDelivery['answers'] {
+  if (node.output?.status === 'failed') return [];
+  const delivery = declaredDelivery(node);
+  if (!delivery) {
+    const body = legacyAnswer(node);
+    return body ? [{ nodeKey: node.nodeKey, title: fallbackTitle, body, format: 'markdown' }] : [];
+  }
+  const answers: TaskDelivery['answers'] = [];
+  for (const item of delivery.items) {
+    if (item.kind === 'text') answers.push({nodeKey: node.nodeKey, title: item.title ?? fallbackTitle, body: item.body, format: item.format});
+    if (item.kind === 'operation') answers.push({nodeKey: node.nodeKey, title: item.title ?? '操作结果',
+      body: item.receipt ? item.summary+'\n\n回执编号　'+item.receipt : item.summary, format: 'text'});
+  }
+  return answers;
+}
+
+export function nodeAnswer(node: DeliveryResultNode): string {
+  return nodeAnswers(node, node.nodeKey).map(answer => answer.body).join('\n\n');
 }
 
 export function selectDeliveryNodes<T extends DeliveryResultNode>(nodes: T[]): T[] {
@@ -48,15 +77,30 @@ export function selectDeliveryNodes<T extends DeliveryResultNode>(nodes: T[]): T
 export function primaryArtifactPaths(node: DeliveryResultNode): string[] {
   const data = object(node.output?.output);
   const declared = rows(node.output?.artifacts).map(a => text(a.path)).filter(Boolean);
+  const delivery = declaredDelivery(node);
+  if (delivery) return delivery.items.flatMap(item => item.kind === 'file' && declared.includes(item.path) ? [item.path] : []);
   if (Array.isArray(data.deliveryArtifactPaths)) return strings(data.deliveryArtifactPaths).filter(p => declared.includes(p));
   return declared.filter(p => !(quality(node) && ['acceptance-criteria.json', 'quality-assessment.json'].includes(p.replaceAll('\\', '/').split('/').at(-1)!)));
 }
 
-export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]; artifacts: Row[]; revisions?: Row[]; acceptanceRounds?: Row[] }): TaskDelivery {
+export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]; artifacts: Row[]; revisions?: Row[]; acceptanceRounds?: Row[]; interactions?: {state:string;title:string;prompt:string}[] }): TaskDelivery {
   const { task } = input;
   const revisionNumber = Number(task.revision_number ?? task.revisionNumber ?? 0);
   const delivery: TaskDelivery = { revisionNumber, answers: [], artifactIds: [], supportingArtifactIds: [] };
   const revision = input.revisions?.find(r => Number(r.revisionNumber ?? r.revision_number) === revisionNumber);
+  if(revisionNumber>0 && revision){
+    const current=revision.planVersion??revision.plan_version;
+    const oldPlanIds=new Set(input.plans.filter(p=>current==null || Number(p.version)<Number(current)).map(p=>p.id));
+    const oldNodes=new Map(input.nodes.filter(n=>oldPlanIds.has(n.plan_id??n.planId)).map(n=>[n.id,n]));
+    const previous=input.artifacts.filter(f=>{
+      const node=oldNodes.get(f.taskNodeId??f.task_node_id), path=text(f.originalPath??f.original_path);
+      if(!node)return false;
+      const result=object(node.output);
+      return primaryArtifactPaths({nodeKey:text(node.node_key),capability:text(node.capability),output:result}).includes(path) &&
+        rows(result.artifacts).some(a=>a.path===path && a.sha256===f.sha256);
+    }).map(f=>text(f.id)).filter(Boolean);
+    if(previous.length)delivery.previousArtifactIds=previous;
+  }
   // An amendment retains the old plan pointer until compilation commits. Never
   // serve that previous delivery as the result of the new pending revision.
   if (revisionNumber > 0 && (!revision || (revision.planVersion ?? revision.plan_version) == null)) return delivery;
@@ -71,8 +115,7 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
   const titles: Record<string, string> = { 'document.analyze': '文件分析与用途说明', 'quality.define_and_verify': '文档分析与审阅结论',
     'presentation.create': '演示文稿', 'web.research': '资料研究', 'knowledge.retrieve': '知识检索结果' };
   for (const node of selected) {
-    const body = nodeAnswer(node);
-    if (body) delivery.answers.push({ nodeKey: node.nodeKey, title: titles[node.capability ?? ''] ?? node.nodeKey, body, format: 'markdown' });
+    delivery.answers.push(...nodeAnswers(node, titles[node.capability ?? ''] ?? node.nodeKey));
   }
   const latestFiles = new Map<string, Row>();
   for (const file of input.artifacts) {
@@ -90,6 +133,12 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
     const node = selected.find(n => n.id === (file.taskNodeId ?? file.task_node_id));
     const primary = node && primaryArtifactPaths(node).includes(text(file.originalPath ?? file.original_path));
     (primary ? delivery.artifactIds : delivery.supportingArtifactIds).push(text(file.id));
+  }
+  for(const interaction of input.interactions??[]){
+    if(interaction.state!=='pending' || interaction.title!=='确认发布语录')continue;
+    const sha=/^图片 SHA-256　([0-9a-f]{64})$/m.exec(interaction.prompt)?.[1];
+    const file=sha && input.artifacts.find(f=>f.sha256===sha);
+    if(file && !delivery.artifactIds.includes(text(file.id)))delivery.artifactIds.push(text(file.id));
   }
   const planner = object(task.planner_summary ?? task.planSummary);
   if (!delivery.answers.length && !normalized.length && planner.mode === 'direct_answer' && text(planner.summary)) {

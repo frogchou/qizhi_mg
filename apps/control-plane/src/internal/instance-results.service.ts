@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
+import { deliveryFileError } from '../../../../packages/agent-protocol/src/delivery.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -82,6 +83,8 @@ export class InstanceResultsService {
   }
 
   private async verifyArtifacts(workspace: string, result: AgentTerminalResult): Promise<void> {
+    const deliveryError = deliveryFileError(result.delivery, result.artifacts.map(file => file.path));
+    if (deliveryError) throw new BadRequestException(deliveryError);
     const seen = new Set<string>();
     for (const artifact of result.artifacts) {
       if (isAbsolute(artifact.path)) throw new BadRequestException('Artifact paths must be relative to the node workspace.');

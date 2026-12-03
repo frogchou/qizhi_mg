@@ -100,6 +100,69 @@
           "minLength": 1,
           "type": "string"
         },
+        "workOrderContext": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "anyOf": [
+                {
+                  "const": "transaction",
+                  "type": "string"
+                },
+                {
+                  "const": "assembly_trial",
+                  "type": "string"
+                },
+                {
+                  "const": "standalone",
+                  "type": "string"
+                }
+              ]
+            },
+            "isAssemblyTrial": {
+              "type": "boolean"
+            },
+            "transactionId": {
+              "minLength": 1,
+              "maxLength": 160,
+              "type": "string"
+            },
+            "transactionName": {
+              "type": "string"
+            },
+            "guidePath": {
+              "type": "string"
+            },
+            "memoryPath": {
+              "type": "string"
+            },
+            "workNotes": {
+              "type": "boolean"
+            },
+            "workFiles": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "path",
+                "access"
+              ],
+              "properties": {
+                "path": {
+                  "const": "/work/transaction-work",
+                  "type": "string"
+                },
+                "access": {
+                  "const": "read-write",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "sharingGroup": {
           "minLength": 1,
           "maxLength": 160,
@@ -174,7 +237,7 @@
                 "type": "string"
               },
               "sizeBytes": {
-                "minimum": 1,
+                "minimum": 0,
                 "type": "integer"
               },
               "sha256": {

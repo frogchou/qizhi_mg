@@ -86,7 +86,7 @@ export async function previousTrial(db:DataSource,workspaceRoot:string,op:Snapsh
     const fragments=r.evidence.filter((e:{source?:string})=>typeof e?.source==='string'&&attachments.some((file:{name:string;sha256:string})=>e.source!.startsWith('input:'+file.name+'#'+file.sha256.slice(0,12)+'-'))).slice(0,8);
     for(const fragment of fragments) inspection.push({label:'该次输入资料的核验摘录',input:excerpt(fragment.text,650)});
   }
-  const reader=new TaskArtifactService(db,new TaskWorkspaceService({root:workspaceRoot}));
+  const reader=new TaskArtifactService(db,new TaskWorkspaceService({root:workspaceRoot, db}));
   // Read files sequentially to keep memory bounded even for a trial with many artifacts.
   for(const file of archives) inspection.push(await inspectArchive(reader,task,file));
   return {assertions:r.assertions??[],feedback:op.optimizationFeedback??r.feedback??'',inspection,

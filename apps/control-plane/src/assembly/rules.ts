@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AssemblyConfig } from '../../../../packages/assembled-agent/src/types.js';
+import { checkScriptPaths } from '../../../../packages/assembled-agent/src/script-files.js';
 
 export const trialAgent='mg-assembly-trial';
 export const trialCapability='platform.assembly.trial';
@@ -33,9 +34,16 @@ export function normalizeDraft(input:unknown={}):DraftConfig {
   if(c.useRuntimeNative!==undefined && typeof c.useRuntimeNative!=='boolean')
     throw new BadRequestException('使用运行时原生能力必须为布尔值。');
   const useRuntimeNative=c.useRuntimeNative as boolean|undefined;
+  const description=field(c.description,'用途');
+  const criteria=stringList(c.criteria,'用户期望',1600);
+  const scriptPaths=stringList(c.bundledScriptPaths,'随包脚本',200);
+  const invokedPaths=stringList(c.workOrderScriptPaths,'工单调用脚本',200);
+  try {checkScriptPaths(scriptPaths);checkScriptPaths(invokedPaths);} catch(error) {throw new BadRequestException((error as Error).message);}
   return {agentId:field(c.agentId,'智能体标识',96),displayName:field(c.displayName,'名称',160),
     version:field(c.version??'1.0.0','版本',48),capability:field(c.capability,'能力标识',160),
-    description:field(c.description,'用途'),workflow:field(c.workflow,'业务流程',40000),criteria:stringList(c.criteria,'验收标准',1600),
+    description,workflow:field(c.workflow,'业务流程',40000),criteria,acceptanceModel:'package_expectations',
+    ...(scriptPaths.length?{bundledScriptPaths:scriptPaths}:{}),
+    ...(invokedPaths.length?{workOrderScriptPaths:invokedPaths}:{}),
     skills:stringList(c.skills,'Skill'),mcpTools:stringList(c.mcpTools,'MCP'),datasetIds:stringList(c.datasetIds,'知识库'),capabilities:stringList(c.capabilities,'委托能力'),
     ...(useRuntimeNative!==undefined?{useRuntimeNative}:nativeSkills.length?{nativeSkills}:{})};
 }
@@ -47,6 +55,10 @@ export function newDraft(input:unknown={}) {
 export function editedDraft(input:unknown,previous:DraftConfig) {
   const next=record(input);
   return normalizeDraft({...next,
+    ...Object.fromEntries(selections.map(key=>[key,next[key]??previous[key]])),
+    criteria:next.criteria??previous.criteria,
+    bundledScriptPaths:next.bundledScriptPaths??previous.bundledScriptPaths,
+    workOrderScriptPaths:next.workOrderScriptPaths??previous.workOrderScriptPaths,
     useRuntimeNative:next.useRuntimeNative===undefined?previous.useRuntimeNative:next.useRuntimeNative,
     nativeSkills:next.nativeSkills===undefined?previous.nativeSkills:next.nativeSkills});
 }
@@ -57,11 +69,11 @@ export function completeConfig(c:DraftConfig) {
   if(!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(c.agentId)||c.agentId.startsWith('mg-')) throw new BadRequestException('智能体标识须使用英文小写和连字符，mg- 为平台保留前缀。');
   requireAssemblyVersion(c.version);
   if(!/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(c.capability)||c.capability.startsWith('platform.')) throw new BadRequestException('能力需使用以点分隔的业务标识。');
-  if(!c.displayName||!c.description||!c.workflow||!c.criteria.length) throw new BadRequestException('请补全名称、用途、业务流程和验收条件。');
+  if(!c.displayName||!c.description||!c.workflow) throw new BadRequestException('请补全名称、用途和工作步骤。');
   if(c.capabilities.includes(c.capability)) throw new BadRequestException('智能体不能将自己声明为委托能力。');
 }
 export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgrading=false) {
-  const config=normalizeDraft({...record(proposal),useRuntimeNative:existing.useRuntimeNative});
+  const config=editedDraft({...record(proposal),useRuntimeNative:existing.useRuntimeNative},existing);
   if(upgrading) {
     config.agentId=existing.agentId;
     config.version=existing.version;
@@ -72,7 +84,7 @@ export function confirmedProposal(existing:DraftConfig,proposal:unknown,upgradin
   if(nativeSkills.length) config.nativeSkills=nativeSkills;
   return {config,suggestions};
 }
-export type Assertion={name:string;required:boolean;passed:boolean;message:string};
+export type Assertion=import('../../../../packages/assembled-agent/src/types.js').AssertionReport;
 type TestedRun = {candidateId:string;packageDigest:string;assertions:{required:boolean;passed:boolean}[]};
 export function assertTestedSnapshot(c:{id:string;packageDigest:string},run:TestedRun) {
   if(c.id!==run.candidateId||c.packageDigest!==run.packageDigest) throw new ConflictException('试跑记录与所选候选快照不匹配。');

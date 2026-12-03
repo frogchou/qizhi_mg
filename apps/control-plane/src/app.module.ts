@@ -5,6 +5,10 @@ import { AssemblyController } from './assembly/assembly.controller.js';
 import { AssemblyResourcesService } from './assembly/resources.service.js';
 import { AssemblyResourcesController, AssemblyResourceBrokerController } from './assembly/resources.controller.js';
 import { AssemblyTrials } from './assembly/trials.js';
+import { AssemblyPlatformAuthGuard } from './assembly-platform/platform-auth.guard.js';
+import { AssemblyPlatformController } from './assembly-platform/releases.controller.js';
+import { PlatformReleases } from './assembly-platform/releases.js';
+import { AssemblyPlatformTrialsController } from './assembly-platform/trials.controller.js';
 import type { DataSource } from 'typeorm';
 
 import { CodexCliRunner, type CodexRunner } from '../../../packages/codex-runtime/src/index.js';
@@ -16,6 +20,9 @@ import { InstanceEventsController } from './internal/instance-events.controller.
 import { InstanceEventsService } from './internal/instance-events.service.js';
 import { InstanceResultsController } from './internal/instance-results.controller.js';
 import { InstanceResultsService } from './internal/instance-results.service.js';
+import { TransactionFilesController } from './internal/transaction-files.controller.js';
+import { TransactionWorkFilesController } from './internal/transaction-work-files.controller.js';
+import { TaskWorkNotesController } from './internal/task-work-notes.controller.js';
 import { TaskActivityPublisher, TaskActivityService } from './observability/task-activity.service.js';
 import { TaskEventStreamController } from './observability/task-events.controller.js';
 import { OperationalLogger } from './observability/operational-logger.js';
@@ -38,8 +45,10 @@ import { TaskInteractionService } from './tasks/task-interaction.service.js';
 import { TASK_RUNTIME_CONFIG, TaskService, type TaskRuntimeConfig } from './tasks/tasks.service.js';
 import { TasksController } from './tasks/tasks.controller.js';
 import { TaskInputsController } from './tasks/task-inputs.controller.js';
+import { TransactionsService } from './transactions/transactions.service.js';
+import { TransactionsController } from './transactions/transactions.controller.js';
 
-export type AppModuleOptions = { dataSource: DataSource; adminTokenHash: string; nodeManager: NodeManagerClient; acceptanceRunner?: CodexRunner; assemblyRunner?:CodexRunner; taskRuntime?: TaskRuntimeConfig };
+export type AppModuleOptions = { dataSource: DataSource; adminTokenHash: string; nodeManager: NodeManagerClient; acceptanceRunner?: CodexRunner; assemblyRunner?:CodexRunner; transactionRunner?:CodexRunner; taskRuntime?: TaskRuntimeConfig };
 const CODEX_RUNNER = Symbol('CODEX_RUNNER');
 
 @Module({})
@@ -47,13 +56,16 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
+      controllers: [AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+        TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
+        AssemblyPlatformAuthGuard,
+        PlatformReleases,
         FactoryService,
         AssemblyResourcesService,
-        {provide:AssemblyService,useFactory:(db:DataSource,cfg:TaskRuntimeConfig,res:AssemblyResourcesService,registry:RegistryService,w:TaskWorkspaceService,i:TaskInputService,s:TaskSessionService,sch:TaskSchedulerService,a:TaskActivityService)=>
-          new AssemblyService(db,cfg,res,registry,new AssemblyTrials(db,w,i,s,sch,a,process.env.MG_ASSEMBLY_ROOT||join(dirname(cfg.workspaceRoot),'assembly')),options.assemblyRunner),
-          inject:[CONTROL_PLANE_DATA_SOURCE,TASK_RUNTIME_CONFIG,AssemblyResourcesService,RegistryService,TaskWorkspaceService,TaskInputService,TaskSessionService,TaskSchedulerService,TaskActivityService]},
+        {provide:AssemblyService,useFactory:(db:DataSource,cfg:TaskRuntimeConfig,res:AssemblyResourcesService,registry:RegistryService,w:TaskWorkspaceService,i:TaskInputService,s:TaskSessionService,sch:TaskSchedulerService,a:TaskActivityService,transactions:TransactionsService)=>
+          new AssemblyService(db,cfg,res,registry,new AssemblyTrials(db,w,i,s,sch,a,process.env.MG_ASSEMBLY_ROOT||join(dirname(cfg.workspaceRoot),'assembly'),transactions),options.assemblyRunner),
+          inject:[CONTROL_PLANE_DATA_SOURCE,TASK_RUNTIME_CONFIG,AssemblyResourcesService,RegistryService,TaskWorkspaceService,TaskInputService,TaskSessionService,TaskSchedulerService,TaskActivityService,TransactionsService]},
         { provide: CONTROL_PLANE_DATA_SOURCE, useValue: options.dataSource },
         { provide: NODE_MANAGER_CLIENT, useValue: options.nodeManager },
         { provide: OperationalLogger, useFactory: () => new OperationalLogger(), inject: [] },
@@ -61,20 +73,23 @@ export class AppModule {
         { provide: TaskActivityService, useFactory: (dataSource: DataSource, publisher: TaskActivityPublisher) => new TaskActivityService(dataSource, publisher), inject: [CONTROL_PLANE_DATA_SOURCE, TaskActivityPublisher] },
         { provide: StreamTicketService, useFactory: () => new StreamTicketService(), inject: [] },
         { provide: TASK_RUNTIME_CONFIG, useValue: options.taskRuntime ?? { ragflowBaseUrl: 'http://invalid', ragflowApiKey: '', datasetIds: [], workspaceRoot: '/tmp/middleground-workspaces' } },
-        { provide: TaskWorkspaceService, useFactory: (config: TaskRuntimeConfig) => new TaskWorkspaceService({ root: config.workspaceRoot }), inject: [TASK_RUNTIME_CONFIG] },
+        { provide: TaskWorkspaceService, useFactory: (config: TaskRuntimeConfig, db: DataSource) => new TaskWorkspaceService({ root: config.workspaceRoot, db }), inject: [TASK_RUNTIME_CONFIG, CONTROL_PLANE_DATA_SOURCE] },
         { provide: TaskInputService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, config: TaskRuntimeConfig) => new TaskInputService(dataSource, workspaces, { workspaceRoot: config.workspaceRoot, maxFileBytes: config.taskInputMaxFileBytes, maxInputCount: config.taskInputMaxCount, maxTotalBytes: config.taskInputMaxTotalBytes }), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TASK_RUNTIME_CONFIG] },
         { provide: TaskArtifactService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService) => new TaskArtifactService(dataSource, workspaces), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService] },
         { provide: TaskSessionService, useFactory: (workspaces: TaskWorkspaceService) => new TaskSessionService(workspaces), inject: [TaskWorkspaceService] },
         { provide: TaskInteractionService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, activities: TaskActivityService, inputs: TaskInputService) => new TaskInteractionService(dataSource, workspaces, sessions, activities, inputs), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TaskActivityService, TaskInputService] },
         { provide: TaskSchedulerService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, config: TaskRuntimeConfig, activities: TaskActivityService, interactions: TaskInteractionService) => new TaskSchedulerService(dataSource, workspaces, sessions, options.nodeManager as unknown as NodeManagerLauncher, { workspaceRoot: config.workspaceRoot, callbackBaseUrl: config.callbackBaseUrl ?? 'http://127.0.0.1:3010', runtimeRoot: config.instanceRuntimeRoot, environment: { RAGFLOW_BASE_URL: config.ragflowBaseUrl, RAGFLOW_API_KEY: config.ragflowApiKey, RAGFLOW_DATASET_IDS: config.datasetIds.join(',') } }, activities, interactions, options.acceptanceRunner), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TASK_RUNTIME_CONFIG, TaskActivityService, TaskInteractionService] },
         { provide: CODEX_RUNNER, useFactory: () => new CodexCliRunner(), inject: [] },
+        { provide: TransactionsService, useFactory: (db:DataSource,w:TaskWorkspaceService,a:TaskArtifactService,runner:CodexRunner,logger:OperationalLogger) =>
+          new TransactionsService(db,w,a,options.transactionRunner ?? runner,logger),
+          inject: [CONTROL_PLANE_DATA_SOURCE,TaskWorkspaceService,TaskArtifactService,CODEX_RUNNER,OperationalLogger] },
         { provide: CodexPlannerService, useFactory: (runner: CodexRunner, config: TaskRuntimeConfig) => new CodexPlannerService(runner, config.codexPlannerTimeoutMs), inject: [CODEX_RUNNER, TASK_RUNTIME_CONFIG] },
         { provide: ADMIN_TOKEN_HASH, useValue: options.adminTokenHash },
         AdminAuthGuard,
         RegistryService,
         { provide: AgentPackageDiscoveryService, useFactory: (registry: RegistryService, config: TaskRuntimeConfig) => new AgentPackageDiscoveryService(registry, { root: config.agentPackageRoot ?? join(process.cwd(), 'agents') }), inject: [RegistryService, TASK_RUNTIME_CONFIG] },
         CapabilityCatalogService,
-        { provide: PlanningService, useFactory: (dataSource: DataSource, catalog: CapabilityCatalogService, planner: CodexPlannerService, workspaces: TaskWorkspaceService, sessions: TaskSessionService, activities: TaskActivityService) => new PlanningService(dataSource, catalog, planner, workspaces, sessions, activities), inject: [CONTROL_PLANE_DATA_SOURCE, CapabilityCatalogService, CodexPlannerService, TaskWorkspaceService, TaskSessionService, TaskActivityService] },
+        { provide: PlanningService, useFactory: (dataSource: DataSource, catalog: CapabilityCatalogService, planner: CodexPlannerService, workspaces: TaskWorkspaceService, sessions: TaskSessionService, activities: TaskActivityService, transactions: TransactionsService) => new PlanningService(dataSource, catalog, planner, workspaces, sessions, activities, transactions), inject: [CONTROL_PLANE_DATA_SOURCE, CapabilityCatalogService, CodexPlannerService, TaskWorkspaceService, TaskSessionService, TaskActivityService, TransactionsService] },
         { provide: TaskOrchestrationService, useFactory: (dataSource: DataSource, planning: PlanningService, scheduler: TaskSchedulerService, sessions: TaskSessionService, activities: TaskActivityService, logger: OperationalLogger) => new TaskOrchestrationService(dataSource, planning, scheduler, sessions, activities, logger), inject: [CONTROL_PLANE_DATA_SOURCE, PlanningService, TaskSchedulerService, TaskSessionService, TaskActivityService, OperationalLogger] },
         { provide: TaskRecoveryService, useFactory: (dataSource: DataSource, scheduler: TaskSchedulerService, sessions: TaskSessionService, orchestration: TaskOrchestrationService, activities: TaskActivityService) => new TaskRecoveryService(dataSource, scheduler, sessions, orchestration, activities), inject: [CONTROL_PLANE_DATA_SOURCE, TaskSchedulerService, TaskSessionService, TaskOrchestrationService, TaskActivityService] },
         { provide: TaskLivenessService, useFactory: (dataSource: DataSource, scheduler: TaskSchedulerService, sessions: TaskSessionService, activities: TaskActivityService, logger: OperationalLogger) => new TaskLivenessService(dataSource, scheduler, options.nodeManager as unknown as NodeManagerLauncher, sessions, activities, logger), inject: [CONTROL_PLANE_DATA_SOURCE, TaskSchedulerService, TaskSessionService, TaskActivityService, OperationalLogger] },

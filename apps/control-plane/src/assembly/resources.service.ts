@@ -9,14 +9,17 @@ import { publicOption } from '../../../../packages/codex-runtime/src/writing-res
 import { registryAudit } from '../registry/agent-retirement.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
+import { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import { dispatchTool, leaseScope, lockedRow, parseInvocation, parseLease, type BrokerInvocation } from './resources.broker.js';
 import { addVersion, catalog, checkState, parseResource, prepareRow, publicResource, rawSelection, seedResources, type ResourceRow } from './resources.catalog.js';
 
 @Injectable()
 export class AssemblyResourcesService {
   private readonly root:string;
+  private readonly workspaces:TaskWorkspaceService;
   constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly db:DataSource,@Inject(TASK_RUNTIME_CONFIG) config:TaskRuntimeConfig) {
     this.root=resolve(process.env.MG_ASSEMBLY_RESOURCE_ROOT || join(dirname(config.workspaceRoot),'assembly-resources'));
+    this.workspaces=new TaskWorkspaceService({root:config.workspaceRoot, db});
   }
   private async inventory() {
     const installed=await catalog();
@@ -126,7 +129,7 @@ export class AssemblyResourcesService {
     });
   }
   async invoke(op:BrokerInvocation) {
-    try {return await dispatchTool(this.db,op);}
+    try {return await dispatchTool(this.db,op,this.workspaces);}
     catch(error) {
       if(error instanceof ForbiddenException || error instanceof ConflictException || error instanceof BadRequestException)
         await registryAudit(this.db.manager,'assembly-broker','assembly.tool_declined',{taskId:op.taskId,callerId:op.callerId,

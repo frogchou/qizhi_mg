@@ -2,9 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { decodePng } from './png.js';
+import { AssemblyPlatformLimitError, checkImageBytes, ImageBudgetConfigurationError, nativeSourceByteLimit } from './image-limits.js';
+import { pngDimensions } from './png.js';
 
-export const nativeImageByteLimit = 12 * 1024 * 1024;
+export const nativeImageByteLimit = nativeSourceByteLimit;
 export const sha256 = (bytes:Buffer|string) => createHash('sha256').update(bytes).digest('hex');
 export type NativeImageResult = {png:Buffer;threadId:string;turnId:string;itemId:string};
 export class ImageFault extends Error {}
@@ -47,11 +48,13 @@ export async function withImageWorkspace<T>(root:string, work:(cwd:string)=>Prom
   }
 }
 
-async function readRegular(path:string, limit:number, earliest?:number):Promise<Buffer> {
+async function readRegular(path:string, limit:number, source?:{earliest?:number}):Promise<Buffer> {
   const invalid = () => new ImageFault('原生图片文件的路径、时间、大小或类型不符。');
   const meta=await lstat(path);
-  if(!meta.isFile() || meta.nlink!==1 || meta.size<1 || meta.size>limit || !samePath(path,await realpath(path))
-    || (earliest!==undefined && meta.mtimeMs+mtimeResolutionMs<earliest)) throw invalid();
+  if(!meta.isFile() || meta.nlink!==1 || meta.size<1 || !samePath(path,await realpath(path))
+    || (source?.earliest!==undefined && meta.mtimeMs+mtimeResolutionMs<source.earliest)) throw invalid();
+  if(source)checkImageBytes(meta.size,'source');
+  if(meta.size>limit)throw invalid();
   const file=await open(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try {
     const unchanged=(stat:typeof meta) => stat.isFile() && stat.nlink===1 && stat.ino===meta.ino && stat.dev===meta.dev &&
@@ -70,8 +73,11 @@ async function readRegular(path:string, limit:number, earliest?:number):Promise<
 }
 
 function verifiedPng(png:Buffer) {
-  try { decodePng(png); }
-  catch { throw new ImageFault('原生工具保存的文件未通过 PNG 解码或超出像素上限。'); }
+  try { pngDimensions(png,'source'); }
+  catch(error) {
+    if(error instanceof AssemblyPlatformLimitError||error instanceof ImageBudgetConfigurationError)throw error;
+    throw new ImageFault('原生工具保存的文件未通过 PNG 解码。');
+  }
   return png;
 }
 export async function verifyEmptyImageRoots(cwd:string,home:string,threadId:string) {
@@ -94,7 +100,7 @@ export async function readNativePng(cwd:string,home:string,threadId:string,saved
   if ((!inWorkspace && !samePath(dirname(path),join(home,'generated_images',threadId))) || extname(path).toLowerCase()!=='.png') {
     throw new ImageFault('原生图片保存路径不属于本次会话。');
   }
-  return verifiedPng(await readRegular(path,nativeImageByteLimit,startedAt));
+  return verifiedPng(await readRegular(path,nativeImageByteLimit,{earliest:startedAt}));
 }
 
 const claimName='.native-image-submitted.json', resultName='.native-image-receipt.json', pngName='.native-image-verified.png';
@@ -147,11 +153,13 @@ export async function previousResult(root:string,digest:string):Promise<NativeIm
     const {threadId,turnId,itemId}=receipt;
     if(receipt.version!==1 || receipt.promptSha256!==digest || threadId!==claim.threadId || turnId!==claim.turnId ||
       !safeId(threadId) || !safeId(turnId) || !safeId(itemId)) throw new Error();
-    const png=await readRegular(join(root,pngName),nativeImageByteLimit);
+    const png=await readRegular(join(root,pngName),nativeImageByteLimit,{});
     if(png.length!==receipt.bytes || sha256(png)!==receipt.sha256) throw new Error();
     return {threadId,turnId,itemId,png:verifiedPng(png)};
   } catch(e) {
     if(e instanceof NativeImageSessionError) throw e;
+    if(e instanceof AssemblyPlatformLimitError)throw e.wrap(new NativeImageSessionError(e.message,false));
+    if(e instanceof ImageBudgetConfigurationError)throw new NativeImageSessionError(e.message,false);
     throw new NativeImageSessionError('原生图片回执或缓存文件损坏，无法安全重发。',false);
   }
 }

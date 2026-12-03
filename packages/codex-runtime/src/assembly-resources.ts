@@ -4,6 +4,7 @@ import { link, lstat, mkdir, readFile, realpath, unlink, writeFile } from 'node:
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
+import { quoteDescription, quoteDestination, quoteInput, quoteOutput, quoteToolId } from './quote-tool.js';
 import { measure, measureInputSchema, openNamedStdio, type McpEffect, type OpenMcpTool, type StdioBinding } from './writing-mcp.js';
 import { boundedText, digest, loadWritingCatalog, publicOption, type ResourceOption } from './writing-resources.js';
 import {
@@ -112,7 +113,7 @@ const providerSchema = Type.Object({
 },{additionalProperties:false});
 const installedSchema = Type.Object({mcpTools:Type.Array(providerSchema,{maxItems:128})},{additionalProperties:false});
 export type ProviderOption = ResourceOption & { effect:McpEffect; destination?:string };
-type PrivateProvider = ProviderOption & { revision:string; transport:StdioBinding | 'measure_text' | 'simulate_receipt'; files?:{file:string;sha256:string}[] };
+type PrivateProvider = ProviderOption & { revision:string; transport:StdioBinding | 'measure_text' | 'simulate_receipt' | 'confirmed_quote'; files?:{file:string;sha256:string}[] };
 export type AssemblyProviders = Awaited<ReturnType<typeof loadAssemblyProviders>>;
 export type ProviderDefinition = ProviderOption & { digest:string; inputSchema:JsonObject; outputSchema?:JsonObject };
 export function providerOption(value:ProviderOption):ProviderOption {
@@ -129,6 +130,9 @@ export async function loadAssemblyProviders() {
   const simulator = 'assembly.simulate_receipt';
   if (providers.has(simulator)) throw new Error('模拟适配器标识与已安装工具冲突。');
   providers.set(simulator,{id:simulator,label:'模拟回执',description:'记录本次预演的请求摘要并返回模拟回执。',effect:'simulate',revision:'1',transport:'simulate_receipt'});
+  if (providers.has(quoteToolId)) throw new Error('语录发布标识与已安装工具冲突。');
+  providers.set(quoteToolId,{id:quoteToolId,label:'发布已确认的语录',description:quoteDescription,effect:'external_write',
+    destination:quoteDestination,revision:'1',transport:'confirmed_quote'});
   const seededTools = [...providers.keys()];
   const config = process.env.MG_ASSEMBLY_MCP_CATALOG;
   if (config) {
@@ -150,6 +154,8 @@ export async function loadAssemblyProviders() {
 }
 
 async function openInstalled(provider:PrivateProvider):Promise<OpenMcpTool> {
+  if(provider.transport==='confirmed_quote')
+    return {inputSchema:quoteInput,outputSchema:quoteOutput,async call(){throw new Error('语录发布需要中台校验当前工单、用户确认及配图。');},close(){}};
   if (provider.transport === 'measure_text')
     return {inputSchema:measureInputSchema,call:async input => measure(input),close(){}};
   if (provider.transport === 'simulate_receipt')

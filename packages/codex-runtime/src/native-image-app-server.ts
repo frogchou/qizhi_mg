@@ -149,7 +149,7 @@ export class NativeImageAppServer {
     }
     const config=record((await this.call('config/read',{cwd,includeLayers:false})).config);
     const features=record(config.features);
-    if(config.web_search!=='disabled' || disabledFeatures.some(name=>features[name]===true) ||
+    if(config.web_search!=='disabled' || features.memories!==false || disabledFeatures.some(name=>features[name]===true) ||
       Object.values(record(config.mcp_servers)).some(server=>record(server).enabled!==false)) {
       throw new ImageFault('本机 Codex 无法隔离本次图片任务的工具。');
     }

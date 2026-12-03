@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import type { DataSource, EntityManager } from 'typeorm';
@@ -11,6 +11,9 @@ import { registryAudit } from '../registry/agent-retirement.js';
 import { trialAgent, trialCapability, trialVersion } from './rules.js';
 import { catalog, toolVersionDigest, type ResourceRow } from './resources.catalog.js';
 import { validateToolData } from './resources.validation.js';
+import { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
+import { quoteImage } from './quote-preview-files.js';
+import { buildQuotePreview, confirmationWord, quotePayload, quoteToolId, readQuoteCredential, sendConfirmedQuote, type QuotePreview } from './quote-publication.js';
 
 type Lease={instanceId:string;leaseToken:string;packageDigest:string};
 type Scope={taskId:string;callerId:string;lock:PinnedResources;trial:boolean;lease?:Lease};
@@ -22,7 +25,8 @@ const invocationSchema=Type.Object({...leaseProps,...callProps},{additionalPrope
 type Invocation=Static<typeof invocationSchema>;
 type Call=Pick<Invocation,'token'|'input'|'requestKey'>;
 export type BrokerInvocation=Scope & Call;
-export type ToolReceipt={resource:string;effect:McpEffect;mode:'real'|'simulated'|'unverified';provider?:string;result?:unknown;reason?:string};
+export type ToolReceipt={resource:string;effect:McpEffect;mode:'real'|'simulated'|'unverified';provider?:string;result?:unknown;reason?:string;
+  confirmation?:{title:string;question:string}};
 export function parseLease(input:unknown) {
   if (!Value.Check(leaseSchema,input)) throw new BadRequestException('请求需要有效的执行租约和包摘要。');
   return input;
@@ -87,13 +91,32 @@ async function openBinding(binding:ProviderDefinition) {
 }
 
 /** A durable dispatch claim survives process loss. A lost external receipt cannot trigger a second send on redelivery. */
-export async function dispatchTool(db:DataSource,op:BrokerInvocation):Promise<ToolReceipt> {
-  const fingerprint=digest(stableJson([op.token,op.input,op.lock.mcpTools.find(x=>resourceToken(x)===op.token)?.digest]));
+export async function dispatchTool(db:DataSource,op:BrokerInvocation,workspaces?:TaskWorkspaceService):Promise<ToolReceipt> {
+  let fingerprint=digest(stableJson([op.token,op.input,op.lock.mcpTools.find(x=>resourceToken(x)===op.token)?.digest]));
   const identity=[op.taskId,op.callerId,op.requestKey];
   const audit={taskId:op.taskId,callerId:op.callerId,requestKey:op.requestKey,resource:op.token};
+  let quote:QuotePreview|undefined;
   const start=await db.transaction(async manager=>{
     const decision=await policy(manager,op);
     validateToolData(decision.provider.inputSchema,op.input,'参数');
+    if(decision.provider.id===quoteToolId){
+      const payload=quotePayload(op.input);
+      if(payload.image && !workspaces)throw new BadRequestException('当前工单未配置配图工作区。');
+      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['quote-preview/'+op.taskId]);
+      const image=payload.image?await quoteImage(db,manager,op,workspaces!,payload.image):undefined;
+      quote=buildQuotePreview(payload,image,op.trial || decision.mode==='simulated');
+      const [answer]=await manager.query<{answer:{answer?:string}}[]>(`SELECT answer FROM task_interactions WHERE task_id=$1 AND task_node_id=$2 AND prompt=$3
+        AND title=$4 AND state IN ('answered','resumed') AND answered_by_subject IS NOT NULL ORDER BY requested_at DESC LIMIT 1`,
+        [op.taskId,op.callerId,quote.question,'确认发布语录']);
+      if(answer?.answer?.answer?.trim()!==confirmationWord){
+        const pending:ToolReceipt={resource:op.token,effect:'external_write',mode:'unverified',provider:quoteToolId};
+        if(answer)pending.reason='用户未确认这份定稿，未提交语录。';
+        else pending.confirmation={title:'确认发布语录',question:quote.question};
+        return {previous:pending};
+      }
+      // Different tool call IDs, restarts and sibling nodes may all attempt the same confirmed payload.
+      identity[1]='quote-publication';identity[2]=quote.digest;fingerprint=quote.digest;
+    }
     const [added]=await manager.query(`INSERT INTO assembly_tool_receipts(task_id,caller_id,request_key,fingerprint,status)
       VALUES ($1,$2,$3,$4,'dispatching') ON CONFLICT DO NOTHING RETURNING request_key`,[...identity,fingerprint]);
     if(!added) {
@@ -118,7 +141,14 @@ export async function dispatchTool(db:DataSource,op:BrokerInvocation):Promise<To
       const current=await policy(manager,op,true);
       if(current.mode!==decision.mode || current.adapter?.digest!==decision.adapter?.digest)throw new ConflictException('工具执行范围已变化。');
       const receipt:ToolReceipt={resource:op.token,effect:decision.provider.effect,mode:decision.mode};
-      if(opened && decision.adapter) {
+      if(quote && opened && decision.adapter && decision.mode==='real'){
+        const credential=await readQuoteCredential();
+        sent=true;
+        const created=await sendConfirmedQuote(quote,credential);
+        validateToolData(decision.provider.outputSchema??{},created,'返回值');
+        receipt.provider=quoteToolId;
+        receipt.result={structuredContent:created,content:[{type:'text',text:'语录库已创建，编号 '+created.id+'。'}]};
+      } else if(opened && decision.adapter) {
         validateToolData(opened.inputSchema,op.input,'参数');
         sent=true;
         const result=await opened.call(op.input);
@@ -140,6 +170,7 @@ export async function dispatchTool(db:DataSource,op:BrokerInvocation):Promise<To
         WHERE task_id=$1 AND caller_id=$2 AND request_key=$3 AND status='dispatching'`,[...identity,uncertain?'indeterminate':'failed',JSON.stringify(receipt)]);
       await registryAudit(manager,'assembly-broker','assembly.tool_failed',{...audit,mode:receipt.mode,reason});
     });
+    if(!sent && error instanceof ServiceUnavailableException)throw error;
     if(error instanceof ConflictException || error instanceof ForbiddenException || error instanceof BadRequestException)throw error;
     throw new BadGatewayException(reason);
   } finally { opened?.close(); }
