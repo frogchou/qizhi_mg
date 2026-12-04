@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { join, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { Writable } from 'node:stream';
+import type { Readable, Writable } from 'node:stream';
 import { TaskFault } from './native-task-types.js';
 
 const directory = '/run/qizhi-native-fcc';
@@ -58,6 +58,7 @@ export function managedTaskProcess(work:string,settings:{allowImage:boolean;sear
   const handshake=child.stdio[3] as Writable;
   handshake.on('error',()=>{});
   handshake.end(JSON.stringify({socket:join(dirname(work),'app.sock'),token:session.token,settings}));
-  return child;
+  // Node's four-descriptor overload omits the three known stdio types.
+  return child as ChildProcessByStdio<Writable,Readable,null>;
 }
 export async function quiesceManagedTask(work:string) { await sessions.get(work)?.stop(); }
