@@ -28,23 +28,17 @@ class ManagedLauncherTest(unittest.TestCase):
         self.assertIn("work/.agents:/work/.agents",mounts)
         self.assertNotIn("/home/fcc", " ".join(args))
 
-    @unittest.skipUnless(Path("/proc/self/fdinfo").is_dir(),"Linux file descriptor mount IDs")
-    def test_cleaning_removes_untrusted_symlinks_without_following_them(self):
+    def test_cleanup_refuses_to_unmount_a_foreign_filesystem(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            allowed, other = root/"job", root/"other"
-            allowed.mkdir()
-            other.mkdir()
-            keep=other/"preserve"
-            keep.write_text("safe")
-            (allowed/"pointer").symlink_to(other,target_is_directory=True)
-            fd = os.open(allowed,os.O_RDONLY|os.O_DIRECTORY)
-            try:
-                launcher.empty(fd)
-            finally:
-                os.close(fd)
-            self.assertEqual(keep.read_text(),"safe")
-            self.assertEqual(list(allowed.iterdir()),[])
+            state=root/"state"
+            state.write_text("a"*32)
+            with patch.object(launcher,"control_state",return_value=state), patch.object(launcher,"trusted_path",side_effect=Path), \
+                 patch.object(launcher,"mount_identity",return_value="/dev/sda2 ext4"), patch.object(launcher,"admin") as actions:
+                with self.assertRaisesRegex(RuntimeError,"unexpected filesystem"):
+                    launcher.reap()
+                actions.assert_not_called()
+                self.assertTrue(state.exists())
 
 if __name__ == "__main__":
     unittest.main()

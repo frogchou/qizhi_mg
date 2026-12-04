@@ -1,14 +1,17 @@
 """Socket-activated launcher for one fcc task. Its privileged interface has no path or command arguments."""
-import errno
+import hmac
+import json
 import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import select
 import socket
 import struct
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -16,10 +19,15 @@ BASE = Path("/run/qizhi-native-fcc")
 ROOT = Path("/usr/local/lib/qizhi-native-fcc/root")
 
 
-def relay(path, header):
+def relay():
+    with os.fdopen(3,"rb") as pipe:
+        claim=json.loads(pipe.read(2048))
     with socket.socket(socket.AF_UNIX) as stream:
-        stream.connect(path)
-        stream.sendall(header.encode() + b"\n")
+        stream.connect(claim["socket"])
+        stream.sendall(claim["token"].encode() + b"\n")
+        if stream.recv(1)!=b"+":
+            raise RuntimeError("task sandbox connection declined")
+        stream.sendall(json.dumps(claim["settings"]).encode() + b"\n")
         readers = [stream, 0]
         while True:
             for source in select.select(readers, [], [])[0]:
@@ -38,8 +46,9 @@ def relay(path, header):
                     sys.stdout.buffer.flush()
 
 
-def peer_uid(sock):
-    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+def peer(sock):
+    pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return uid, Path("/proc",str(pid),"cgroup").read_bytes()
 
 
 def make_area(stage, gid):
@@ -47,75 +56,63 @@ def make_area(stage, gid):
     # the controller to create its own files, including transaction-library temporary files.
     for path, mode in [(stage, 0o700), (stage/"work", 0o1770), (stage/"work/inputs", 0o770),
                        (stage/"work/.agents", 0o770), (stage/"private", 0o770)]:
-        path.mkdir(mode=0o700)
+        if path != stage:
+            path.mkdir(mode=0o700)
         os.chown(path, 0, gid)
         path.chmod(mode)
 
 
-def mount_id(fd):
-    for line in Path("/proc/self/fdinfo/" + str(fd)).read_text().splitlines():
-        if line.startswith("mnt_id:"):
-            return int(line.split()[1])
-    raise RuntimeError("mount identity unavailable")
+def admin(args, **kwargs):
+    return subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          text=True,timeout=15,**kwargs)
 
 
-def empty(fd, keep=()):
-    for name in os.listdir(fd):
-        if name in keep:
-            continue
-        try:
-            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTDIR, errno.ELOOP):
-                raise
-            os.unlink(name, dir_fd=fd)
-            continue
-        try:
-            if mount_id(fd) != mount_id(child):
-                raise RuntimeError("unexpected nested mount")
-            empty(child)
-        finally:
-            os.close(child)
-        os.rmdir(name, dir_fd=fd)
+def owner_unit():
+    owner = Path("/proc/self/cgroup").read_text().strip().rsplit("/", 1)[-1]
+    if not re.fullmatch(r"qizhi-native-fcc@[a-zA-Z0-9_.:\\x-]+\.service", owner):
+        raise RuntimeError("launcher must run in its fixed socket-activated unit")
+    return owner
 
 
-def clean_area(stage, user):
-    # Never traverse job-created files as root. The privileged parent removes only
-    # the five fixed empty directories which the unprivileged worker cannot replace.
-    folders = [(stage/"work/inputs", ()), (stage/"work/.agents", ()), (stage/"private", ()),
-               (stage/"work", ("inputs", ".agents")), (stage, ("work", "private"))]
-    child = os.fork()
-    if child == 0:
-        try:
-            os.setgroups([])
-            os.setgid(user.pw_gid)
-            os.setuid(user.pw_uid)
-            for path, keep in folders:
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    empty(fd, keep)
-                finally:
-                    os.close(fd)
-        except Exception:
-            os._exit(1)
-        os._exit(0)
-    if os.waitpid(child, 0)[1]:
-        raise RuntimeError("private task cleanup failed")
-    for path, _ in folders:
-        path.rmdir()
+def control_state():
+    path=trusted_path(os.environ["RUNTIME_DIRECTORY"])
+    if path.parent!=Path("/run") or not path.name.startswith("qizhi-native-state-") or path.stat().st_mode & 0o077:
+        raise RuntimeError("untrusted broker state directory")
+    return path/"job"
+
+
+def mount_identity(stage):
+    result=admin(["/usr/bin/findmnt","--noheadings","--raw","--mountpoint",str(stage),"--output","SOURCE,FSTYPE"])
+    return result.stdout.strip() if result.returncode==0 else ""
+
+
+def reap():
+    state=control_state()
+    if not state.exists():return
+    key=trusted_path(state).read_text()
+    if not re.fullmatch("[a-f0-9]{32}",key):raise RuntimeError("invalid saved job id")
+    stage=BASE/("job-"+key)
+    # Never traverse the task's filesystem. PID 1 removes this one known tmpfs, including unreadable files.
+    identity=mount_identity(stage)
+    if identity:
+        if identity!="qizhi-native-"+key+" tmpfs":raise RuntimeError("unexpected filesystem at task mount")
+        admin(["/usr/bin/systemd-mount","--quiet","--umount",str(stage)],check=True)
+    if stage.exists():
+        if stage.is_symlink() or mount_identity(stage):raise RuntimeError("unexpected task mountpoint")
+        stage.rmdir()
+    state.unlink()
 
 
 def trusted_path(path):
-    resolved = Path(path).resolve(strict=True)
-    if any(item.stat().st_uid != 0 or item.stat().st_mode & 0o022 for item in [resolved, *resolved.parents]):
+    resolved = Path(path)
+    if not resolved.is_absolute() or resolved.resolve(strict=True)!=resolved or any(
+            item.is_symlink() or item.stat().st_uid != 0 or item.stat().st_mode & 0o022 for item in [resolved, *resolved.parents]):
         raise RuntimeError("system runtime path must be controlled by root")
     return resolved
 
 
 def service_args(stage, instance, user, vendor, node):
-    owner = Path("/proc/self/cgroup").read_text().strip().rsplit("/", 1)[-1]
-    if not re.fullmatch(r"qizhi-native-fcc@[a-zA-Z0-9_.:\\x-]+\.service", owner):
-        raise RuntimeError("launcher must run in its fixed socket-activated unit")
+    owner = owner_unit()
     readonly = ["/usr/bin", "/usr/lib", "/usr/lib64", str(vendor) + ":/opt/codex",
                 str(node) + ":/usr/local/bin/node", str(Path("/etc/resolv.conf").resolve()) + ":/etc/resolv.conf",
                 str(stage/"work/inputs") + ":/work/inputs", str(stage/"work/.agents") + ":/work/.agents"]
@@ -128,9 +125,9 @@ def service_args(stage, instance, user, vendor, node):
              "PrivateDevices=yes", "ProtectKernelTunables=yes", "ProtectKernelLogs=yes", "ProtectKernelModules=yes",
              "ProtectControlGroups=yes", "ProtectProc=invisible", "ProtectSystem=strict", "NoNewPrivileges=yes",
              "CapabilityBoundingSet=", "UMask=0077", "WorkingDirectory=/work", "ExitType=cgroup", "KillMode=control-group",
-             "TemporaryFileSystem=/tmp:rw,nodev,nosuid,mode=1777", "BindReadOnlyPaths=" + " ".join(readonly),
+             "TemporaryFileSystem=/tmp:rw,nodev,nosuid,mode=1777,size=128M,nr_inodes=8192", "BindReadOnlyPaths=" + " ".join(readonly),
              "BindPaths=" + str(stage/"work") + ":/work " + str(stage/"private") + ":/private",
-             "RuntimeMaxSec=6h", "TimeoutStopSec=3s"]
+             "MemoryMax=1G","TasksMax=192","CPUQuota=200%","RuntimeMaxSec=6h", "TimeoutStopSec=3s"]
     args = ["/usr/bin/systemd-run", "--quiet", "--collect", "--pipe", "--wait", "--service-type=exec", "--unit=" + instance]
     for prop in props:
         args.extend(["-p", prop])
@@ -139,25 +136,34 @@ def service_args(stage, instance, user, vendor, node):
 
 def serve(control, vendor_path, node_path):
     user = pwd.getpwnam("fcc")
-    if os.getuid() != 0 or peer_uid(control) != user.pw_uid:
+    caller = peer(control)
+    if os.getuid() != 0 or caller[0] != user.pw_uid:
         raise RuntimeError("unexpected peer")
     vendor, node = trusted_path(vendor_path), trusted_path(node_path)
     trusted_path(ROOT/"entry.cjs")
-    trusted_path(BASE)
+    if trusted_path(BASE).stat().st_mode & 0o077 != 0o011:
+        raise RuntimeError("socket directory must be root-owned and search-only for peers")
     key = uuid.uuid4().hex
+    token = secrets.token_hex(32)
     stage, unit = BASE/("job-" + key), "qizhi-codex-" + key + ".service"
+    state=control_state()
+    with state.open("x") as info:info.write(key)
+    stage.mkdir(mode=0o700)
+    owner=owner_unit()
+    admin(["/usr/bin/systemd-mount","--quiet","--collect","--tmpfs","--options=mode=0700,nosuid,nodev,size=256M,nr_inodes=16384",
+           "--property=BindsTo="+owner,"--property=After="+owner,"qizhi-native-"+key,str(stage)],check=True)
+    if mount_identity(stage)!="qizhi-native-"+key+" tmpfs":raise RuntimeError("private task tmpfs missing")
     make_area(stage, user.pw_gid)
     path = stage/"app.sock"
     process = None
     def stop():
         nonlocal process
         if process is not None:
-            if process.poll() is None:
-                action = subprocess.run(["/usr/bin/systemctl", "stop", unit], stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, timeout=12)
-                if action.returncode and process.poll() is None:
-                    # The client may have connected immediately before PID 1 registered the new unit.
-                    process.wait(timeout=5)
+            for _ in range(5):
+                if process.poll() is not None or admin(["/usr/bin/systemctl", "stop", unit]).returncode==0:
+                    break
+                # A disconnect can race registration with PID 1.
+                time.sleep(0.1)
             process.wait(timeout=10)
             process = None
     with socket.socket(socket.AF_UNIX) as listener:
@@ -167,7 +173,7 @@ def serve(control, vendor_path, node_path):
             path.chmod(0o660)
             listener.listen(1)
             stage.chmod(0o1770)
-            control.sendall(stage.name.encode() + b"\n")
+            control.sendall((stage.name+" "+token+"\n").encode())
             readers = [control, listener]
             while True:
                 ready = select.select(readers, [], [], 6*3600 if process else 120)[0]
@@ -192,21 +198,29 @@ def serve(control, vendor_path, node_path):
                 elif listener in ready:
                     client, _ = listener.accept()
                     with client:
-                        if peer_uid(client) != user.pw_uid:
+                        if peer(client) != caller:
                             continue
+                        client.settimeout(2)
+                        try:presented=client.recv(65,socket.MSG_WAITALL)
+                        except TimeoutError:continue
+                        if not hmac.compare_digest(presented,token.encode()+b"\n"):
+                            continue
+                        client.settimeout(None)
+                        client.sendall(b"+")
                         process = subprocess.Popen(service_args(stage, unit, user, vendor, node), stdin=client, stdout=client,
                                                    stderr=subprocess.DEVNULL, env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
                     readers = [control]
         finally:
             stop()
-            path.unlink(missing_ok=True)
-            clean_area(stage, user)
+            reap()
     control.sendall(b"released\n")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "relay":
-        relay(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 2 and sys.argv[1] == "relay":
+        relay()
+    elif len(sys.argv) == 2 and sys.argv[1] == "reap" and os.getuid()==0:
+        reap()
     elif len(sys.argv) == 4 and sys.argv[1] == "serve":
         with socket.socket(fileno=0) as control_socket:
             serve(control_socket, sys.argv[2], sys.argv[3])

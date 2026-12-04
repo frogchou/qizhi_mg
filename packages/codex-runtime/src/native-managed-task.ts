@@ -2,11 +2,12 @@ import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { join, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { Writable } from 'node:stream';
 import { TaskFault } from './native-task-types.js';
 
 const directory = '/run/qizhi-native-fcc';
 const fault = () => new TaskFault('节点的受管 Codex 隔离服务未能确认任务目录或进程状态。');
-const sessions = new Map<string, {stop:()=>Promise<void>}>();
+const sessions = new Map<string, {stop:()=>Promise<void>; token:string}>();
 
 export function managedLauncher() {
   const selection=process.env.MG_NATIVE_TASK_LAUNCHER ?? 'bubblewrap';
@@ -32,15 +33,16 @@ export async function allocateManagedArea() {
   }
   ctl.on('error',()=>reader.close());
   try {
-    const name=await nextLine();
-    if (!/^job-[a-f0-9]{32}$/.test(name)) throw fault();
+    const claim=/^(job-[a-f0-9]{32}) ([a-f0-9]{64})$/.exec(await nextLine());
+    if (!claim) throw fault();
+    const [,name,token]=claim;
     const stage=join(directory,name), work=join(stage,'work');
     let stopped:Promise<void>|undefined;
     const stop=()=>stopped??=(async()=>{
       ctl.write('stop\n');
       if(await nextLine()!=='stopped') throw fault();
     })();
-    sessions.set(work,{stop});
+    sessions.set(work,{stop,token});
     return {stage,close:async()=>{
       try {await stop();ctl.write('release\n');if(await nextLine()!=='released')throw fault();}
       finally {sessions.delete(work);ctl.destroy();reader.close();}
@@ -49,8 +51,13 @@ export async function allocateManagedArea() {
 }
 
 export function managedTaskProcess(work:string,settings:{allowImage:boolean;search:string;model?:string}) {
-  if(!sessions.has(work)) throw fault();
-  return spawn('/usr/bin/python3',['-I','-S',join(__dirname,'native-managed-launcher.py'),'relay',join(dirname(work),'app.sock'),JSON.stringify(settings)],
-    {cwd:work,env:{},stdio:['pipe','pipe','ignore'],detached:true});
+  const session=sessions.get(work);
+  if(!session) throw fault();
+  const child=spawn('/usr/bin/python3',['-I','-S',join(__dirname,'native-managed-launcher.py'),'relay'],
+    {cwd:work,env:{},stdio:['pipe','pipe','ignore','pipe'],detached:true});
+  const handshake=child.stdio[3] as Writable;
+  handshake.on('error',()=>{});
+  handshake.end(JSON.stringify({socket:join(dirname(work),'app.sock'),token:session.token,settings}));
+  return child;
 }
 export async function quiesceManagedTask(work:string) { await sessions.get(work)?.stop(); }
