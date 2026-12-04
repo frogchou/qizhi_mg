@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 
 import type { InstanceLaunchSpec, ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from './supervisor.js';
+import { WorkerViews } from './worker-views.js';
 
 export interface CommandRunner { run(command: string, args: string[]): Promise<void>; }
 
@@ -24,7 +25,8 @@ export function configuredWorkerUid(user: string | undefined, lookup = (name: st
 }
 
 export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor {
-  public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid?: string) {}
+  public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid?: string,
+    private readonly views = WorkerViews.configured(workerUid, process.env)) {}
 
   private identityOptions(): string[] {
     // The scheduler can supply its own CODEX_HOME in EnvironmentFile. A selected worker uses its own login.
@@ -37,6 +39,7 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
     await this.runner.run('systemd-run', [
       this.workerUid ? '--service-type=exec' : '--no-block',
       ...this.identityOptions(),
+      ...(await this.views?.options(spec.packagePath, spec.workingDirectory) ?? []),
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
       `--property=EnvironmentFile=${spec.environmentFile}`,
@@ -51,7 +54,8 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
 
   public async selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void> {
     const suffix = `${spec.agentId}-${spec.version}`.replace(/[^A-Za-z0-9-]/g, '-');
-    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(), `--unit=mg-self-check-${suffix}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
+    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(), ...(await this.views?.options(spec.packagePath) ?? []),
+      `--unit=mg-self-check-${suffix}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
   }
 }
 

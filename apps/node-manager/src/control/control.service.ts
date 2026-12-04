@@ -20,18 +20,21 @@ export class ControlService {
 
   public async startInstance(request: StartInstanceRequest): Promise<StartedInstance> {
     let command:string[];
+    let packagePath:string|undefined;
     if(request.trial) {
       const {candidateId,packageDigest}=request.trial;
       if(request.agentId!=='mg-assembly-trial'||request.version!=='1.0.0'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(candidateId)) throw new Error('试跑候选标识无效。');
-      command=await assembledCommand(join(process.env.MG_ASSEMBLY_ROOT||'/home/middleground/data/assembly','candidates',candidateId),packageDigest,'--trial');
+      packagePath=join(process.env.MG_ASSEMBLY_ROOT||'/home/middleground/data/assembly','candidates',candidateId);
+      command=await assembledCommand(packagePath,packageDigest,'--trial');
     } else {
       const record = await this.dependencies.catalog.find(request.agentId, request.version);
       if (!record || record.status !== 'ready' || request.agentId==='mg-assembly-trial') throw new Error('Only ready agent versions may be started.');
       const assembled=record.packageDigest || (record.packagePath && basename(record.packagePath).startsWith('mg-assembled-'));
+      packagePath=record.packagePath;
       command=assembled?await assembledCommand(record.packagePath,record.packageDigest,request.withinTrial?'--trial':undefined):record.entryCommand;
     }
     try {
-      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile, command });
+      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile, packagePath, command });
       this.log('instance_launch_accepted', { instanceId: request.instanceId, agentId: request.agentId, version: request.version, unitName: started.unitName });
       return started;
     } catch (error) {
