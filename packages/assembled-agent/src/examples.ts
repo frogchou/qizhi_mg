@@ -254,7 +254,7 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
   for (let turn=hasEntry?1:0;;turn++) {
     signal?.throwIfAborted();
     const decision=await isolated({image:snapshot.image,code:snapshot.code,job,signal});
-    action=checkedAction(job.native?canonicalNativeExports(decision,job.native.artifacts):decision,snapshot.resultSchema,native);
+    action=checkedAction(job.native?canonicalNativeExports(decision,job.native.artifacts):decision,snapshot.resultSchema,native,job.native?.artifacts);
     if (action.kind==='runtime' && !nativeSelected) throw new Error('自动用例调用了未选用的原生生图能力。');
     if (action.kind==='capability') {
       const requested=action.capability;
@@ -280,7 +280,10 @@ async function runExample(test:Example,snapshot:Awaited<ReturnType<typeof execut
     if (job.reply.kind==='runtime') issuedRefs.set(job.reply.artifacts[0].ref,{name:'source.png',mediaType:'image/png',bytes:fixturePng});
   }
   if (action.kind==='finish') {
-    if(native){action=selectNativeFinish(action,handoff);checkContract(snapshot.resultSchema,action.output,'业务输出');}
+    if(native){
+      action=selectNativeFinish(action,handoff,true,job.native);
+      checkedAction(action,snapshot.resultSchema,true);
+    }
     const output={...action.output};
     delete output.assemblyVerification;
     action={...action,output};

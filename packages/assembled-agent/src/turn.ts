@@ -42,7 +42,7 @@ const ActionSchema=Type.Union([
   Type.Object({kind:Type.Literal('capability'),capability:text(160),reason:text(1_000),input:data,state,
     files:Type.Optional(Type.Array(Type.Object({...fields,target:Type.String({pattern:'^[A-Za-z][A-Za-z0-9_.-]{0,159}$'})},obj),{minItems:1,maxItems:8}))},obj),
 ]);
-export function checkedAction(value:unknown,resultSchema:TSchema,nativeSession=false):Action {
+export function checkedAction(value:unknown,resultSchema:TSchema,nativeSession=false,collected:readonly {name:string}[]=[]):Action {
   const decision=object(value)?ActionSchema.anyOf.find(schema=>schema.properties.kind.const===value.kind):undefined;
   checkContract(decision??ActionSchema,value,'候选业务决定');
   const action=value as Action;
@@ -54,7 +54,7 @@ export function checkedAction(value:unknown,resultSchema:TSchema,nativeSession=f
     if (action.delivery) {
       boundedJson(action.delivery,768*1024,'交付清单');
       const exports = [...action.artifacts ?? [], ...action.runtimeArtifacts ?? []];
-      const error = deliveryFileError(action.delivery,exports.map(file => 'outputs/'+file.name));
+      const error = deliveryFileError(action.delivery,[...exports,...collected].map(file => 'outputs/'+file.name));
       if (error) throw new Error(error);
     }
     checkContract(resultSchema,action.output,'业务输出');

@@ -224,7 +224,7 @@ export function previewOutput(output:Row,handoff:NativeHandoff,includeReview=tru
   return includeReview?withPreviewReview(preview,handoff):preview;
 }
 
-export function selectNativeFinish(action:Finish,handoff?:NativeHandoff,legacyFormats=true):Finish {
+function selectDeclaredFinish(action:Finish,handoff?:NativeHandoff,legacyFormats=true):Finish {
   if(legacyFormats&&missingNativeDelivery(action.output)&&!action.runtimeArtifacts?.length&&!action.artifacts?.length&&(!handoff||handoff.issue||!handoff.preview)){
     const answer=handoff?.issue??(action.output.status==='image_unverified'?'缺少与实际图片字节一致的完整解码或成品检查结果。':'当前交付缺少已核验的成品。');
     return {kind:'finish',output:{status:action.output.status,answer,
@@ -244,4 +244,50 @@ export function selectNativeFinish(action:Finish,handoff?:NativeHandoff,legacyFo
     if(!exports.length&&!action.artifacts?.length)return {...action,runtimeArtifacts:handoff.files.map(({ref,name})=>({ref,name}))};
   }
   return {...action,...(exports.length?{runtimeArtifacts:selected}:{})};
+}
+
+/** Links from older packages select only independently collected output bytes. Never open a link. */
+function linkedOutputPaths(text:string) {
+  const paths=new Set<string>();
+  for(const match of text.matchAll(/\]\((?:sandbox:)?(?:\/work\/outputs\/|outputs\/)([^)\r\n]+)\)/gu)){
+    try { paths.add(decodeURIComponent(match[1]).normalize('NFC')); } catch { /* Malformed link. */ }
+  }
+  return paths;
+}
+
+export function selectNativeFinish(action:Finish,handoff?:NativeHandoff,legacyFormats=true,reply?:NativeReply):Finish {
+  const selected=selectDeclaredFinish(action,handoff,legacyFormats);
+  if(!reply||legacyFormats&&missingNativeDelivery(selected.output))return selected;
+  const directoryMode=reply.artifacts.some(file=>file.sourceName?.startsWith('final/'));
+  const links=directoryMode||handoff?new Set<string>():linkedOutputPaths(reply.text);
+  // A later round may replace the same logical final file after a clarification.
+  const latest=new Map<string,NativeFile>();
+  for(const file of reply.artifacts){
+    const path=(file.sourceName??file.name).normalize('NFC');
+    if(path.startsWith('final/')||(!file.nativeImage&&links.has(path)))latest.set(path,file);
+  }
+  if(!latest.size)return selected;
+  const finalRefs=new Set(Array.from(latest.values(),file=>file.ref));
+  const declared=selected.runtimeArtifacts??[];
+  const exports=declared.filter(entry=>!directoryMode||finalRefs.has(entry.ref));
+  const omitted=new Set(declared.filter(entry=>!exports.includes(entry)).map(entry=>'outputs/'+entry.name));
+  const key=(name:string)=>name.normalize('NFC').toLowerCase();
+  const taken=new Set([...selected.artifacts??[],...exports].map(item=>key(item.name)));
+  const items=selected.delivery?.items.filter(item=>item.kind!=='file'||!omitted.has(item.path));
+  for(const file of latest.values()){
+    let entry=exports.find(item=>item.ref===file.ref);
+    if(!entry){
+      let name=file.name, suffix=2;
+      while(taken.has(key(name))){
+        const prefix=String(suffix++)+'-', ext=posix.extname(file.name);
+        name=fileName(prefix+posix.basename(file.name,ext).slice(0,180-prefix.length-ext.length)+ext);
+      }
+      taken.add(key(name));
+      entry={ref:file.ref,name};
+      exports.push(entry);
+    }
+    const path='outputs/'+entry.name;
+    if(items&&!items.some(item=>item.kind==='file'&&item.path===path))items.push({kind:'file',path});
+  }
+  return {...selected,runtimeArtifacts:exports,...(items?{delivery:{version:1,items}}:{})};
 }

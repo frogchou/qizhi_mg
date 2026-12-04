@@ -69,6 +69,31 @@ it('starts with the complete original commission and only the granted bytes, ret
   expect(replay).toMatchObject({status:'succeeded',output:{answer:'资料已核对'}});expect(nativeTask).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  {label:'final directory',text:'交付已完成。',files:['final/汇总.csv','final/附件/测量.raw','scratch/临时草稿.txt'],expected:['汇总.csv','测量.raw']},
+  {label:'legacy link',text:'[下载清单](/work/outputs/汇总.csv)',files:['汇总.csv','临时草稿.txt'],expected:['汇总.csv']},
+])('publishes verified files for a text-only package using the $label',async({text,files,expected})=>{
+  const opts=await build(config,{...candidate,source:`export function run(job){
+    return {kind:'finish',output:{answer:job.native.text},delivery:{version:1,items:[{kind:'text',body:job.native.text,format:'markdown'}]}};
+  }`});
+  const bytes=Buffer.from([0,9,255,1]);
+  const nativeTask=vi.fn(async()=>({...nativeResult(text),files:files.map(name=>({name,mediaType:'application/octet-stream',bytes}))}));
+  const result=await runEnvelope({...opts,nativeTask});
+  if(result.status!=='succeeded')throw new Error(JSON.stringify(result));
+  const paths=expected.map(name=>'outputs/'+name);
+  expect(result.artifacts.map(file=>file.path)).toEqual(paths);
+  expect(result.delivery?.items.filter(item=>item.kind==='file').map(item=>item.path)).toEqual(paths);
+  for(const path of paths)expect(await readFile(join(workspacePath,path))).toEqual(bytes);
+  expect(await runEnvelope({...opts,nativeTask})).toMatchObject({status:'succeeded',artifacts:result.artifacts});
+  expect(nativeTask).toHaveBeenCalledTimes(1);
+});
+
+it('keeps scratch files out of final delivery even when a package echoes every native file reference',async()=>{
+  const opts=await build(),bytes=Buffer.from('example');
+  const nativeTask=async()=>({...nativeResult('已交付'),files:['final/报告.data','scratch/中间结果.txt'].map(name=>({name,mediaType:'application/octet-stream',bytes}))});
+  expect(await runEnvelope({...opts,nativeTask})).toMatchObject({status:'succeeded',artifacts:[{path:'outputs/报告.data'}]});
+});
+
 it('exports ordinary files and a proven PNG by opaque reference and retains exact session and image provenance',async()=>{
   vi.stubEnv('MG_ASSEMBLY_NATIVE_SKILLS','["codex.imagegen"]');
   const opts=await build(),csv=Buffer.from('账龄,笔数\n30,2');

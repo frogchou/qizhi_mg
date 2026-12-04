@@ -81,7 +81,7 @@ export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'f
   const stage=managed?.stage ?? await mkdtemp(join(root, '.native-task-work-'));
   try {
     const work = join(stage, 'work'), home = join(stage, 'private');
-    await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs'), {recursive:true}),
+    await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs','final'), {recursive:true}),
       mkdir(join(work,'.agents','skills'), {recursive:true}), mkdir(home,{recursive:true})]);
     for(const script of validatedPackageScripts(input.packageScripts??[])){
       const path=join(work,'inputs','package',artifactPath(script.path));

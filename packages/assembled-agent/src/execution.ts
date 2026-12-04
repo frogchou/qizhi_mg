@@ -220,9 +220,12 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
     const decision=pending??await (input.isolated??snapshot.isolated)({image:snapshot.image,code:snapshot.code,job,signal:input.signal});
     pending=undefined;
     input.signal?.throwIfAborted();
-    let action=checkedAction(native?canonicalNativeExports(decision,job.native!.artifacts):decision,snapshot.resultSchema,native);
+    let action=checkedAction(native?canonicalNativeExports(decision,job.native!.artifacts):decision,snapshot.resultSchema,native,job.native?.artifacts);
     if(native&&action.kind==='finish'){
-      try{action=selectNativeFinish(action,handoff,legacyFormats);checkContract(snapshot.resultSchema,action.output,'业务输出');}
+      try{
+        action=selectNativeFinish(action,handoff,legacyFormats,job.native);
+        checkedAction(action,snapshot.resultSchema,true);
+      }
       catch(error){return failed(error instanceof Error?error.message:'原生会话的成品交接未通过核验。');}
       if(legacyFormats&&missingNativeDelivery(action.output)&&!action.runtimeArtifacts?.length&&!action.artifacts?.length){
         const message=String(action.output.answer??'当前交付缺少已核验的成品。');
