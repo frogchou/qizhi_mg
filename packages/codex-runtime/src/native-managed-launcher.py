@@ -1,5 +1,6 @@
 """Socket-activated launcher for one fcc task. Its privileged interface has no path or command arguments."""
 import hmac
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -147,8 +148,13 @@ def serve(control, vendor_path, node_path):
     token = secrets.token_hex(32)
     stage, unit = BASE/("job-" + key), "qizhi-codex-" + key + ".service"
     state=control_state()
-    with state.open("x") as info:info.write(key)
-    stage.mkdir(mode=0o700)
+    # Count retained mountpoints as well as connected peers. A busy stale mount must
+    # never allow a fifth filesystem to be allocated after a disconnect.
+    with (BASE/"slots.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if sum(1 for _ in BASE.glob("job-*"))>=4:raise RuntimeError("all task storage slots are in use")
+        with state.open("x") as info:info.write(key)
+        stage.mkdir(mode=0o700)
     owner=owner_unit()
     admin(["/usr/bin/systemd-mount","--quiet","--collect","--tmpfs","--options=mode=0700,nosuid,nodev,size=256M,nr_inodes=16384",
            "--property=BindsTo="+owner,"--property=After="+owner,"qizhi-native-"+key,str(stage)],check=True)
@@ -211,6 +217,7 @@ def serve(control, vendor_path, node_path):
                                                    stderr=subprocess.DEVNULL, env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
                     readers = [control]
         finally:
+            listener.close()
             stop()
             reap()
     control.sendall(b"released\n")
