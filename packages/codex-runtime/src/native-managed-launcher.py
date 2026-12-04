@@ -185,7 +185,6 @@ def serve(control, vendor_path, node_path):
            "--property=After="+view,"qizhi-native-"+key,str(stage)],check=True)
     if mount_identity(stage)!="qizhi-native-"+key+" tmpfs":raise RuntimeError("private task tmpfs missing")
     make_area(stage, user.pw_gid)
-    path = stage/"app.sock"
     process = None
     def stop():
         nonlocal process
@@ -199,9 +198,14 @@ def serve(control, vendor_path, node_path):
             process = None
     with socket.socket(socket.AF_UNIX) as listener:
         try:
-            listener.bind(str(path))
-            os.chown(path, 0, user.pw_gid)
-            path.chmod(0o660)
+            # A normal UUID service name makes the physical path too long for sockaddr_un.
+            # Bind through a pinned directory descriptor and close it before unmount.
+            fd=os.open(stage,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_PATH)
+            try:
+                listener.bind("/proc/self/fd/"+str(fd)+"/app.sock")
+                os.chown("app.sock",0,user.pw_gid,dir_fd=fd,follow_symlinks=False)
+                os.chmod("app.sock",0o660,dir_fd=fd)
+            finally:os.close(fd)
             listener.listen(1)
             stage.chmod(0o1770)
             control.sendall((stage.name+" "+token+"\n").encode())
