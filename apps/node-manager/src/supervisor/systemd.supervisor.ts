@@ -1,17 +1,42 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 import type { InstanceLaunchSpec, ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from './supervisor.js';
 
 export interface CommandRunner { run(command: string, args: string[]): Promise<void>; }
 
+/** Resolve the deployment's local account once. Work orders cannot change the service identity. */
+export function configuredWorkerUid(user: string | undefined, lookup = (name: string) =>
+  execFileSync('/usr/bin/id', ['-u', '--', name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()): string | undefined {
+  if (!user) return;
+  if (!/^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$/.test(user) || user.length > 64) {
+    throw new Error('MG_NODE_WORKER_USER 必须是本机已有的普通服务账号名称。');
+  }
+  let uid: string;
+  try {
+    uid = lookup(user);
+  } catch {
+    throw new Error('找不到 MG_NODE_WORKER_USER 指定的系统账号。');
+  }
+  if (!/^[1-9][0-9]*$/.test(uid) || Number(uid) >= 4294967295) {
+    throw new Error('MG_NODE_WORKER_USER 需要非 root 服务账号。');
+  }
+  return uid;
+}
+
 export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor {
-  public constructor(private readonly runner: CommandRunner = { run: runCommand }) {}
+  public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid?: string) {}
+
+  private identityOptions(): string[] {
+    // The scheduler can supply its own CODEX_HOME in EnvironmentFile. A selected worker uses its own login.
+    return this.workerUid ? [`--uid=${this.workerUid}`, '--property=UnsetEnvironment=CODEX_HOME'] : [];
+  }
 
   public async start(spec: InstanceLaunchSpec): Promise<StartedInstance> {
     const unitName = unitFor(spec.instanceId);
     if (spec.command.length === 0) throw new Error('Agent command must not be empty.');
     await this.runner.run('systemd-run', [
-      '--no-block',
+      this.workerUid ? '--service-type=exec' : '--no-block',
+      ...this.identityOptions(),
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
       `--property=EnvironmentFile=${spec.environmentFile}`,
@@ -26,7 +51,7 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
 
   public async selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void> {
     const suffix = `${spec.agentId}-${spec.version}`.replace(/[^A-Za-z0-9-]/g, '-');
-    await this.runner.run('systemd-run', ['--wait', '--collect', `--unit=mg-self-check-${suffix}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
+    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(), `--unit=mg-self-check-${suffix}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
   }
 }
 
