@@ -6,6 +6,7 @@ import type { Readable, Writable } from 'node:stream';
 import { TaskFault } from './native-task-types.js';
 
 const directory = '/run/qizhi-native-fcc';
+const sessionView = '/run/qizhi-native-session';
 const fault = () => new TaskFault('节点的受管 Codex 隔离服务未能确认任务目录或进程状态。');
 const sessions = new Map<string, {stop:()=>Promise<void>; token:string}>();
 
@@ -36,7 +37,7 @@ export async function allocateManagedArea() {
     const claim=/^(job-[a-f0-9]{32}) ([a-f0-9]{64})$/.exec(await nextLine());
     if (!claim) throw fault();
     const [,name,token]=claim;
-    const stage=join(directory,name), work=join(stage,'work');
+    const stage=join(sessionView,name), work=join(stage,'work');
     let stopped:Promise<void>|undefined;
     const stop=()=>stopped??=(async()=>{
       ctl.write('stop\n');

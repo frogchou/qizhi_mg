@@ -17,7 +17,9 @@ import uuid
 
 
 BASE = Path("/run/qizhi-native-fcc")
+PRIVATE = Path("/run/qizhi-native-private")
 ROOT = Path("/usr/local/lib/qizhi-native-fcc/root")
+WORKER_UNIT = r"mg-(?:agent|self-check)-[A-Za-z0-9_.-]{1,175}\.service"
 
 
 def relay():
@@ -50,6 +52,19 @@ def relay():
 def peer(sock):
     pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     return uid, Path("/proc",str(pid),"cgroup").read_bytes()
+
+
+def worker_unit(cgroup):
+    match=re.fullmatch(rb"0::/system\.slice/("+WORKER_UNIT.encode()+rb")\n?",cgroup)
+    if not match:raise RuntimeError("expected a node-manager system unit")
+    return match[1].decode()
+
+
+def private_root(path, mode):
+    info=trusted_path(path).stat()
+    if not path.is_dir() or info.st_gid!=0 or info.st_mode&0o777 != mode:
+        raise RuntimeError("unexpected private worker directory permissions")
+    return path
 
 
 def make_area(stage, gid):
@@ -90,9 +105,11 @@ def mount_identity(stage):
 def reap():
     state=control_state()
     if not state.exists():return
-    key=trusted_path(state).read_text()
-    if not re.fullmatch("[a-f0-9]{32}",key):raise RuntimeError("invalid saved job id")
-    stage=BASE/("job-"+key)
+    match=re.fullmatch("("+WORKER_UNIT+") ([a-f0-9]{32})",trusted_path(state).read_text())
+    if not match:raise RuntimeError("invalid saved worker and job id")
+    worker,key=match.groups()
+    private_root(PRIVATE,0o700)
+    stage=PRIVATE/worker/("job-"+key)
     # Never traverse the task's filesystem. PID 1 removes this one known tmpfs, including unreadable files.
     identity=mount_identity(stage)
     if identity:
@@ -101,6 +118,7 @@ def reap():
     if stage.exists():
         if stage.is_symlink() or mount_identity(stage):raise RuntimeError("unexpected task mountpoint")
         stage.rmdir()
+    (PRIVATE/"claims"/key).unlink(missing_ok=True)
     state.unlink()
 
 
@@ -146,18 +164,25 @@ def serve(control, vendor_path, node_path):
         raise RuntimeError("socket directory must be root-owned and search-only for peers")
     key = uuid.uuid4().hex
     token = secrets.token_hex(32)
-    stage, unit = BASE/("job-" + key), "qizhi-codex-" + key + ".service"
+    worker=worker_unit(caller[1])
+    private_root(PRIVATE,0o700)
+    unit_root=private_root(PRIVATE/worker,0o711)
+    claims=private_root(PRIVATE/"claims",0o700)
+    stage, unit = unit_root/("job-" + key), "qizhi-codex-" + key + ".service"
     state=control_state()
     # Count retained mountpoints as well as connected peers. A busy stale mount must
     # never allow a fifth filesystem to be allocated after a disconnect.
-    with (BASE/"slots.lock").open("a") as lock:
+    with (PRIVATE/"slots.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        if sum(1 for _ in BASE.glob("job-*"))>=4:raise RuntimeError("all task storage slots are in use")
-        with state.open("x") as info:info.write(key)
+        if sum(1 for _ in claims.iterdir())>=4:raise RuntimeError("all task storage slots are in use")
+        with state.open("x") as info:info.write(worker+" "+key)
+        with (claims/key).open("x"):pass
         stage.mkdir(mode=0o700)
     owner=owner_unit()
+    view="qizhi-native-view@"+worker.removesuffix(".service")+".service"
     admin(["/usr/bin/systemd-mount","--quiet","--collect","--tmpfs","--options=mode=0700,nosuid,nodev,size=256M,nr_inodes=16384",
-           "--property=BindsTo="+owner,"--property=After="+owner,"qizhi-native-"+key,str(stage)],check=True)
+           "--property=BindsTo="+owner,"--property=After="+owner,"--property=Requires="+view,
+           "--property=After="+view,"qizhi-native-"+key,str(stage)],check=True)
     if mount_identity(stage)!="qizhi-native-"+key+" tmpfs":raise RuntimeError("private task tmpfs missing")
     make_area(stage, user.pw_gid)
     path = stage/"app.sock"

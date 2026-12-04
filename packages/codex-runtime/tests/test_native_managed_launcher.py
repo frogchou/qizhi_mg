@@ -32,13 +32,18 @@ class ManagedLauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state=root/"state"
-            state.write_text("a"*32)
+            state.write_text("mg-agent-test.service "+"a"*32)
             with patch.object(launcher,"control_state",return_value=state), patch.object(launcher,"trusted_path",side_effect=Path), \
-                 patch.object(launcher,"mount_identity",return_value="/dev/sda2 ext4"), patch.object(launcher,"admin") as actions:
+                 patch.object(launcher,"private_root"), patch.object(launcher,"mount_identity",return_value="/dev/sda2 ext4"), patch.object(launcher,"admin") as actions:
                 with self.assertRaisesRegex(RuntimeError,"unexpected filesystem"):
                     launcher.reap()
                 actions.assert_not_called()
                 self.assertTrue(state.exists())
+
+    def test_broker_accepts_only_the_exact_system_manager_unit_cgroup(self):
+        self.assertEqual(launcher.worker_unit(b"0::/system.slice/mg-self-check-abc.service\n"),"mg-self-check-abc.service")
+        for path in [b"/user.slice/mg-agent-abc.service",b"/system.slice/mg-agent-abc.service/sub",b"/system.slice/other.service"]:
+            with self.assertRaises(RuntimeError):launcher.worker_unit(b"0::"+path+b"\n")
 
 if __name__ == "__main__":
     unittest.main()

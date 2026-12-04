@@ -103,10 +103,20 @@ TimeoutStopSec=15s
 """.encode()
     install_file(units/"qizhi-native-fcc.socket",socket,0o644)
     install_file(units/"qizhi-native-fcc@.service",service,0o644)
-    base=Path("/run/qizhi-native-fcc")
-    base.mkdir(mode=0o711,exist_ok=True)
-    if trusted(base).lstat().st_mode & 0o777 != 0o711:
-        raise SystemExit("unexpected socket directory")
+    template=trusted(Path(__file__).resolve().parent/"qizhi-native-view@.service")
+    install_file(units/template.name,template.read_bytes(),0o644)
+    tmpfiles=Path("/run/tmpfiles.d" if args.runtime else "/etc/tmpfiles.d")
+    directory(tmpfiles)
+    dirs={"/run/qizhi-native-fcc":0o711,"/run/qizhi-native-private":0o700,"/run/qizhi-native-private/claims":0o700}
+    rules="".join(f"d {name} {mode:04o} root root -\n" for name,mode in dirs.items())
+    install_file(tmpfiles/"qizhi-native-fcc.conf",rules.encode(),0o644)
+    for name,mode in dirs.items():
+        base=Path(name)
+        trusted(base.parent)
+        base.mkdir(mode=mode,exist_ok=True)
+        info=trusted(base).lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o777 != mode or info.st_gid!=0:
+            raise SystemExit("unexpected native runtime directory")
     subprocess.run(["systemctl","daemon-reload"],check=True)
     command=["systemctl","start","qizhi-native-fcc.socket"] if args.runtime else ["systemctl","enable","--now","qizhi-native-fcc.socket"]
     subprocess.run(command,check=True)
