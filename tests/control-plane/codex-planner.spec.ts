@@ -76,6 +76,9 @@ describe('CodexPlannerService', () => {
     expect(prompt).toContain('绑定目标必须同时出现在 input 中并以 [] 初始化');
     expect(prompt).toContain('由它在写作中按需多轮检索');
     expect(prompt).toContain('taskInputBindings');
+    expect(prompt).toContain('节点分工中的前提须有来源');
+    expect(prompt).toContain('未经核实的假设仅列入 assumptions 或 risks');
+    expect(prompt).toContain('既有的授权、保密和审计规则');
   });
 
   it('shows a metadata-only list of frozen task materials to the planner', async () => {
