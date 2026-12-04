@@ -26,43 +26,52 @@ export class WorkerViews {
   }
 
   async options(packagePath?: string, workspace?: string): Promise<string[]> {
-    if (!safePath(packagePath)) throw new Error('节点缺少受管智能体包路径。');
+    if (!bindPathSupported(packagePath)) throw new Error('节点缺少受管智能体包路径。');
     const candidate = packagePath.startsWith(this.candidatesRoot + '/');
     const root = candidate ? this.candidatesRoot : this.agentsRoot;
     const name = posix.relative(root, packagePath);
-    if (!name || name.startsWith('..') || name.includes('/')) throw new Error('智能体包不在本节点的版本目录中。');
+    if (posix.dirname(packagePath) !== root) throw new Error('智能体包不在本节点的版本目录中。');
     const options = [
       '--property=NoNewPrivileges=yes',
       '--property=TemporaryFileSystem=' + this.dataRoot + ':ro',
       '--property=BindReadOnlyPaths=' + await this.bind(candidate ? 'candidates' : 'agents', name, packagePath),
       '--setenv=DOCKER_HOST=unix:///run/user/' + this.uid + '/qizhi-worker-docker.sock',
       '--setenv=MG_NATIVE_BWRAP=system',
-      // An unprivileged work order uses the built-in task proxy. Host-network launch belongs to the service manager.
-      '--property=UnsetEnvironment=MG_NATIVE_NETWORK_MODE MG_NATIVE_NETWORK_NAMESPACE MG_NATIVE_ALLOWED_DESTINATIONS MG_NATIVE_LAN_HOSTS',
     ];
     if (workspace !== undefined) {
-      if (!safePath(workspace)) throw new Error('工单工作区路径无效。');
+      if (!bindPathSupported(workspace) || !workspace.startsWith(this.workspaceRoot + '/')) throw new Error('工单工作区路径无效。');
       const local = posix.relative(this.workspaceRoot, workspace);
-      const layout = /^(?:transactions\/[A-Za-z0-9_-]+\/tasks\/)?[A-Za-z0-9_-]+\/(?:revisions\/[1-9][0-9]*\/)?nodes\/[A-Za-z0-9_.-]+$/;
-      if (!layout.test(local)) throw new Error('工单工作区不属于本节点分工。');
+      const layout = /^((?:transactions\/[^/]+\/tasks\/)?[^/]+)\/(?:revisions\/[1-9][0-9]*\/)?nodes\/[^/]+$/;
+      const order = layout.exec(local)?.[1];
+      if (!order || order === 'transactions') throw new Error('工单工作区不属于本节点分工。');
+      const metadata = posix.join(order, 'task.json');
+      options.push('--property=BindReadOnlyPaths=' + await this.bind('workspaces', metadata, posix.join(this.workspaceRoot, metadata), 'file'));
       options.push('--property=BindPaths=' + await this.bind('workspaces', local, workspace));
     }
     return options;
   }
 
-  private async bind(view: string, local: string, destination: string): Promise<string> {
+  private async bind(view: string, local: string, destination: string, kind: 'directory' | 'file' = 'directory'): Promise<string> {
     const source = posix.join(this.viewRoot, view, local);
     const [original, mapped, canonical, mappedCanonical] = await Promise.all([
       stat(destination, { bigint: true }), stat(source, { bigint: true }), realpath(destination), realpath(source),
     ]);
-    if (canonical !== destination || mappedCanonical !== source || !mapped.isDirectory() ||
+    if (canonical !== destination || mappedCanonical !== source || !(kind === 'file' ? mapped.isFile() : mapped.isDirectory()) ||
       mapped.uid !== BigInt(this.uid) || mapped.dev !== original.dev || mapped.ino !== original.ino) {
       throw new Error('节点的工单文件映射与部署目录或执行账号不符。');
     }
-    return source + ':' + destination;
+    // systemd-run splits unquoted whitespace and colons, even within an argv entry.
+    return '"' + source + '":"' + destination + '"';
   }
 }
 
 function safePath(value?: string): value is string {
   return !!value && /^\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/.test(value) && value === posix.normalize(value);
+}
+
+function bindPathSupported(value?: string): value is string {
+  // systemd's executor serializes bind paths a second time. Literal quotes and control
+  // bytes do not round-trip there; new mapped tasks use a stable directory name for these keys.
+  return !!value && posix.isAbsolute(value) && value === posix.normalize(value)
+    && !value.endsWith('/') && !/['"\\\x00-\x1f\x7f]/.test(value);
 }

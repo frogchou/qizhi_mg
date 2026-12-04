@@ -1,4 +1,4 @@
-import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve, join, sep } from 'node:path';
 import type { DataSource } from 'typeorm';
@@ -61,6 +61,7 @@ export class TaskWorkspaceService {
     ]);
     await this.writeJson(join(workspace.root, 'task.json'), {
       id: task.id,
+      ...(process.env.MG_WORKSPACE_ENCODE_NODE_KEYS === '1' ? { nodeDirectoryLayout: 'systemd-v1' } : {}),
       ...(task.transactionId ? { transactionId: task.transactionId } : {}),
       goal: task.goal,
       acceptanceMode: task.acceptanceMode,
@@ -87,9 +88,7 @@ export class TaskWorkspaceService {
   }
 
   public async createNodeWorkspace(taskId: string, nodeKey: string, revisionNumber=0): Promise<string> {
-    if (!Number.isSafeInteger(revisionNumber)||revisionNumber<0) throw new Error('Invalid task revision number.');
-    const root = revisionNumber ? join('revisions',String(revisionNumber),'nodes') : 'nodes';
-    const path = await this.resolveTaskPath(taskId, join(root, safeSegment(nodeKey)));
+    const path = await nodeWorkspacePath(await this.resolveTaskRoot(taskId), nodeKey, revisionNumber);
     await mkdir(path, { recursive: true });
     return path;
   }
@@ -203,6 +202,23 @@ export class TaskWorkspaceService {
   private async writeJson(path: string, value: unknown): Promise<void> {
     await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
   }
+}
+
+/** Keeps persisted work orders on their original layout, including after changing the node configuration. */
+export async function nodeWorkspacePath(taskRoot: string, nodeKey: string, revisionNumber: number): Promise<string> {
+  if (!Number.isSafeInteger(revisionNumber) || revisionNumber < 0) throw new Error('Invalid task revision number.');
+  let name = safeSegment(nodeKey);
+  const prefix = '~mg-node-';
+  if (name.startsWith(prefix) || /['"\x00-\x1f\x7f]/.test(name) || Buffer.byteLength(name) > 255) {
+    const metadata = await readFile(join(taskRoot, 'task.json'), 'utf8').catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return '{}'; // Legacy workspaces may predate task.json.
+      throw err;
+    });
+    if (JSON.parse(metadata).nodeDirectoryLayout === 'systemd-v1') {
+      name = prefix + createHash('sha256').update(name, 'utf16le').digest('hex');
+    }
+  }
+  return join(taskRoot, ...(revisionNumber ? ['revisions', String(revisionNumber)] : []), 'nodes', name);
 }
 
 function safeSegment(value: string): string {

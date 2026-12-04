@@ -1,7 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
 import { lstat, realpath } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { DataSource, EntityManager } from 'typeorm';
 import type { AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
@@ -9,6 +8,7 @@ import { OperationalLogger } from '../observability/operational-logger.js';
 import { toTypeBoxSchema } from '../planning/capability-schema.js';
 import { newer } from '../registry/managed-release.js';
 import type { TaskSessionService } from './task-session.service.js';
+import { nodeWorkspacePath } from './task-workspace.service.js';
 import { trialAgent, trialCapability, trialVersion } from '../assembly/rules.js';
 import { verifiedTrialRetrySeal, type TrialSeal } from '../assembly/trial-plan.js';
 
@@ -136,11 +136,11 @@ function compatible(previous:Version,candidate:Version,node:Node):boolean {
 }
 
 async function existingWorkspace(task:Task,node:Node):Promise<boolean> {
-  if (!node.workspace_path || !node.node_key || node.node_key==='.' || node.node_key==='..' || /[/\\]/.test(node.node_key)) return false;
+  if (!node.workspace_path) return false;
   try {
     const root=await realpath(task.workspace_path);
-    const directory=task.revision_number ? join(root,'revisions',String(task.revision_number),'nodes') : join(root,'nodes');
-    return (await lstat(node.workspace_path)).isDirectory() && await realpath(node.workspace_path)===resolve(directory,node.node_key);
+    const expected = await nodeWorkspacePath(root, node.node_key, task.revision_number);
+    return (await lstat(node.workspace_path)).isDirectory() && await realpath(node.workspace_path) === expected;
   } catch { return false; }
 }
 

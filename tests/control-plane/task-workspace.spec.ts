@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { basename, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { TaskWorkspaceService } from '../../apps/control-plane/src/tasks/task-workspace.service';
 
@@ -43,5 +43,40 @@ describe('TaskWorkspaceService', () => {
     await expect(service.createNodeWorkspace('task-438c', '../outside')).rejects.toThrow(/segment|contain/i);
     await expect(service.resolveTaskPath('task-438c', '../another-task/result.json')).rejects.toThrow(/contain/i);
     await expect(service.resolveTaskPath('task-438c', '/etc/passwd')).rejects.toThrow(/relative|contain/i);
+  });
+
+  it('keeps original node IDs and resolves the same mapped directory for envelopes, retry and revisions', async () => {
+    const { service, root } = await workspace();
+    const task = { id: 'order', goal: 'fixture', acceptanceMode: 'platform_auto' };
+    vi.stubEnv('MG_WORKSPACE_ENCODE_NODE_KEYS', '1');
+    try {
+      await service.create(task);
+      vi.stubEnv('MG_WORKSPACE_ENCODE_NODE_KEYS', '');
+      const key = '核对 "说明"\n和引号';
+      const node = await service.createNodeWorkspace(task.id, key);
+      expect(basename(node)).toMatch(/^~mg-node-[0-9a-f]{64}$/);
+      expect(await service.writeNodeEnvelope(task.id, key, {key})).toBe(join(node, 'envelope.json'));
+      expect(JSON.parse(await readFile(join(node,'envelope.json'),'utf8')).key).toBe(key);
+      const afterRestart = new TaskWorkspaceService({root});
+      expect(await afterRestart.createNodeWorkspace(task.id, key)).toBe(node);
+      expect(await afterRestart.createNodeWorkspace(task.id, key, 2)).toBe(join(root,task.id,'revisions','2','nodes',basename(node)));
+      expect(await afterRestart.createNodeWorkspace(task.id, basename(node))).not.toBe(node);
+      for (const readable of ['中文 节点', 'call-abc']) {
+        expect(await afterRestart.createNodeWorkspace(task.id, readable)).toBe(join(root,task.id,'nodes',readable));
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('keeps pre-existing task directories when a worker view is subsequently configured', async () => {
+    const { service, root } = await workspace();
+    vi.stubEnv('MG_WORKSPACE_ENCODE_NODE_KEYS', '');
+    try {
+      const task = await service.create({ id: 'legacy', goal: 'fixture', acceptanceMode: 'platform_auto' });
+      const key = "old's name";
+      const original = await service.createNodeWorkspace(task.taskId, key);
+      vi.stubEnv('MG_WORKSPACE_ENCODE_NODE_KEYS', '1');
+      expect(await new TaskWorkspaceService({root}).createNodeWorkspace(task.taskId, key)).toBe(original);
+      expect(basename(original)).toBe(key);
+    } finally { vi.unstubAllEnvs(); }
   });
 });
