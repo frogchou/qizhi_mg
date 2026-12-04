@@ -45,6 +45,25 @@ describe('TaskWorkspaceService', () => {
     await expect(service.resolveTaskPath('task-438c', '/etc/passwd')).rejects.toThrow(/relative|contain/i);
   });
 
+  it('publishes directory purposes and only the note and memory interfaces present on this order', async () => {
+    const { service } = await workspace();
+    await service.create({ id:'order', goal:'整理会议纪要', acceptanceMode:'platform_auto' });
+    for (const kind of ['standalone','assembly_trial','transaction'] as const) {
+      const inTransaction = kind === 'transaction';
+      const path = await service.createNodeWorkspace('order',kind);
+      const context = inTransaction
+        ? {kind, transactionId:'meeting', memoryPath:'input/transaction-memory.json', workNotes:true}
+        : {kind, workNotes:false};
+      await service.writeNodeEnvelope('order',kind,{},0,context);
+      const guide = JSON.parse(await readFile(join(path,'input','work-order-context.json'),'utf8'));
+      expect(guide.directories.inputs.path).toBe('input/');
+      expect(guide.directories.outputs.path).toBe('outputs/');
+      expect(guide.leaseOperations.includes('work-notes/append')).toBe(inTransaction);
+      expect(guide.leaseOperations.includes('transaction-memory/list')).toBe(inTransaction);
+      expect(guide.memoryPath).toBe(inTransaction ? context.memoryPath : undefined);
+    }
+  });
+
   it('keeps original node IDs and resolves the same mapped directory for envelopes, retry and revisions', async () => {
     const { service, root } = await workspace();
     const task = { id: 'order', goal: 'fixture', acceptanceMode: 'platform_auto' };

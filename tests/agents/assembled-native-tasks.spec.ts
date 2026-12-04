@@ -53,7 +53,8 @@ it('starts with the complete original commission and only the granted bytes, ret
   const nativeTask=vi.fn<NonNullable<RunEnvelopeInput['nativeTask']>>(async request=>{
     expect(request.prompt).toContain(opts.envelope.originalGoal);expect(request.prompt).toContain(opts.envelope.input.brief);expect(request.prompt).toContain(config.workflow);
     expect(request.prompt).toContain(config.criteria[1]);expect(request.prompt).toContain('附件.bin');
-    expect(request.prompt).toContain('/work/outputs/');
+    expect(request.prompt).toContain('/work/outputs/final/');
+    expect(request.prompt).not.toMatch(/最终文件放入 outputs\/。|受保护标准输入|凭据引用解析接口/);
     expect(request.prompt).not.toContain('list_transaction_memory');
     expect(request.prompt).not.toContain(opts.envelope.leaseToken);expect(request.prompt).not.toContain(workspacePath);
     expect(request.files?.map(f=>f.bytes)).toEqual([blob]);expect(request.allowImage).toBe(false);
@@ -184,7 +185,8 @@ it('makes only selected MCP tools available with real broker receipts and stable
   const broker={check:async()=>{},invoke:vi.fn(async({token,input}:{token:string;input:Record<string,unknown>})=>{
     expect(input).toEqual({count:5});return {resource:token,effect:'external_write' as const,mode:'simulated' as const,result:{count:5}};
   })};
-  const nativeTask:NonNullable<RunEnvelopeInput['nativeTask']>=async({tools=[]})=>{
+  const nativeTask:NonNullable<RunEnvelopeInput['nativeTask']>=async({tools=[],prompt})=>{
+    expect(prompt).toContain('"resourcePreferences":{"skills":[],"mcpTools":[{"id":"post-order","version":"2"}]}');
     const tool=tools.find(t=>t.description.includes('保存当前订单'))!;expect(tool.inputSchema).toEqual(pin.inputSchema);
     const receipt=await tool.invoke({count:5},'call-one');expect(receipt).toMatchObject({mode:'simulated'});
     return nativeResult('已模拟保存');

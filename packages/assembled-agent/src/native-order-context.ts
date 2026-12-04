@@ -1,13 +1,14 @@
 import type { TaskEnvelope } from '../../agent-protocol/src/index.js';
+import { nativeDirectoryGuide } from '../../agent-protocol/src/work-order-directories.js';
 
 export function describeNativeOrder(context:TaskEnvelope['workOrderContext'], available:{
   archive:boolean; workingFiles:boolean; notes:boolean; memoryPath?:string;
-}) {
+}, directoryGuide = nativeDirectoryGuide) {
   const transaction=context?.kind==='transaction' ? context : undefined;
   const lines=[
     transaction ? '本单归属'+(transaction.isAssemblyTrial?'测试事务 ':'事务 ')+JSON.stringify({id:transaction.transactionId,name:transaction.transactionName})+'。'
       : context?.kind==='assembly_trial' ? '本单是独立试跑。' : context ? '本单是独立工单。' : '本单使用节点提供的工作区。',
-    '工作目录为 /work，绑定材料在 /work/inputs/（只读）。需要归档给用户的文件放入 /work/outputs/，文字结果直接回复。',
+    directoryGuide,
   ];
   if(available.notes)lines.push('工单笔记可通过 append_work_note 和 list_work_notes 保存和续读。');
   if(transaction){

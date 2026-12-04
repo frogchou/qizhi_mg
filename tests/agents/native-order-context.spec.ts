@@ -9,7 +9,7 @@ const all={archive:true,workingFiles:true,notes:true,memoryPath:'history.md'};
 it('only presents resources usable by this type of order',()=>{
   for(const kind of ['standalone','assembly_trial'] as const){
     const guide=describeNativeOrder({kind,workFiles:directory},all);
-    expect(guide).toContain('/work/outputs/');
+    expect(guide).toContain('/work/outputs/final/');
     expect(guide).not.toMatch(/事务|transaction|history\.md/);
   }
   const guide=describeNativeOrder(transaction,all);

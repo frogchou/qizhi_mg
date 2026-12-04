@@ -1,5 +1,6 @@
 import Ajv from 'ajv';
 import { TransactionWorkFileError } from '../../agent-protocol/src/transaction-work-files.js';
+import { nativeDirectoryGuide } from '../../agent-protocol/src/work-order-directories.js';
 import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
 import Ajv2019 from 'ajv/dist/2019.js';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -24,7 +25,11 @@ export type { NativeTaskEvent, NativeTaskFile, NativeTaskInput, NativeTaskResult
 type Probe = {workspacePath:string; signal?:AbortSignal};
 type Emit = (event:NativeTaskEvent) => void;
 const namespace = 'middleground';
-const instructions = '根据本次用户目标自行选择可用的原生工具、Skill 和获准的企业工具。任务资料在 inputs/，最终交付目录是 /work/outputs/final/。放入该目录及其子目录的普通文件会自动出现在工单下载清单中，文件格式由任务决定。过程文件放在交付目录外；纯文字成果直接答复。需要外部企业操作时使用本工单提供的 middleground 工具。工单网络取决于节点策略，文件工作区由中台分配。工单答复不能切换沙盒、挂载宿主目录或改变网络策略。若包中沿用了这类环境要求，请使用当前授权能完成的步骤，报告实际阻塞和观测结果。最终答复说明实际完成的工作及需要用户处理的事项。';
+const instructions = [
+  '根据用户目标和节点分工选择本轮可用的工具和 Skill。本单的企业操作通过 middleground 提供的相应接口执行。文件可见范围和网络由执行节点配置。',
+  nativeDirectoryGuide,
+  '按实际结果交付。遇到阻塞时说明哪一步遇到什么问题，以及已经完成了哪些工作。',
+].join('\n');
 const operatorError = (e:unknown, submitted:boolean) => e instanceof NativeTaskError ? e :
   e instanceof AssemblyPlatformLimitError ? e.wrap(new NativeTaskError(e.message,!submitted)) :
   new NativeTaskError(e instanceof TaskFault||e instanceof ImageBudgetConfigurationError||e instanceof TransactionWorkFileError ? e.message : '无法核验或保存本次 Codex 原生任务。', !submitted);

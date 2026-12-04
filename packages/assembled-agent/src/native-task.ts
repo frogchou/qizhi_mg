@@ -124,20 +124,32 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
     outputInstructions,JSON.stringify({...assignment,...materials})];
   const prompt=[...basePrompt,...transactionInstructions].join('\n');
   const runnablePaths=(input.packageScripts??[]).map(script=>script.path).filter(canRunPackageScript);
-  const order=describeNativeOrder(input.workOrderContext,{
+  const available={
     archive:!!input.transactionFiles,workingFiles:!!input.transactionWork,
     notes:!!input.noteTools?.some(tool=>tool.name==='append_work_note'),
     memoryPath:files.find(file=>file.target==='transactionMemory')?.path,
-  });
+  };
+  const order=describeNativeOrder(input.workOrderContext,available);
+  const resourcePreferences={
+    skills:input.locked.skills.map(({id,version})=>({id,version})),
+    mcpTools:input.locked.mcpTools.map(({id,version})=>({id,version})),
+  };
   const prompts=[[
-    'originalGoal 是用户委托，nodeInput 是本单分工。根据目标、实际材料、本轮工具列表及可用的企业资源自行选择方法。保留用户明确指定的做法。只有需要用户决定交付目标或业务资料范围时才询问。',
-    outputInstructions,JSON.stringify({...assignment,...materials}),order,
+    'originalGoal 是用户委托，nodeInput 是本节点在流程中的分工。按用户目标选择方法。resourcePreferences 是装配时选定的资源，适用时优先使用，实际调用方式见本轮工具和技能说明。已有资料足以完成的步骤直接执行。只有缺少会影响结果的业务信息或需要用户作决定时才提问。',
+    '通过平台工具登记补充请求或子任务后结束本轮，收到实际答复后继续。已完成的操作可沿用回执。',
+    JSON.stringify({...assignment,...materials,resourcePreferences}),order,
   ].join('\n')];
   const cached=await readRound(root,scope,index);
   const workspacePath=await ensureDirectory(root,directory+'/session');
   const claim=await optionalRecord(workspacePath,'.native-task-submitted.json',4096);
   // A prior worker may have submitted a turn with either historical prompt. Match only existing receipts.
   if(cached||claim){
+    const formerOrder=describeNativeOrder(input.workOrderContext,available,
+      '工作目录为 /work，绑定材料在 /work/inputs/（只读）。需要归档给用户的文件放入 /work/outputs/，文字结果直接回复。');
+    prompts.push([
+      'originalGoal 是用户委托，nodeInput 是本单分工。根据目标、实际材料、本轮工具列表及可用的企业资源自行选择方法。保留用户明确指定的做法。只有需要用户决定交付目标或业务资料范围时才询问。',
+      outputInstructions,JSON.stringify({...assignment,...materials}),formerOrder,
+    ].join('\n'));
     const guide=nativeWorkspaceGuide(input.workOrderContext,files,runnablePaths);
     const priorPrompt=input.transactionWork?basePrompt.join('\n'):prompt;
     prompts.push(guide?priorPrompt+'\n\n中台下发的工作区说明\n'+guide:priorPrompt);

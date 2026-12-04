@@ -1,4 +1,5 @@
 import { transactionWorkPath } from './transaction-work-files.js';
+import { nativeDirectoryGuide } from './work-order-directories.js';
 
 /** Platform-owned sources for work-order inputs. Availability within a job follows its envelope and grants. */
 export const workOrderCapabilities = {
@@ -10,7 +11,7 @@ export const workOrderCapabilities = {
     work_notes: {owner:'platform', description:'workNotes 开启时，append_work_note 和 list_work_notes 保存、续读本单的文本笔记。'},
     transaction_memory: {owner:'platform', description:'事务内可用 list_transaction_memory 读取已归档事件及笔记。事务记忆没有给脚本直接写入的跨单目录。'},
     transaction_files: {owner:'platform', description:'事务内可用 list_transaction_files、read_transaction_file 领取已发布的资料和成果。'},
-    transaction_work_files: {owner:'platform', description:'事务工作文件用于跨工单保存和修改事务文件，按需可包含该事务的私钥或配置。本单收到 workFiles 授权时可读写所属事务的工作文件，位置和范围由中台下发。其他事务和独立工单无此授权。'},
+    transaction_work_files: {owner:'platform', description:'事务工作文件用于同一事务的工单继续编辑文档、源码和数据。本单收到 workFiles 时，中台同时提供工作目录和读写方式。'},
     node_outputs: {owner:'platform', description:'本单可写输出用于交付文件。验收后的事务成果由中台归档，供后续工单领取。'},
     package_script: {owner:'runtime', description:'原生会话按封存清单调用随包脚本，返回实际退出码和运行输出。'},
     runtime_result: {owner:'runtime', description:'运行时通过已获准的执行或计算取得业务结果。'},
@@ -51,6 +52,7 @@ export function workOrderContractForAssembly(nativeEnabled?:boolean, nativeAvail
     nativeAvailable===true?'本次节点原生运行时探测可用。':'装配上下文中没有本次节点探测结果。';
   return [
     '中台内置输入来源与归属（只说明执行能力，不增加业务验收项）',
+    ...(nativeEnabled===false?[]:['原生 Codex 会话的目录约定：'+nativeDirectoryGuide]),
     ...Object.entries(inputs).map(([id,entry])=>id+' ['+entry.owner+'] '+entry.description),
     '事务工作文件承载仍在修改的文档、源码、数据和本事务需要长期复用的文件。原生会话及随包脚本使用本单 workFiles.path（'+transactionWorkPath+'）。会话正常完成时提交变更；并发版本冲突会返回失败，需要读取新版本再处理。',
     '业务 SDK 收到 workFiles 授权时返回 list_work_files 或 read_work_file(path)，从回执取得 revision；write_work_file(path,baseRevision,content,encoding?) 用最近读取的版本创建或更新文件，content=null 表示删除。工作文件可在同一事务后续工单及同一测试事务内复用；独立试跑只用本单工作区。',
