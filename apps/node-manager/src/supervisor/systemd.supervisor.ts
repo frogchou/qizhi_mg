@@ -30,7 +30,12 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
 
   private identityOptions(): string[] {
     // The scheduler can supply its own CODEX_HOME in EnvironmentFile. A selected worker uses its own login.
-    return this.workerUid ? [`--uid=${this.workerUid}`, '--property=UnsetEnvironment=CODEX_HOME'] : [];
+    if (!this.workerUid) return [];
+    const options = [`--uid=${this.workerUid}`, '--property=UnsetEnvironment=CODEX_HOME'];
+    if (process.env.MG_NATIVE_TASK_LAUNCHER === 'systemd') {
+      options.push('--setenv=MG_NATIVE_TASK_LAUNCHER=systemd');
+    }
+    return options;
   }
 
   public async start(spec: InstanceLaunchSpec): Promise<StartedInstance> {
