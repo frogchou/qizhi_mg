@@ -28,12 +28,21 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
   public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid?: string,
     private readonly views = WorkerViews.configured(workerUid, process.env)) {}
 
-  private identityOptions(): string[] {
+  private identityOptions(unit: string): string[] {
     // The scheduler can supply its own CODEX_HOME in EnvironmentFile. A selected worker uses its own login.
     if (!this.workerUid) return [];
     const options = [`--uid=${this.workerUid}`, '--property=UnsetEnvironment=CODEX_HOME'];
     if (process.env.MG_NATIVE_TASK_LAUNCHER === 'systemd') {
-      options.push('--setenv=MG_NATIVE_TASK_LAUNCHER=systemd');
+      const staging = `qizhi-native-view@${unit}.service`;
+      options.push(
+        '--setenv=MG_NATIVE_TASK_LAUNCHER=systemd',
+        '--property=Requires=' + staging,
+        '--property=After=' + staging,
+        '--property=PrivateMounts=yes',
+        '--property=PrivatePIDs=yes',
+        '--property=NoNewPrivileges=yes',
+        `--property=BindPaths=/run/qizhi-native-private/${unit}.service:/run/qizhi-native-session`,
+      );
     }
     return options;
   }
@@ -43,7 +52,7 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
     if (spec.command.length === 0) throw new Error('Agent command must not be empty.');
     await this.runner.run('systemd-run', [
       this.workerUid ? '--service-type=exec' : '--no-block',
-      ...this.identityOptions(),
+      ...this.identityOptions(unitName),
       ...(await this.views?.options(spec.packagePath, spec.workingDirectory) ?? []),
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
@@ -59,8 +68,9 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
 
   public async selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void> {
     const suffix = `${spec.agentId}-${spec.version}`.replace(/[^A-Za-z0-9-]/g, '-');
-    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(), ...(await this.views?.options(spec.packagePath) ?? []),
-      `--unit=mg-self-check-${suffix}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
+    const unit = `mg-self-check-${suffix}`;
+    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(unit), ...(await this.views?.options(spec.packagePath) ?? []),
+      `--unit=${unit}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
   }
 }
 

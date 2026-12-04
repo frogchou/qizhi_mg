@@ -49,4 +49,24 @@ describe('SystemdSupervisor', () => {
     expect(()=>configuredWorkerUid('missing',()=>{throw new Error('unknown');})).toThrow(/找不到/);
     expect(()=>configuredWorkerUid('--uid=0')).toThrow(/名称/);
   });
+
+  it('binds the managed session to the lifetime and namespace of the specific worker', async () => {
+    vi.stubEnv('MG_NATIVE_TASK_LAUNCHER', 'systemd');
+    try {
+      const run = vi.fn().mockResolvedValue(undefined);
+      const supervisor = new SystemdSupervisor({ run }, '1000');
+      await supervisor.start({ instanceId: 'one', workingDirectory: '/tmp/one', environmentFile: '/run/one.env', command: ['agent'] });
+      await supervisor.selfCheck({ agentId: 'two', version: '1.0', packagePath: '/tmp/two', command: ['agent', '--self-check'] });
+      for (const [i, unit] of ['mg-agent-one', 'mg-self-check-two-1-0'].entries()) {
+        expect(run.mock.calls[i][1]).toEqual(expect.arrayContaining([
+          '--property=Requires=qizhi-native-view@' + unit + '.service',
+          '--property=After=qizhi-native-view@' + unit + '.service',
+          '--property=PrivatePIDs=yes',
+          '--property=BindPaths=/run/qizhi-native-private/' + unit + '.service:/run/qizhi-native-session',
+        ]));
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
