@@ -94,6 +94,12 @@ lines.on('line', line => {
     }
     case 'account/login/start': return reply({type:'chatgptAuthTokens'});
     case 'account/read': {
+      if(mode==='account-http-401')return send({id:msg.id,error:{code:-32603,message:'HTTP 401 Unauthorized: fixture-private-detail'}});
+      if(mode==='account-server-timeout-once'){
+        try {fs.writeFileSync(path.join(root,'account-server-timeout'),'1',{flag:'wx'});}
+        catch(error){if(error.code==='EEXIST')return reply({account:{type:'chatgpt'}});throw error;}
+        return send({id:msg.id,error:{code:-32603,message:'account service request timed out: fixture-private-detail'}});
+      }
       if(mode==='account-timeout-always')return;
       if(mode==='account-timeout-once'){
         try {fs.writeFileSync(path.join(root,'first-account-timeout'),'1',{flag:'wx'});return;}

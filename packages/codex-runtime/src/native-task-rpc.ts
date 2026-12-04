@@ -12,6 +12,20 @@ export class TaskRpcTimeout extends TaskFault {
   constructor(readonly method:string) { super('Codex 未及时确认协议操作（' + method + '）。'); }
 }
 
+// Provider text may include private account or request data. Expose only recognized status codes.
+function accountReadFault(details:unknown):TaskFault {
+  const error=wire(details), data=wire(error.data);
+  const message=typeof error.message==='string'?error.message:'';
+  const http=/\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?\s*[:=]?\s*)(401|403|408|429|500|502|503|504)\b/i.exec(message);
+  const value=data.statusCode??data.status??http?.[1];
+  const status=typeof value==='number'||typeof value==='string'?String(value):'';
+  if(['401','403','429','500','502','503'].includes(status))return new TaskFault('Codex 读取账号状态失败（account/read，HTTP '+status+'）。');
+  if(['408','504'].includes(status)||/\b(?:timed out|ETIMEDOUT|deadline exceeded)\b/i.test(message))return new TaskRpcTimeout('account/read');
+  const code=typeof error.code==='number' && Number.isInteger(error.code) && error.code>=-32768 && error.code<=-32000
+    ? '，RPC '+error.code:'';
+  return new TaskFault('Codex 未能读取账号状态（account/read'+code+'）。');
+}
+
 /** Local JSON lines only. Server requests may overlap each other or the turn/start acknowledgement. */
 export class TaskRpc {
   onNotice?: (method: string, params: Wire) => void;
@@ -82,7 +96,8 @@ export class TaskRpc {
     }
     const req = typeof msg.id === 'number' && this.pending.get(msg.id);
     if (!req) return;
-    if (msg.error != null || !object(msg.result)) req.failed(new TaskFault('Codex 未能完成协议操作（' + req.method + '）。'));
+    if (msg.error != null && req.method==='account/read') req.failed(accountReadFault(msg.error));
+    else if (msg.error != null || !object(msg.result)) req.failed(new TaskFault('Codex 未能完成协议操作（' + req.method + '）。'));
     else req.done(msg.result);
   }
   async call(method: string, params: Wire): Promise<Wire> {

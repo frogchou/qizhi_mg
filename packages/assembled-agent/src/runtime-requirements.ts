@@ -47,6 +47,7 @@ function userRequestForCapabilityCheck(text:string,context=text) {
 const storageWrite=/写入|写到|可写|保存|存入|存放|创建|生成|落盘|覆盖|persist|\b(?:write|writable|save|store|create)\b/iu;
 const sharedStorage=/跨(?:工单|会话).{0,18}(?:存储|可写|持久化).{0,8}(?:目录|位置|路径)/u;
 const takesUserInput=/(?:请|要求|需要|必须|等待|烦请|能否|能不能|麻烦|由用户|用户(?:提供|传入|填写|选择)|\b(?:provide|supply|enter|specify)\b)/iu;
+const provisionBinding=/(?:请|需要|烦请|能否|麻烦|由用户)(?:先|再)?\s*(?:(?:通过|在|由|让)(?:中台|平台|节点)(?:上)?|为(?:当前|本)(?:工单|单|任务))\s*(?:为(?:本单|本工单))?\s*(?:绑定|挂载|注入|开通)/u;
 const nodeRoute=/(?:中台|平台|节点|工单|运行时).{0,18}(?:路由|网络策略)|(?:更改|放开|修改).{0,6}(?:节点|工单)网络/u;
 const platformStorage=/(?:中台|平台|事务).{0,12}(?:记忆目录|持久化(?:目录|位置)|跨工单存储)|(?:跨工单|事务记忆).{0,9}(?:目录|路径|存储位置|写入位置)/u;
 const documentation=/(?:翻译|转述|摘录|校对|排版|概括|总结|介绍).{0,35}(?:文档|文章|说明|资料|手册|原文|附件)|(?:translate|summarize) (?:the )?(?:document|guide|article)/iu;
@@ -83,6 +84,9 @@ export function runtimeInputQuestionIssue(text:string):string|undefined {
   if(issue) return issue;
   for(const clause of clauses(text)){
     if(isLimitation(clause)||documentation.test(clause)||!takesUserInput.test(clause))continue;
+    // A text reply cannot provision a credential binding. A question about an existing binding can still be answered.
+    if(provisionBinding.test(clause) && /凭据|凭证|密码文件|口令文件|登录身份|SSH\s*身份/iu.test(clause))
+      return '工单的普通答复和附件可以补充业务资料。创建或挂载凭据绑定属于节点配置。';
     if(nodeRoute.test(clause))return platform.node_network.description;
     if(sharedStorage.test(clause)||/事务工作文件(?:的)?(?:根目录|存储位置)|(?:平台|中台)(?:分配|下发|提供)的?事务工作文件(?:目录|路径)/u.test(clause))return platform.transaction_work_files.description;
     if(platformStorage.test(clause))return storageMessage;

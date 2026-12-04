@@ -181,6 +181,7 @@ it('checkpoints native clarification and capability requests and passes their ac
     const tools=request.tools??[];
     if(++calls===1){
       const ask=tools.find(t=>t.name==='ask_user')!;
+      expect(await ask.invoke({question:'认证被拒绝。请通过中台绑定本单可读的受控密码文件或等效凭据，并提供其授权路径或使用方式。无需在回复中粘贴密码。'},'ask-binding')).toMatchObject({status:'unavailable',message:expect.stringContaining('普通答复')});
       expect(await ask.invoke({question:'哪家仓库？'},'ask-1')).toMatchObject({status:'waiting'});
       return nativeResult('等待确认仓库');
     }

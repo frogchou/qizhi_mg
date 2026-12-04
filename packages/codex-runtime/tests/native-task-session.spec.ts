@@ -29,6 +29,24 @@ beforeEach(async () => { root=await mkdtemp(join(tmpdir(),'mg-native-task-test-'
 afterEach(async () => { vi.unstubAllEnvs(); await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:60}); });
 
 describe('native task session', () => {
+  it('reports a classified account rejection without exposing the provider message or submitting work',async()=>{
+    mode='account-http-401';
+    const result=await probeNativeTask({workspacePath});
+    expect(result.available).toBe(false);
+    expect(result.reason).toContain('HTTP 401');
+    expect(result.reason).not.toContain('fixture-private-detail');
+    const methods=(await history()).map(row=>row.method);
+    expect(methods.filter(m=>m==='account/read')).toHaveLength(1);
+    expect(methods).not.toContain('turn/start');
+  });
+
+  it('recovers from a timeout explicitly returned by the account provider before business submission',async()=>{
+    mode='account-server-timeout-once';
+    expect((await probeNativeTask({workspacePath})).available).toBe(true);
+    const methods=(await history()).map(row=>row.method);
+    expect(methods.filter(m=>m==='account/read')).toHaveLength(2);
+    expect(methods).not.toContain('turn/start');
+  });
   it('provides a temporary input file for a bundled script and removes it after the session',async()=>{
     mode='temporary-input';
     const content='print("fixture")\n';
