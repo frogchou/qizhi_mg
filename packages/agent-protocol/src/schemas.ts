@@ -1,6 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { AgentDeliverySchema } from './delivery.js';
-import { transactionWorkPath } from './transaction-work-files.js';
+import { legacyTransactionWorkPath, transactionWorkPath } from './transaction-work-files.js';
 
 const Identifier = Type.String({ minLength: 1, maxLength: 160 });
 const JsonValue = Type.Unknown();
@@ -203,7 +203,7 @@ export const TaskEnvelopeSchema = Type.Object({
     isAssemblyTrial:Type.Optional(Type.Boolean()),
     transactionId:Type.Optional(Identifier), transactionName:Type.Optional(Type.String()),
     guidePath:Type.Optional(Type.String()), memoryPath:Type.Optional(Type.String()), workNotes:Type.Optional(Type.Boolean()),
-    workFiles:Type.Optional(Type.Object({path:Type.Literal(transactionWorkPath),access:Type.Literal('read-write')},{additionalProperties:false})),
+    workFiles:Type.Optional(Type.Object({path:Type.Union([Type.Literal(transactionWorkPath),Type.Literal(legacyTransactionWorkPath)]),access:Type.Literal('read-write')},{additionalProperties:false})),
   },{additionalProperties:false})),
   sharingGroup: Type.Optional(Identifier),
   input: Type.Record(Type.String(), JsonValue),

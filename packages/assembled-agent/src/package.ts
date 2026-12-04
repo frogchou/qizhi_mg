@@ -27,6 +27,9 @@ const maxSnapshot = 10 * 1024 * 1024;
 const sdkDigest=hash(sdkText);
 const lfSdk=sdkText.replace(/\r\n/g,'\n');
 const currentSdkDigests=new Set([sdkDigest,hash(lfSdk),hash(lfSdk.replace(/\n/g,'\r\n')),
+  // SDK that described the transaction directory by its former /work alias (LF and CRLF).
+  'ed3e1c918ae6b32b1adee98a2c1c8791b4c1f7759aa03cf2420158700acbdf48',
+  '676dce6db180387e5f8e588800e673a90f9228b527c73ea2ae12775bf95d8e1d',
   // SDK used before transaction work-file actions (LF and CRLF).
   'e314cf984e1edd01890fd6fc0c707deafb39af014345ab7fbca96bb5685b8a88',
   '6a442cc75a87f7f8fab0ddaaa2137f2ee4e06f5e12e92176f307bfff8d2a46ed',

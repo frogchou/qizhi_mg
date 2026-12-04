@@ -53,7 +53,7 @@ it('starts with the complete original commission and only the granted bytes, ret
   const nativeTask=vi.fn<NonNullable<RunEnvelopeInput['nativeTask']>>(async request=>{
     expect(request.prompt).toContain(opts.envelope.originalGoal);expect(request.prompt).toContain(opts.envelope.input.brief);expect(request.prompt).toContain(config.workflow);
     expect(request.prompt).toContain(config.criteria[1]);expect(request.prompt).toContain('附件.bin');
-    expect(request.prompt).toContain('/work/outputs/final/');
+    expect(request.prompt).toContain('outputs/final/');
     expect(request.prompt).not.toMatch(/最终文件放入 outputs\/。|受保护标准输入|凭据引用解析接口/);
     expect(request.prompt).not.toContain('list_transaction_memory');
     expect(request.prompt).not.toContain(opts.envelope.leaseToken);expect(request.prompt).not.toContain(workspacePath);
@@ -291,7 +291,8 @@ it('preserves an upgraded package’s protected work order and assertions while 
 
 it('keeps the previously shipped native-image SDK environments executable',()=>{
   const env=buildEnvironment();
-  for(const old of ['1be7f03d3db2f5fd722cd87cf218a10b0594f170cb0b9644b7023e2dc4f28e5c','81fcf16410d89e262bf3c0873cc4ac7be46c05a86506f7dd1a0030b2de033f70']){
+  for(const old of ['1be7f03d3db2f5fd722cd87cf218a10b0594f170cb0b9644b7023e2dc4f28e5c','81fcf16410d89e262bf3c0873cc4ac7be46c05a86506f7dd1a0030b2de033f70',
+    'ed3e1c918ae6b32b1adee98a2c1c8791b4c1f7759aa03cf2420158700acbdf48','676dce6db180387e5f8e588800e673a90f9228b527c73ea2ae12775bf95d8e1d']){
     expect(compatibleEnvironment(env.id.replace(/^assembly-sdk@1\.[^/]+/,'assembly-sdk@1.'+old.slice(0,20)))).toBe(true);
   }
 });

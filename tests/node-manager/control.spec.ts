@@ -1,8 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ControlService } from '../../apps/node-manager/src/control/control.service';
+import * as packages from '../../packages/assembled-agent/src/package.js';
+
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe('node manager control service', () => {
+  it('passes the node Docker endpoint to sealed jobs, trials and self-checks', async () => {
+    vi.spyOn(packages,'verifyCandidate').mockResolvedValue(undefined);
+    vi.stubEnv('MG_ASSEMBLY_DOCKER_HOST','unix:///run/assembly.sock');
+    vi.stubEnv('MG_ASSEMBLY_IMAGE','sha256:'+'4'.repeat(64));
+    const candidateId='11111111-1111-1111-1111-111111111111', digest='1'.repeat(64);
+    const record={agentId:'registered',version:'1',status:'ready',packagePath:'/data/package',packageDigest:digest,entryCommand:['agent']};
+    const start=vi.fn().mockResolvedValue({unitName:'unit'}), selfCheck=vi.fn();
+    const catalog={find:vi.fn().mockResolvedValue(record),upsertReady:vi.fn()};
+    const service=new ControlService({catalog,supervisor:{start,stop:vi.fn()},selfCheckSupervisor:{selfCheck},
+      selfCheckCatalog:{inspectSelfCheck:vi.fn().mockResolvedValue({...record,command:[]})}});
+    const request={instanceId:'one',agentId:'registered',version:'1',workspacePath:'/data/order',environmentFile:'/data/env',envelopePath:'/data/envelope'};
+    await service.startInstance(request);
+    await service.startInstance({...request,agentId:'mg-assembly-trial',version:'1.0.0',trial:{candidateId,packageDigest:digest}});
+    await service.requestSelfCheck(record);
+    for (const [spec] of [...start.mock.calls,...selfCheck.mock.calls]) expect(spec.command).toContain('MG_ASSEMBLY_DOCKER_HOST=unix:///run/assembly.sock');
+    catalog.find.mockResolvedValue({...record,packageDigest:undefined});
+    await service.startInstance(request);
+    expect(start.mock.calls[2][0].command).toEqual(['agent']);
+  });
   it('refuses unapproved versions and starts only a ready package entry point', async () => {
     const start = vi.fn().mockResolvedValue({ instanceId: 'instance-1', unitName: 'mg-agent-instance-1' });
     const catalog = { find: vi.fn().mockResolvedValue({ status: 'pending_review', entryCommand: ['tsx', 'src/main.ts'] }), upsertReady: vi.fn() };
@@ -24,6 +46,15 @@ describe('node manager control service', () => {
     await service.syncReadyVersion({ agentId: 'ppt-maker', version: '1.0.1', packagePath: '/agents/ppt-maker', entryCommand: ['tsx', 'src/main.ts'] });
 
     expect(upsertReady).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'ppt-maker', version: '1.0.1' }));
+  });
+
+  it('only dispatches the two fixed native capability probes',async () => {
+    const probeNative = vi.fn().mockResolvedValue({available:true});
+    const service = new ControlService({catalog:{find:vi.fn(),upsertReady:vi.fn()},supervisor:{start:vi.fn(),stop:vi.fn()},
+      nativeProbeSupervisor:{probeNative}});
+    await expect(service.probeNative('image')).resolves.toEqual({available:true});
+    await expect(service.probeNative('custom-command')).rejects.toThrow();
+    expect(probeNative.mock.calls).toEqual([['image']]);
   });
 
   it('runs a self-check only when the static manifest matches the approved identity', async () => {

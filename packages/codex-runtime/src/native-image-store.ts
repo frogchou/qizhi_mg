@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { AssemblyPlatformLimitError, checkImageBytes, ImageBudgetConfigurationError, nativeSourceByteLimit } from './image-limits.js';
 import { pngDimensions } from './png.js';
 
@@ -26,7 +26,7 @@ async function directory(path:string) {
   if (!(await lstat(path)).isDirectory() || !samePath(path,await realpath(path))) throw new ImageFault('原生图片任务目录无效或经过文件链接。');
   return path;
 }
-/** Only the host may supply the invocation directory. Child model work is confined to a fresh subdirectory. */
+/** Validate the host-provided directory for this invocation's receipts and output. */
 export async function invocationRoot(workspacePath:string):Promise<string> {
   if(typeof workspacePath!=='string' || !isAbsolute(workspacePath)) throw new ImageFault('图片任务需要绝对工作目录。');
   const path = resolve(workspacePath);
@@ -37,17 +37,6 @@ export async function invocationRoot(workspacePath:string):Promise<string> {
   await mkdir(path,{mode:0o700}).catch((error:NodeJS.ErrnoException)=>{if(error.code!=='EEXIST') throw error;});
   return directory(path);
 }
-export async function withImageWorkspace<T>(root:string, work:(cwd:string)=>Promise<T>):Promise<T> {
-  const cwd = await mkdtemp(join(root,'.native-image-work-'));
-  try { return await work(await directory(cwd)); }
-  finally {
-    // This directory was created exclusively above. Never clean the host's invocation root or the Codex image store.
-    if (samePath(dirname(cwd),root) && basename(cwd).startsWith('.native-image-work-')) {
-      await directory(cwd).then(()=>rm(cwd,{recursive:true,force:true,maxRetries:3})).catch(()=>undefined);
-    }
-  }
-}
-
 async function readRegular(path:string, limit:number, source?:{earliest?:number}):Promise<Buffer> {
   const invalid = () => new ImageFault('原生图片文件的路径、时间、大小或类型不符。');
   const meta=await lstat(path);
@@ -80,23 +69,24 @@ function verifiedPng(png:Buffer) {
   }
   return png;
 }
-export async function verifyEmptyImageRoots(cwd:string,home:string,threadId:string) {
+export async function prepareImageSources(workspace:string,home:string,threadId:string) {
   const store=join(home,'generated_images');
   try { await directory(store); } catch(e) { if(!missing(e)) throw e; }
   const generated=join(store,threadId);
-  for(const root of [cwd,generated]) {
-    try {
-      await directory(root);
-      if ((await readdir(root)).length) throw new ImageFault('图片目录已有文件，无法确认本次生成的来源。');
-    } catch(e) { if(root===cwd || !missing(e)) throw e; }
-  }
+  try {
+    await directory(generated);
+    if ((await readdir(generated)).length) throw new ImageFault('图片目录已有文件，无法确认本次生成的来源。');
+  } catch(e) { if(!missing(e)) throw e; }
+  return new Set(await readdir(workspace));
 }
-export async function readNativePng(cwd:string,home:string,threadId:string,savedPath:string,startedAt:number) {
+export async function readNativePng(workspace:string,home:string,threadId:string,savedPath:string,startedAt:number,
+  source?:{cwd:string;existing:Set<string>}) {
   if (typeof savedPath!=='string' || savedPath.length>4096 || /[\x00-\x1f]/.test(savedPath) ||
     savedPath.split(/[\\/]/).includes('..') || /:/.test(savedPath.replace(/^[A-Za-z]:[\\/]/,''))) throw new ImageFault('原生图片保存路径无效。');
-  const path=resolve(cwd,savedPath);
-  const inside=relative(cwd,path);
-  const inWorkspace=!!inside && inside!=='..' && !inside.startsWith('..'+sep) && !isAbsolute(inside);
+  const path=resolve(source?.cwd??workspace,savedPath);
+  const inside=relative(workspace,path);
+  const inWorkspace=!!inside && inside!=='..' && !inside.startsWith('..'+sep) && !isAbsolute(inside)
+    && !source?.existing.has(inside.split(sep)[0]);
   if ((!inWorkspace && !samePath(dirname(path),join(home,'generated_images',threadId))) || extname(path).toLowerCase()!=='.png') {
     throw new ImageFault('原生图片保存路径不属于本次会话。');
   }

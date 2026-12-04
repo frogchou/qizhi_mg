@@ -1,5 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -9,10 +10,15 @@ import { exposedToolName } from './writing-mcp.js';
 
 export type { CodexResources } from './writing-resources.js';
 
+export const loginShellEnvironmentArgs = [
+  '-c', 'shell_environment_policy.inherit="all"',
+  '-c', 'shell_environment_policy.ignore_default_excludes=true',
+] as const;
+
 /** npm's Windows command shim needs a shell. Invoke its installed JS entry directly instead. */
-export function codexCommand() {
+export function codexCommand(env = codexEnvironment()) {
   if (process.platform === 'win32') {
-    for (const directory of (process.env.PATH ?? '').split(delimiter).filter(dir => isAbsolute(dir))) {
+    for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter).filter(dir => isAbsolute(dir))) {
       const binary = join(directory, 'codex.exe');
       if (existsSync(binary)) return { command: binary, args: [] as string[] };
       const entry = join(directory, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
@@ -69,55 +75,63 @@ export interface CodexRunner {
 }
 
 /**
- * Runs one Codex job in the task workspace. A time limit exists only when the
+ * Records one Codex invocation in its task workspace. A time limit exists only when the
  * caller deliberately configures one; content-generating agents are observed
  * by liveness reports rather than cut off by an arbitrary global deadline.
- * The caller owns prompt construction; this class deliberately does not
- * expose the host filesystem as an additional writable directory.
  */
 export class CodexCliRunner implements CodexRunner {
   public constructor(private readonly options: { command?: string; commandArgs?: string[]; defaultTimeoutMs?: number; statusIntervalMs?: number } = {}) {}
 
   public async run(input: CodexRunInput): Promise<{ lastMessage: string }> {
-    await mkdir(input.workspacePath, { recursive: true });
-    const executable = this.options.command ? {command: this.options.command, args: [] as string[]} : codexCommand();
+    const workspace = resolve(input.workspacePath);
+    await mkdir(workspace, { recursive: true });
+    const env = codexEnvironment();
+    const worker = process.env.MG_NODE_LOGIN_ENV_OVERRIDES !== undefined;
+    const cwd = worker ? codexUserHome(env) : workspace;
+    const executable = this.options.command ? {command: this.options.command, args: [] as string[]} : codexCommand(env);
     const command = executable.command;
     const prefix = [...executable.args, ...(this.options.commandArgs ?? [])];
-    const scoped = input.resources ? await writingInvocation(input, command, prefix) : undefined;
-    const lastMessagePath = join(input.workspacePath, '.mg-codex-last-message.txt');
+    const scoped = input.resources ? await writingInvocation(input, command, prefix, cwd, env, worker) : undefined;
+    const readOnly = Boolean(input.researchMode || scoped);
+    const fileAccess = readOnly ? ['--sandbox', 'read-only']
+      : worker ? ['--add-dir', workspace] : ['--sandbox', 'danger-full-access'];
+    const lastMessagePath = join(workspace, '.mg-codex-last-message.txt');
     // The sentinel belongs to one Codex invocation only. Keeping a previous
     // final message here would make the completion poll terminate new work.
     await rm(lastMessagePath, { force: true });
     const args = [
       ...prefix,
       ...(input.researchMode === 'discovery' && !scoped ? ['--search'] : []),
-      ...(input.researchMode || scoped ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
+      ...(readOnly ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
       'exec',
-      '-c', 'features.memories=false',
+      ...(worker ? loginShellEnvironmentArgs : []),
+      ...(!worker || readOnly ? ['-c', 'features.memories=false'] : []),
       ...(scoped?.args ?? []),
       ...(input.researchMode ? ['--json'] : []),
       ...(input.researchMode === 'synthesis' ? ['-c', 'web_search="disabled"'] : []),
-      '--cd', input.workspacePath,
+      '--cd', cwd,
       '--skip-git-repo-check',
-      '--sandbox', input.researchMode || scoped ? 'read-only' : 'danger-full-access',
+      ...fileAccess,
       '--output-last-message', lastMessagePath,
     ];
     for(const image of input.imagePaths??[]) {
-      if(!isAbsolute(image) || dirname(image)!==input.workspacePath || !/^review-[1-4]\.png$/.test(basename(image)))
+      if(!isAbsolute(image) || dirname(image)!==workspace || !/^review-[1-4]\.png$/.test(basename(image)))
         throw new Error('验收图片必须来自本次核验工作目录。');
       args.push('--image',image);
     }
-    if (input.outputSchemaPath) args.push('--output-schema', input.outputSchemaPath);
+    if (input.outputSchemaPath) args.push('--output-schema', resolve(workspace,input.outputSchemaPath));
     // File contents and multi-round context may exceed the OS limit of one argument.
     if(input.imagePaths?.length) args.push('--');
     args.push('-');
     let output: ProcessOutput;
     try {
+      const prompt = scoped?.prompt ?? input.prompt;
       output = await runProcess(
         command,
         args,
-        scoped?.prompt ?? input.prompt,
-        input.workspacePath,
+        worker ? '本次工单的资料与交付目录为 ' + workspace + '。以下任务说明中的相对文件名均以此目录为基准。\n\n' + prompt : prompt,
+        cwd,
+        env,
         input.timeoutMs ?? this.options.defaultTimeoutMs,
         lastMessagePath,
         input.signal,
@@ -137,32 +151,26 @@ export class CodexCliRunner implements CodexRunner {
   }
 }
 
-async function writingInvocation(input: CodexRunInput, command: string, prefix: string[]) {
+async function writingInvocation(input: CodexRunInput, command: string, prefix: string[], cwd: string, env: NodeJS.ProcessEnv, worker: boolean) {
   const { instructions, bindings } = await resolveCodexResources(input.resources!);
-  const cwd = input.workspacePath;
   // Codex merges [mcp_servers] across configuration layers. An empty -c table does not clear inherited servers.
   // Listing only reads configuration; never forward that output (it may contain private server settings).
-  let inherited: Array<{ name: string; transport: string }>;
+  let inherited: ReturnType<typeof disabledMcpServers>;
   try {
     const { stdout } = await promisify(execFile)(command, [...prefix, 'mcp', 'list', '--json'], {
-      cwd, env: codexEnvironment(), timeout: 10_000, maxBuffer: 2 * 1024 * 1024, signal: input.signal, windowsHide: true,
+      cwd, env, timeout: 10_000, maxBuffer: 2 * 1024 * 1024, signal: input.signal, windowsHide: true,
     });
-    const servers: unknown = JSON.parse(stdout);
-    if (!Array.isArray(servers) || servers.some(s => !s || typeof s.name !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(s.name)
-      || !['stdio', 'streamable_http'].includes(s.transport?.type))) throw new Error();
-    inherited = servers.map(s => ({ name: s.name, transport: s.transport.type }));
+    inherited = disabledMcpServers(JSON.parse(stdout));
   } catch { throw new Error('无法确认 Codex 的 MCP 工具范围。'); }
-  const args = ['--ignore-user-config', '--ignore-rules', '--ephemeral',
+  const args = [...(worker ? [] : ['--ignore-user-config', '--ignore-rules']), '--ephemeral',
     '-c', 'web_search="disabled"', '-c', 'skills.include_instructions=false', '-c', 'skills.bundled.enabled=false',
     '-c', 'project_doc_max_bytes=0', '-c', 'projects={' + JSON.stringify(cwd) + '={trust_level="untrusted"}}',
     ...['apps', 'plugins', 'remote_plugin', 'hooks', 'skill_mcp_dependency_install', 'multi_agent', 'browser_use', 'computer_use', 'code_mode', 'code_mode_host', 'tool_suggest', 'image_generation'].flatMap(name => ['-c', 'features.' + name + '=false']),
-    // --ignore-user-config can remove a server entirely; a disabled entry still requires a valid transport.
-    ...inherited.flatMap(server => ['-c', 'mcp_servers.' + server.name + '={enabled=false,'
-      + (server.transport === 'stdio' ? 'command=' + JSON.stringify(process.execPath) : 'url="http://127.0.0.1"') + '}']),
+    ...inherited.args,
   ];
   if (bindings.length) {
     const server = 'mg_writing_' + randomUUID().replaceAll('-', '').slice(0, 12);
-    if (inherited.some(item => item.name === server)) throw new Error('写作工具会话名称冲突。');
+    if (inherited.names.has(server)) throw new Error('写作工具会话名称冲突。');
     const gatewayArgs = gatewayArguments(bindings);
     const names = bindings.map((binding, index) => exposedToolName(binding.id, index));
     const credentialFreeEnv = process.env.MG_WRITING_RESOURCE_CATALOG
@@ -174,6 +182,23 @@ async function writingInvocation(input: CodexRunInput, command: string, prefix: 
   const parts = instructions.map(skill => '本版本编审技能 ' + skill.id + '\n' + skill.content);
   if (bindings.length) parts.push('本次可用的写作 MCP 工具：' + bindings.map((b, i) => b.id + ' (' + exposedToolName(b.id, i) + ')').join('、'));
   return { args, prompt: [...parts, input.prompt].join('\n\n') };
+}
+
+/** Encode literal server names as TOML table keys. A name such as "desk.search"
+ * would refer to two nested fields if interpolated into a CLI dotted key. */
+export function disabledMcpServers(servers: unknown) {
+  if (!Array.isArray(servers) || servers.length > 512) throw new Error('无法核对 Codex 的 MCP 清单。');
+  const names = new Set<string>();
+  const entries = servers.map(server => {
+    const name = server?.name, transport = server?.transport?.type;
+    if (typeof name !== 'string' || !name || name.length > 512 || /[\x00-\x1f\x7f]/.test(name)
+      || !['stdio','streamable_http'].includes(transport) || names.has(name)) throw new Error('Codex 的 MCP 声明无效。');
+    names.add(name);
+    // A disabled entry still needs a valid transport when user config is ignored.
+    const placeholder = transport === 'stdio' ? 'command=' + JSON.stringify(process.execPath) : 'url="http://127.0.0.1"';
+    return JSON.stringify(name) + '={enabled=false,' + placeholder + '}';
+  });
+  return {names, args:entries.length ? ['-c', 'mcp_servers={' + entries.join(',') + '}'] : []};
 }
 
 type ProcessOutput = { stdout: string; stderr: string };
@@ -197,11 +222,11 @@ async function writeLogs(workspacePath: string, output: ProcessOutput): Promise<
  * caller may still supply an explicit timeout for bounded work such as
  * planning, but content work has no implicit total-duration limit.
  */
-function runProcess(command: string, args: string[], prompt: string, cwd: string, timeoutMs: number | undefined, lastMessagePath: string, signal?: AbortSignal, onOutput?: (entry: { stream: 'stdout' | 'stderr'; chunk: string }) => void | Promise<void>, onStatus?: (status: CodexRuntimeStatus) => void | Promise<void>, statusIntervalMs = 10_000, onSearch?: (query: string) => void): Promise<ProcessOutput> {
+function runProcess(command: string, args: string[], prompt: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number | undefined, lastMessagePath: string, signal?: AbortSignal, onOutput?: (entry: { stream: 'stdout' | 'stderr'; chunk: string }) => void | Promise<void>, onStatus?: (status: CodexRuntimeStatus) => void | Promise<void>, statusIntervalMs = 10_000, onSearch?: (query: string) => void): Promise<ProcessOutput> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const grouped = process.platform !== 'win32' && Boolean(signal);
-    const child = spawn(command, args, { cwd, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'], env: codexEnvironment() });
+    const child = spawn(command, args, { cwd, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'], env });
     let inputError: Error | undefined;
     child.stdin.on('error', (error: Error) => { inputError = error; });
     child.stdin.end(prompt, 'utf8');
@@ -325,13 +350,30 @@ function runProcess(command: string, args: string[], prompt: string, cwd: string
   });
 }
 
-/**
- * Planning and content runtimes only need their local Codex login plus basic
- * process/locale paths. Never inherit the control-plane environment wholesale:
- * it contains database, registry and knowledge-base credentials that Codex
- * should neither read nor be able to forward through a shell command.
- */
+export function codexUserHome(env: NodeJS.ProcessEnv = codexEnvironment()): string {
+  return (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir();
+}
+
+/** A node worker records which login variables its task envelope overlaid.
+ * Control-plane callers lack this record and use a minimal service environment. */
 export function codexEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const marker = source.MG_NODE_LOGIN_ENV_OVERRIDES;
+  if (marker !== undefined) {
+    const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), source);
+    let overrides: unknown;
+    try { overrides = JSON.parse(marker); } catch { /* Report only the invalid record, never its contents. */ }
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))
+      throw new Error('节点的系统用户环境记录无效。');
+    for (const [key, original] of Object.entries(overrides)) {
+      if (!key || /[=\0]/.test(key) || (original !== null && (typeof original !== 'string' || original.includes('\0'))))
+        throw new Error('节点的系统用户环境记录无效。');
+      if (original === null) delete env[key];
+      else env[key] = original;
+    }
+    delete env.MG_NODE_LOGIN_ENV_OVERRIDES;
+    if (process.platform !== 'win32' || env.PWD !== undefined) env.PWD = codexUserHome(env);
+    return env;
+  }
   const allowed = [
     'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TERM',
     'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'CODEX_HOME',

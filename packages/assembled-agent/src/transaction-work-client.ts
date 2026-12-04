@@ -1,5 +1,5 @@
 import type { TaskEnvelope } from '../../agent-protocol/src/index.js';
-import { transactionWorkPath, type TransactionWorkClient } from '../../agent-protocol/src/transaction-work-files.js';
+import { legacyTransactionWorkPath, transactionWorkPath, type TransactionWorkClient } from '../../agent-protocol/src/transaction-work-files.js';
 import { checkedWorkSnapshot } from '../../codex-runtime/src/transaction-work.js';
 import { TaskFault, object } from '../../codex-runtime/src/native-task-types.js';
 import { receiveTransactionResponse } from './transaction-file-client.js';
@@ -7,7 +7,8 @@ import { receiveTransactionResponse } from './transaction-file-client.js';
 /** The worker holds the lease. Package code gets the checkout or a receipt, never the callback token. */
 export function transactionWorkClient(envelope:TaskEnvelope,signal?:AbortSignal):TransactionWorkClient {
   const context=envelope.workOrderContext;
-  if(context?.kind!=='transaction'||!context.transactionId||context.workFiles?.path!==transactionWorkPath||context.workFiles.access!=='read-write')
+  if(context?.kind!=='transaction'||!context.transactionId||context.workFiles?.access!=='read-write'||
+     ![transactionWorkPath,legacyTransactionWorkPath].includes(context.workFiles.path))
     throw new TaskFault('本单没有获得事务工作文件授权。');
   const origin=new URL(envelope.callback.url),base='/internal/v1/instances/'+encodeURIComponent(envelope.instanceId)+'/';
   if(!['http:','https:'].includes(origin.protocol)||origin.username||origin.password||origin.pathname!==base+'events')

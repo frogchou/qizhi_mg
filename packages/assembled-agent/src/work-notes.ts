@@ -77,7 +77,7 @@ export function nativeWorkspaceGuide(context:TaskEnvelope['workOrderContext'],fi
     inputs.node_network.description,'只读输入位于 /work/inputs/，需要交付的文件写入 /work/outputs/。',
     memory?'本轮事务记忆快照为 /work/inputs/'+memory.path+'。':'',
     inTransaction?inputs.transaction_memory.description:'',inTransaction?inputs.transaction_files.description:'',
-    inTransaction&&context.transactionId&&context.workFiles?'本事务工作文件位于 '+context.workFiles.path+'。本轮可在其中新建、修改、删除事务文件，包括本事务需复用的私钥或配置；随包脚本也可直接读写。中台在原生会话正常结束时一次性保存更改，供同一事务后续工单使用；并发版本冲突会报告，交付给用户的成果仍写 /work/outputs/。':'',
+    inTransaction&&context.transactionId&&context.workFiles?'本事务工作文件位于 /work/transaction-work。本轮可在其中新建、修改、删除事务文件，包括本事务需复用的私钥或配置；随包脚本也可直接读写。中台在原生会话正常结束时一次性保存更改，供同一事务后续工单使用；并发版本冲突会报告，交付给用户的成果仍写 /work/outputs/。':'',
     context.workNotes?inputs.work_notes.description:'',
     inTransaction?inputs.node_outputs.description:'本单笔记与交付保存在本单中。',
     scriptPaths.length?packageScript.name+' 的本单参数定义 '+JSON.stringify(packageScriptInputSchema(scriptPaths))+'。'+packageScript.boundary:'',

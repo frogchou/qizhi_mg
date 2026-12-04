@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { imageBudgetEnvironmentKeys } from '../../../../packages/codex-runtime/src/image-limits.js';
 
-import type { InstanceLaunchSpec, ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from './supervisor.js';
-import { WorkerViews } from './worker-views.js';
+import type { InstanceLaunchSpec, NativeProbeSupervisor, ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from './supervisor.js';
 
-export interface CommandRunner { run(command: string, args: string[]): Promise<void>; }
+export interface CommandRunner { run(command: string, args: string[], captureOutput?: boolean): Promise<string | void>; }
 
 /** Resolve the deployment's local account once. Work orders cannot change the service identity. */
 export function configuredWorkerUid(user: string | undefined, lookup = (name: string) =>
@@ -24,41 +25,29 @@ export function configuredWorkerUid(user: string | undefined, lookup = (name: st
   return uid;
 }
 
-export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor {
-  public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid?: string,
-    private readonly views = WorkerViews.configured(workerUid, process.env)) {}
+export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor, NativeProbeSupervisor {
+  public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid = process.getuid?.().toString()) {}
 
-  private identityOptions(unit: string): string[] {
-    // The scheduler can supply its own CODEX_HOME in EnvironmentFile. A selected worker uses its own login.
-    if (!this.workerUid) return [];
-    const options = [`--uid=${this.workerUid}`, '--property=UnsetEnvironment=CODEX_HOME'];
-    if (process.env.MG_NATIVE_TASK_LAUNCHER === 'systemd') {
-      const staging = `qizhi-native-view@${unit}.service`;
-      options.push(
-        '--setenv=MG_NATIVE_TASK_LAUNCHER=systemd',
-        '--property=Requires=' + staging,
-        '--property=After=' + staging,
-        '--property=PrivateMounts=yes',
-        '--property=PrivatePIDs=yes',
-        '--property=NoNewPrivileges=yes',
-        `--property=BindPaths=/run/qizhi-native-private/${unit}.service:/run/qizhi-native-session`,
-      );
-    }
-    return options;
+  private loginUnit(options: string[], command: string[], captureOutput = false): Promise<string | void> {
+    if (!command.length) throw new Error('Agent command must not be empty.');
+    const budgets = imageBudgetEnvironmentKeys.flatMap(key => process.env[key] ? [key + '=' + process.env[key]] : []);
+    const args = [join(__dirname, 'worker-login.cjs'), ...(budgets.length ? ['/usr/bin/env', ...budgets] : []), ...command];
+    return this.runner.run('systemd-run', [
+      '--service-type=exec',
+      ...(this.workerUid ? ['--uid=' + this.workerUid] : []),
+      '--property=EnvironmentFile=-/etc/environment', ...options,
+      // systemd service command lines use a doubled dollar sign for a literal dollar.
+      '--', process.execPath, ...args.map(arg => arg.split('$').join('$$')),
+    ], captureOutput);
   }
 
   public async start(spec: InstanceLaunchSpec): Promise<StartedInstance> {
     const unitName = unitFor(spec.instanceId);
-    if (spec.command.length === 0) throw new Error('Agent command must not be empty.');
-    await this.runner.run('systemd-run', [
-      this.workerUid ? '--service-type=exec' : '--no-block',
-      ...this.identityOptions(unitName),
-      ...(await this.views?.options(spec.packagePath, spec.workingDirectory) ?? []),
+    await this.loginUnit([
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
       `--property=EnvironmentFile=${spec.environmentFile}`,
-      ...spec.command,
-    ]);
+    ], spec.command);
     return { instanceId: spec.instanceId, unitName };
   }
 
@@ -69,8 +58,21 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
   public async selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void> {
     const suffix = `${spec.agentId}-${spec.version}`.replace(/[^A-Za-z0-9-]/g, '-');
     const unit = `mg-self-check-${suffix}`;
-    await this.runner.run('systemd-run', ['--wait', '--collect', ...this.identityOptions(unit), ...(await this.views?.options(spec.packagePath) ?? []),
-      `--unit=${unit}`, `--working-directory=${spec.packagePath}`, ...spec.command]);
+    await this.loginUnit(['--wait', '--collect', `--unit=${unit}`, `--working-directory=${spec.packagePath}`], spec.command);
+  }
+
+  public async probeNative(kind: 'runtime' | 'image'): Promise<{ available:boolean; reason?:string }> {
+    if (kind !== 'runtime' && kind !== 'image') throw new Error('Unknown node capability.');
+    const output = await this.loginUnit(['--wait', '--collect', '--pipe', '--quiet', '--property=RuntimeMaxSec=90s'], [
+      process.execPath, join(__dirname, '../../../../node_modules/tsx/dist/cli.mjs'), join(__dirname, 'probe-native.ts'), kind,
+    ], true);
+    try {
+      const reply = JSON.parse((output || '').trimEnd().split('\n').at(-1) || '');
+      if (typeof reply?.available === 'boolean' && (reply.reason === undefined || typeof reply.reason === 'string')) {
+        return { available:reply.available, ...(reply.reason ? {reason:reply.reason.slice(0, 500)} : {}) };
+      }
+    } catch { /* The process output may contain account data. Report only a fixed diagnostic. */ }
+    throw new Error('节点能力探测未返回有效结果。');
   }
 }
 
@@ -79,13 +81,18 @@ export function unitFor(instanceId: string): string {
   return `mg-agent-${instanceId}`;
 }
 
-function runCommand(command: string, args: string[]): Promise<void> {
+function runCommand(command: string, args: string[], captureOutput = false): Promise<string | void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'ignore' });
+    const child = spawn(command, args, { stdio: ['ignore', captureOutput ? 'pipe' : 'ignore', 'ignore'] });
+    let output = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      // Only the final probe response line is part of the API.
+      output = (output + chunk).slice(-8192);
+    });
     child.once('error', reject);
-    child.once('exit', (code) => {
+    child.once('close', (code) => {
       // systemctl stop returns EXIT_NOTINSTALLED (5) for an unloaded transient unit.
-      if (code === 0 || (command === 'systemctl' && args[0] === 'stop' && code === 5)) resolve();
+      if (code === 0 || (command === 'systemctl' && args[0] === 'stop' && code === 5)) resolve(captureOutput ? output : undefined);
       else reject(new Error(`${command} exited with code ${code ?? 'unknown'}.`));
     });
   });

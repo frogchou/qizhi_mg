@@ -19,7 +19,7 @@ export class NodeManagerModule {
       providers: [
         { provide: NODE_INTERNAL_TOKEN_HASH, useValue: options.internalTokenHash },
         InternalAuthGuard,
-        { provide: ControlService, useValue: new ControlService({ catalog, supervisor, selfCheckCatalog: catalog, selfCheckSupervisor: supervisor }) },
+        { provide: ControlService, useValue: new ControlService({ catalog, supervisor, selfCheckCatalog: catalog, selfCheckSupervisor: supervisor, nativeProbeSupervisor: supervisor }) },
       ],
     };
   }

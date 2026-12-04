@@ -9,11 +9,13 @@ const all={archive:true,workingFiles:true,notes:true,memoryPath:'history.md'};
 it('only presents resources usable by this type of order',()=>{
   for(const kind of ['standalone','assembly_trial'] as const){
     const guide=describeNativeOrder({kind,workFiles:directory},all);
-    expect(guide).toContain('/work/outputs/final/');
+    expect(guide).toContain('outputs/final/');
+    expect(guide).not.toContain('/work/');
     expect(guide).not.toMatch(/事务|transaction|history\.md/);
   }
   const guide=describeNativeOrder(transaction,all);
-  for(const label of ['monthly',directory.path,'/work/inputs/history.md','list_transaction_memory','append_work_note'])
+  expect(guide).not.toContain('/work/');
+  for(const label of ['monthly','transaction-work','inputs/history.md','list_transaction_memory','append_work_note'])
     expect(guide).toContain(label);
   const noHandles=describeNativeOrder(transaction,{archive:false,workingFiles:false,notes:false});
   expect(noHandles).toContain('monthly');

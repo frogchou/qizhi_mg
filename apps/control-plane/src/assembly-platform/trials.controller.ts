@@ -15,17 +15,18 @@ import { contentDisposition, interactionAnswer } from '../tasks/tasks.controller
 import { TaskInputService } from '../tasks/task-input.service.js';
 import { TaskService } from '../tasks/tasks.service.js';
 import { extractCandidateArchive } from './archive.js';
+import { insertExternalCandidate, lockedExternalCandidate, type ExternalPackage } from './external-candidate.js';
 import { checkPlatformPackageResources } from './package-resources.js';
 import { AssemblyPlatformAuthGuard } from './platform-auth.guard.js';
+import { platformRoles } from './roles.js';
 import { signTrialReceipt, type TrialIdentity } from './receipt.js';
 
 const owner='assembly-platform';
 type Binding = {draftId:string;candidateId:string;internalRequestKey:string;fingerprint:string};
 type OwnedRun = TrialIdentity & {trialId:string;taskId:string;draftId:string;candidateId:string;acceptedAt:Date|null};
-type PackageInfo = Awaited<ReturnType<typeof extractCandidateArchive>>;
 
 function requireTestRole() {
-  if (process.env.MG_ASSEMBLY_PLATFORM_ROLE!=='test') throw new ForbiddenException('此接口仅在测试中台开放。');
+  if (!platformRoles().includes('test')) throw new ForbiddenException('此实例未启用装配试跑。');
 }
 
 function trialInput(raw:unknown) {
@@ -102,26 +103,20 @@ export class AssemblyPlatformTrialsController {
     }
   }
 
-  private async bindCandidate(tx:EntityManager,root:string,staged:string,digest:string,pkg:PackageInfo) {
-    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,8123))',[digest]);
-    const [existing]=await tx.query<{draftId:string;candidateId:string}[]>(`SELECT d.id AS "draftId",c.id AS "candidateId" FROM assembly_drafts d
-      JOIN assembly_candidates c ON c.draft_id=d.id AND c.package_digest=d.external_package_digest WHERE d.external_package_digest=$1`,[digest]);
-    if (existing) return existing;
+  private async bindCandidate(tx:EntityManager,root:string,staged:string,digest:string,pkg:ExternalPackage) {
+    const existing=await lockedExternalCandidate(tx,digest);
     // A retry can adopt the verified directory if the process exited between rename and the SQL commit.
     const key=fingerprint(['assembly-platform-candidate',digest]);
-    const candidateId=[key.slice(0,8),key.slice(8,12),key.slice(12,16),key.slice(16,20),key.slice(20,32)].join('-');
+    const candidateId=existing?.candidateId??[key.slice(0,8),key.slice(8,12),key.slice(12,16),key.slice(16,20),key.slice(20,32)].join('-');
     const destination=join(root,candidateId);
     const exists=await lstat(destination).catch((error:NodeJS.ErrnoException)=>{if(error.code!=='ENOENT')throw error;return null;});
     if (exists) await verifyCandidate(destination,digest);
     else await rename(staged,destination);
-    const draftId=randomUUID(),config=JSON.stringify(pkg.config);
+    // A previously submitted release may only have an installed copy. The trial worker resolves the copy above by ID.
+    if (existing) return existing;
     for (const skill of pkg.resources.skills) await lockedRow(tx,'skill',skill,true);
     for (const tool of pkg.resources.mcpTools) await lockedRow(tx,'mcp',tool,true);
-    await tx.query('INSERT INTO assembly_drafts(id,description,config,external_package_digest) VALUES($1,$2,$3::jsonb,$4)',[draftId,pkg.config.description,config,digest]);
-    await tx.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
-      VALUES($1,$2,1,$3::jsonb,$4,$5,$6::jsonb,$7)`,[candidateId,draftId,config,destination,digest,JSON.stringify(pkg.resources),pkg.buildEnvironment]);
-    await tx.query('UPDATE assembly_drafts SET workspace_candidate_id=$2 WHERE id=$1',[draftId,candidateId]);
-    return {draftId,candidateId};
+    return insertExternalCandidate(tx,candidateId,digest,destination,pkg);
   }
 
   private async owned(id:string):Promise<OwnedRun> {

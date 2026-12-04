@@ -28,7 +28,7 @@ export type NativeTaskInput = {
   onEvent?: (event: NativeTaskEvent) => void | Promise<void>;
 };
 export type NativeTaskFile = {
-  name: string; bytes: Buffer; mediaType: string; nativeImage?: {threadId: string; turnId: string; itemId: string};
+  name: string; bytes: Buffer; mediaType: string; nativeImage?: {threadId: string; turnId: string; itemId: string; sourcePathSha256?: string};
 };
 export type NativeTaskResult = {text: string; threadId: string; turnId: string; files: NativeTaskFile[]};
 export type Wire = Record<string, unknown>;

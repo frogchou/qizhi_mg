@@ -71,7 +71,7 @@ Each node receives `input/work-order-context.json` relative to its workspace. Th
 
 ### Transaction working files
 
-The optional `transaction_work_files` protocol feature requests a `workOrderContext.workFiles` grant. The active transaction owns the working files. An assembled native session materializes them in a private writable copy at `/work/transaction-work` before starting the worker. A normally completed session saves its changes together after its processes exit. A later checkout in the same transaction sees the saved version. Each candidate's test transaction has its own files. Files intended for delivery still go in `/work/outputs`.
+The optional `transaction_work_files` feature grants access to the active transaction's working files. The node checks out a writable copy in `transaction-work` under the materials directory identified in the session instructions. Successful completion commits changes against the checked-out revision. A subsequent order in the same transaction sees the saved version. Older envelopes using `/work/transaction-work` remain readable. User-facing deliverables go under `outputs/final/` in the materials directory.
 
 External providers with the grant can POST to the following paths below the instance callback base (`/internal/v1/instances/{instanceId}/`). The active lease token identifies the authorized transaction.
 

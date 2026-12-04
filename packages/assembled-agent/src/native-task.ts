@@ -16,7 +16,7 @@ import { nativeBridge, type AuditReceipt, type NativeInputFile, type NativeTaskR
 import type { FileData, Job, NativeDeliverable, NativeFile, NativeReply, Reply, RuntimeExport } from './sdk.js';
 import type { AssemblyConfig, AssemblyResources, ResourceBroker } from './types.js';
 
-type StoredFile=NativeFile & {source:{path:string;sha256:string};sizeBytes:number;itemId?:string;sourceName?:string};
+type StoredFile=NativeFile & {source:{path:string;sha256:string};sizeBytes:number;itemId?:string;sourceName?:string;sourcePathSha256?:string};
 type Round={scope:string;index:number;requestSha256:string;promptSha256:string;threadId:string;turnId:string;text:string;textSha256:string;
   files:StoredFile[];receipts:AuditReceipt[];wait?:NativeWait;answer?:Reply};
 type TaskEvent=NonNullable<Parameters<NativeTaskRunner>[0]['onEvent']>;
@@ -85,7 +85,7 @@ export async function nativeHandoff(root:string,history:Round[],grantedInputHash
     const stored=all.find(f=>f.ref===file.ref);
     if(!stored)throw new Error('缺少本次工单的封存文件。');
     return verifiedFile(root,stored);
-  },grantedInputHashes,{threadId:last.threadId,items:last.files.flatMap(f=>f.itemId?[{ref:f.ref,itemId:f.itemId}]:[])},legacyFormats);
+  },grantedInputHashes,{threadId:last.threadId,items:last.files.flatMap(f=>f.itemId?[{ref:f.ref,itemId:f.itemId,sourcePathSha256:f.sourcePathSha256}]:[])},legacyFormats);
 }
 async function nativeInputs(root:string,granted:FileData[],history:Round[]) {
   const files:NativeInputFile[]=granted.map((f,i)=>{
@@ -134,16 +134,21 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
     skills:input.locked.skills.map(({id,version})=>({id,version})),
     mcpTools:input.locked.mcpTools.map(({id,version})=>({id,version})),
   };
-  const prompts=[[
+  const preferencePrompt=(promptMaterials:typeof materials,workspaceGuide:string)=>[
     'originalGoal 是用户委托，nodeInput 是本节点在流程中的分工。按用户目标选择方法。resourcePreferences 是装配时选定的资源，适用时优先使用，实际调用方式见本轮工具和技能说明。已有资料足以完成的步骤直接执行。只有缺少会影响结果的业务信息或需要用户作决定时才提问。',
     '通过平台工具登记补充请求或子任务后结束本轮，收到实际答复后继续。已完成的操作可沿用回执。',
-    JSON.stringify({...assignment,...materials,resourcePreferences}),order,
-  ].join('\n')];
+    JSON.stringify({...assignment,...promptMaterials,resourcePreferences}),workspaceGuide,
+  ].join('\n');
+  const prompts=[preferencePrompt(materials.packageScripts ? {...materials,
+    scriptInstructions:'通过 middleground.run_package_script 以清单路径调用随包脚本。脚本位于本轮材料目录的 inputs/package/ 下。按实际退出状态报告。'} : materials,order)];
   const cached=await readRound(root,scope,index);
   const workspacePath=await ensureDirectory(root,directory+'/session');
   const claim=await optionalRecord(workspacePath,'.native-task-submitted.json',4096);
   // A prior worker may have submitted a turn with either historical prompt. Match only existing receipts.
   if(cached||claim){
+    const previousOrder=describeNativeOrder(input.workOrderContext,available,
+      '/work 是本轮工作区。绑定材料位于 /work/inputs/（只读）。最终文件放入 /work/outputs/final/ 或其子目录，完成后进入工单下载清单。过程文件放在交付目录外。文字成果可直接回复。');
+    prompts.push(preferencePrompt(materials,previousOrder));
     const formerOrder=describeNativeOrder(input.workOrderContext,available,
       '工作目录为 /work，绑定材料在 /work/inputs/（只读）。需要归档给用户的文件放入 /work/outputs/，文字结果直接回复。');
     prompts.push([
@@ -219,7 +224,7 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
     const sha256=hash(bytes),itemId=f.nativeImage?.itemId;
     const source={path:await atomicWrite(root,directory+'/sources',String(i+1)+suffix,bytes),sha256};
     stored.push({ref:fileRef(scope,index,result.threadId,result.turnId,name,sha256,itemId),name,mediaType:f.mediaType,
-      sizeBytes:bytes.length,sha256,source,...(name!==f.name?{sourceName:f.name}:{}),...(itemId?{itemId,nativeImage:true as const}:{})});
+      sizeBytes:bytes.length,sha256,source,...(name!==f.name?{sourceName:f.name}:{}),...(itemId?{itemId,nativeImage:true as const,sourcePathSha256:f.nativeImage?.sourcePathSha256}:{})});
   }
   const round:Round={scope,index,requestSha256,promptSha256,threadId:result.threadId,turnId:result.turnId,text:result.text,
     textSha256:hash(result.text),files:stored,receipts:log.receipts,wait:log.wait,...(job.reply?{answer:job.reply}:{})};

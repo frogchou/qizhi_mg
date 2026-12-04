@@ -4,6 +4,16 @@ import type { NodeManagerClient } from './registry.service.js';
 export class HttpNodeManagerClient implements NodeManagerClient {
   public constructor(private readonly baseUrl: string, private readonly token: string, private readonly fetchImpl: typeof globalThis.fetch = globalThis.fetch) {}
 
+  public async probeNative(kind:'runtime'|'image'): Promise<{available:boolean;reason?:string}> {
+    const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/native-probes/${kind}`, {
+      method:'POST', headers:{'X-MG-Internal-Token':this.token}, signal:AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) throw new Error(`Node manager native probe failed with HTTP ${response.status}.`);
+    const result = await response.json();
+    if (typeof result?.available !== 'boolean') throw new Error('节点能力响应无效。');
+    return {available:result.available,...(typeof result.reason === 'string' && {reason:result.reason.slice(0,500)})};
+  }
+
   public async requestSelfCheck(input: { agentId: string; version: string; packagePath: string; packageDigest?:string }): Promise<void> {
     const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/self-checks`, {
       method: 'POST',

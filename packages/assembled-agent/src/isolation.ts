@@ -28,7 +28,9 @@ async function runDocker({image,code,job,signal}:Parameters<IsolatedTurn>[0],pro
   if (image!==pinnedImage()) throw new Error('候选的执行镜像已变更。');
   signal?.throwIfAborted();
   const name = 'mg-assembly-'+randomUUID();
-  const args = ['run','--rm','--name',name,'--pull=never','--network=none','--read-only','--cap-drop=ALL',
+  const dockerHost = process.env.MG_ASSEMBLY_DOCKER_HOST;
+  const hostArgs = dockerHost ? ['--host',dockerHost] : [];
+  const args = [...hostArgs,'run','--rm','--name',name,'--pull=never','--network=none','--read-only','--cap-drop=ALL',
     '--security-opt=no-new-privileges','--pids-limit=32','--memory=192m','--memory-swap=192m',
     '--cpus=1','--user=65534:65534','--ulimit=nofile=64:64','--log-driver=none','--stop-timeout=1',
     '--interactive','--entrypoint=/usr/local/bin/node',image,'--max-old-space-size=80','-e',program];
@@ -67,6 +69,6 @@ async function runDocker({image,code,job,signal}:Parameters<IsolatedTurn>[0],pro
     });
   } finally {
     // The Docker daemon owns the container even after the local CLI has been killed.
-    if (interrupted) await promisify(execFile)('docker',['rm','--force',name],{timeout:5_000,windowsHide:true}).catch(()=>undefined);
+    if (interrupted) await promisify(execFile)('docker',[...hostArgs,'rm','--force',name],{timeout:5_000,windowsHide:true}).catch(()=>undefined);
   }
 }

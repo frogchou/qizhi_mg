@@ -5,6 +5,7 @@ import { AssemblyResourcesService } from '../assembly/resources.service.js';
 import { integrationContract } from './contract.js';
 import { AssemblyPlatformAuthGuard } from './platform-auth.guard.js';
 import { PlatformReleases } from './releases.js';
+import { platformRoles } from './roles.js';
 
 @Controller('/v1/assembly-platform')
 @UseGuards(AssemblyPlatformAuthGuard)
@@ -27,13 +28,13 @@ export class AssemblyPlatformController {
 
   @Post('releases')
   install(@Body() body:unknown) {
-    if (process.env.MG_ASSEMBLY_PLATFORM_ROLE !== 'production') throw new ForbiddenException('发布登记仅在生产实例提供。');
+    if (!platformRoles().includes('production')) throw new ForbiddenException('此实例未启用发布登记。');
     return this.releases.install(body);
   }
 
   @Get('releases/:agentId/:version')
   status(@Param('agentId') agentId:string,@Param('version') version:string) {
-    if (process.env.MG_ASSEMBLY_PLATFORM_ROLE !== 'production') throw new ForbiddenException('发布状态由生产实例提供。');
+    if (!platformRoles().includes('production')) throw new ForbiddenException('此实例未启用发布登记。');
     return this.releases.status(agentId,version);
   }
 }

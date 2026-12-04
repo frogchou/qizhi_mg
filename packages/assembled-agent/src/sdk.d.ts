@@ -43,7 +43,7 @@ export type WorkOrderContext = Readonly<{
   kind:'transaction'|'standalone'|'assembly_trial'; transactionId?:string; transactionName?:string;
   workNotes:boolean; guide:string;
   /** Present only when this work order has a transaction work-file grant. Business code uses the actions below. */
-  workFiles?:{path:'/work/transaction-work';access:'read-write'};
+  workFiles?:{path:'transaction-work'|'/work/transaction-work';access:'read-write'};
 }>;
 export type Reply =
   | NativeReply

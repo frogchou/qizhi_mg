@@ -17,6 +17,7 @@ import { installedUpgradeEditor, publishInstalledUpgrade } from './installed-upg
 import { registerPending } from './pending-version.js';
 
 export interface NodeManagerClient {
+  probeNative?(kind:'runtime'|'image'):Promise<{available:boolean;reason?:string}>;
   revokeVersion?(agentId:string, version:string):Promise<void>;
   requestSelfCheck(input: { agentId: string; version: string; packagePath: string; packageDigest?:string }): Promise<void>;
   syncReadyVersion(input: { agentId: string; version: string; packagePath: string; entryCommand: string[]; packageDigest?:string }): Promise<void>;

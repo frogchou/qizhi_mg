@@ -8,7 +8,6 @@ import type { TaskActivityInput } from '../observability/task-activity.service.j
 import { TaskInteractionService } from './task-interaction.service.js';
 import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
 import { assessDelivery, type Criterion, type DeliveryNode } from './delivery-acceptance.js';
-import { imageBudgetEnvironmentKeys } from '../../../../packages/codex-runtime/src/image-limits.js';
 import { hasAuditedNodeRetryPin } from './task-node-retry.js';
 import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
@@ -37,12 +36,6 @@ export type SchedulerConfig = {
 };
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
-const nativeNetworkDefaults = {
-  MG_NATIVE_NETWORK_MODE: 'proxy',
-  MG_NATIVE_NETWORK_NAMESPACE: '',
-  MG_NATIVE_ALLOWED_DESTINATIONS: '',
-  MG_NATIVE_LAN_HOSTS: '',
-};
 
 type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
 type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string>; transaction?:ReturnType<typeof transactionBrief> } };
@@ -537,20 +530,9 @@ export class TaskSchedulerService {
   private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[],useRuntimeNative?:boolean): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
-    const values: Record<string,string> = { ...this.config.environment, MG_TASK_ENVELOPE_PATH: envelopePath };
-    for(const key of imageBudgetEnvironmentKeys)delete values[key];
-    delete values.MG_ASSEMBLY_NATIVE_SKILLS;
-    delete values.MG_ASSEMBLY_RUNTIME_NATIVE;
-    for (const key of Object.keys(nativeNetworkDefaults)) delete values[key];
+    const values: Record<string,string> = { MG_TASK_ENVELOPE_PATH: envelopePath };
     if(useRuntimeNative!==undefined) {
       values.MG_ASSEMBLY_RUNTIME_NATIVE=useRuntimeNative?'1':'0';
-      for(const key of ['MG_NATIVE_WEB_SEARCH','MG_NATIVE_CODEX_VENDOR','MG_NATIVE_CODEX_MODEL','CODEX_HOME']) if(process.env[key]) values[key]=process.env[key]!;
-    }
-    if (useRuntimeNative) {
-      // Native capability probes and scheduled agents must use the same node policy.
-      for (const [key, fallback] of Object.entries(nativeNetworkDefaults)) {
-        values[key] = process.env[key] ?? fallback;
-      }
     }
     if(nativeSkills!==undefined) {
       values.MG_ASSEMBLY_NATIVE_SKILLS=JSON.stringify(nativeSkills);
@@ -559,10 +541,13 @@ export class TaskSchedulerService {
       if(process.env.MG_ASSEMBLY_IMAGE) values.MG_ASSEMBLY_IMAGE=process.env.MG_ASSEMBLY_IMAGE;
     }
     if (usesRagflow) {
+      for (const key of ['RAGFLOW_BASE_URL', 'RAGFLOW_API_KEY', 'RAGFLOW_DATASET_IDS']) {
+        if (this.config.environment?.[key] !== undefined) values[key] = this.config.environment[key];
+      }
       if (datasetScope) values.RAGFLOW_DATASET_IDS = (values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
-    } else for (const key of Object.keys(values)) if (key.startsWith('RAGFLOW_')) delete values[key];
-    const body = Object.entries(values).map(([key, value]) => `${key}=${quoteEnvironment(value)}`).join('\n');
-    await writeFile(path, `${body}\n`, { encoding: 'utf8', mode: 0o600 });
+    }
+    const body = 'MG_NODE_JOB_ENVIRONMENT=' + quoteEnvironment(JSON.stringify(values)) + '\n';
+    await writeFile(path, body, { encoding: 'utf8', mode: 0o600 });
     return path;
   }
 }

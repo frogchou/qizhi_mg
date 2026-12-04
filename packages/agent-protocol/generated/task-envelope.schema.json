@@ -108,8 +108,16 @@
           ],
           "properties": {
             "path": {
-              "const": "/work/transaction-work",
-              "type": "string"
+              "anyOf": [
+                {
+                  "const": "transaction-work",
+                  "type": "string"
+                },
+                {
+                  "const": "/work/transaction-work",
+                  "type": "string"
+                }
+              ]
             },
             "access": {
               "const": "read-write",

@@ -20,7 +20,9 @@ beforeEach(async () => {
   home = join(root, 'codex-home');
   const bin = join(root, 'bin');
   const npmDir = join(bin, 'node_modules', '@openai', 'codex', 'bin');
-  await Promise.all([mkdir(npmDir, { recursive: true }), mkdir(home), mkdir(workspacePath)]);
+  const loginHome = join(root, 'account');
+  await Promise.all([mkdir(npmDir, { recursive: true }), mkdir(home), mkdir(workspacePath), mkdir(loginHome)]);
+  await writeFile(join(loginHome,'existing.txt'),'user file');
   await writeFile(join(root, 'pixel.png'), onePixel);
   // Correct chunk checksums around a malformed zlib stream.
   await writeFile(join(root, 'bad-deflate.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQA2mP8/x8AAwMCAKtDFO0AAAAASUVORK5CYII=','base64'));
@@ -35,9 +37,9 @@ const mode = fs.readFileSync(path.join(root, 'scenario'), 'utf8');
 const args = process.argv.slice(2);
 function trace(data) { fs.appendFileSync(path.join(root, 'calls.jsonl'), JSON.stringify(data) + '\\n'); }
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\\n'); }
-trace({args, leaked: process.env.MG_TEST_SECRET || ''});
+trace({args, cwd:process.cwd(), custom:process.env.COMPANY_IMAGE_SETTING, leaked: process.env.MG_TEST_SECRET || ''});
 if (args.includes('mcp') && args.includes('list')) {
-  console.log(mode === 'inventory-error' ? 'bad' : JSON.stringify([{name:'private_service',transport:{type:'stdio',env:{KEY:'private-fixture-token'}}}]));
+  console.log(mode === 'inventory-error' ? 'bad' : JSON.stringify([{name:'private.service',transport:{type:'stdio',env:{KEY:'private-fixture-token'}}}]));
 } else if (args.includes('app-server')) {
   const lines = createInterface({ input: process.stdin });
   const reply = (id, result) => send({id, result});
@@ -45,7 +47,8 @@ if (args.includes('mcp') && args.includes('list')) {
   const image = (savedPath, extra = {}) => ({type:'imageGeneration', id:itemId, status:'completed', savedPath, result:'ignored-sensitive-base64', ...extra});
   function finish() {
     let parent = path.join(home,'generated_images', mode === 'other-file' ? 'unrelated-thread' : threadId);
-    if (mode === 'workspace-file') parent = process.cwd();
+    if (mode === 'workspace-file') parent = path.join(root,'invocation');
+    if (mode === 'unrelated-home-file') parent = process.cwd();
     if (mode === 'linked-parent') {
       const outside=path.join(root,'outside');
       fs.mkdirSync(outside);
@@ -82,7 +85,7 @@ if (args.includes('mcp') && args.includes('list')) {
       if (mode === 'old-protocol') {send({id:msg.id,error:{code:-32601,message:'private-fixture-token'}});return;}
       reply(msg.id,{userAgent:'codex-cli/0.167.0',codexHome:home});
     }
-    if (msg.method === 'config/read') reply(msg.id,{config:{web_search:'disabled',mcp_servers:{private_service:{enabled:mode === 'unsafe-config'}},features:{image_generation:mode !== 'disabled-feature'}}});
+    if (msg.method === 'config/read') reply(msg.id,{config:{web_search:'disabled',mcp_servers:{'private.service':{enabled:mode === 'unsafe-config'}},features:{memories:false,image_generation:mode !== 'disabled-feature'}}});
     if (msg.method === 'experimentalFeature/list') reply(msg.id,{data:mode === 'no-native-feature' ? [] : [{name:'image_generation',enabled:true}],nextCursor:null});
     if (msg.method === 'account/read') reply(msg.id,{account:mode === 'signed-out' ? null : {type:'chatgpt',email:'private-fixture-token'},requiresOpenaiAuth:true});
     if (msg.method === 'skills/list') reply(msg.id,{data:[{cwd:process.cwd(),skills:[
@@ -108,6 +111,8 @@ if (args.includes('mcp') && args.includes('list')) {
   vi.stubEnv('PATH', [bin, dirname(process.execPath)].join(delimiter));
   vi.stubEnv('CODEX_HOME', home);
   vi.stubEnv('MG_TEST_SECRET', 'control-plane-fixture-secret');
+  vi.stubEnv('COMPANY_IMAGE_SETTING', 'from login');
+  vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES', JSON.stringify({HOME:loginHome, USERPROFILE:loginHome, MG_TEST_SECRET:null}));
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -122,9 +127,13 @@ describe('native Codex image session', () => {
     expect(history.some(entry => ['thread/start','turn/start'].includes(entry.method))).toBe(false);
     expect(history.find(entry => entry.args?.includes('app-server')).args).toEqual(expect.arrayContaining([
       'features.shell_tool=false','features.unified_exec=false','features.apps=false','features.hooks=false','features.plugins=false',
-      'web_search="disabled"','mcp_servers.private_service.enabled=false',
+      'web_search="disabled"',expect.stringContaining('"private.service"={enabled=false,command='),
     ]));
     expect(history.every(entry => !entry.leaked)).toBe(true);
+    for(const child of history.filter(entry=>entry.args)) {
+      expect(child.cwd).toBe(join(root,'account'));
+      expect(child.custom).toBe('from login');
+    }
     expect(history.find(entry=>entry.args?.includes('app-server')).args).not.toContain('features.code_mode_host=false');
   });
 
@@ -160,7 +169,7 @@ describe('native Codex image session', () => {
     await expect(runNativeImage({...input,prompt:'另一个任务'})).rejects.toMatchObject({retrySafe:false});
   });
 
-  it.each(['text-only','other-turn','other-thread','other-file','old-file','failed-item','failed-turn','corrupt','bad-deflate','oversize','two-items','extra-tool','hardlink','linked-parent','lost-ack'])('rejects %s and prevents a replay after submission', async mode => {
+  it.each(['text-only','other-turn','other-thread','other-file','unrelated-home-file','old-file','failed-item','failed-turn','corrupt','bad-deflate','oversize','two-items','extra-tool','hardlink','linked-parent','lost-ack'])('rejects %s and prevents a replay after submission', async mode => {
     await scenario(mode);
     await expect(runNativeImage({workspacePath,prompt})).rejects.toMatchObject({retrySafe:false});
     await scenario('success');

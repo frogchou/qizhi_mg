@@ -1,5 +1,6 @@
 /** Worker-visible checkout location. Its authority is the current instance lease. */
-export const transactionWorkPath='/work/transaction-work' as const;
+export const transactionWorkPath='transaction-work' as const;
+export const legacyTransactionWorkPath='/work/transaction-work' as const;
 export const transactionWorkLimits={maxFiles:256,fileBytes:4*1024*1024,totalBytes:16*1024*1024} as const;
 export type TransactionWorkFile={path:string;contentBase64:string;sha256:string};
 export type TransactionWorkSnapshot={revision:number;files:TransactionWorkFile[]};

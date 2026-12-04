@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, relative } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { skillBundleDigest } from './assembly-resources-skill.js';
 import { scriptToolName, temporaryInputToolName, validatedPackageScripts } from './native-package-scripts.js';
@@ -9,7 +9,6 @@ import { invocationRoot, nativeImageByteLimit, readNativePng, safeId, samePath, 
 import { pngDimensions } from './png.js';
 import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
 import { NativeTaskError, object, TaskFault, wire, type NativeTaskFile, type NativeTaskInput, type NativeTaskResult } from './native-task-types.js';
-import { allocateManagedArea, managedLauncher } from './native-managed-task.js';
 
 const countLimit = 32, fileLimit = 24 * 1024 * 1024, totalLimit = 48 * 1024 * 1024;
 export const textLimit = 512 * 1024;
@@ -75,14 +74,12 @@ export function requestDigest(input: NativeTaskInput) {
   })));
 }
 
-/** Work and private state are fresh siblings. The host's claim and completed bytes never enter either mount. */
-export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'>, run: (work: string, home: string) => Promise<T>) {
-  const managed=managedLauncher() ? await allocateManagedArea() : undefined;
-  const stage=managed?.stage ?? await mkdtemp(join(root, '.native-task-work-'));
+/** Only the materialized inputs and deliverables belong to this attempt. The user's profile is never staged or cleaned. */
+export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'>, run: (work: string) => Promise<T>) {
+  const work = await mkdtemp(join(root, 'materials-'));
   try {
-    const work = join(stage, 'work'), home = join(stage, 'private');
     await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs','final'), {recursive:true}),
-      mkdir(join(work,'.agents','skills'), {recursive:true}), mkdir(home,{recursive:true})]);
+      mkdir(join(work,'.agents','skills'), {recursive:true})]);
     for(const script of validatedPackageScripts(input.packageScripts??[])){
       const path=join(work,'inputs','package',artifactPath(script.path));
       await mkdir(dirname(path),{recursive:true});
@@ -113,12 +110,10 @@ export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'f
         await writeFile(path, Buffer.from(file.contentBase64,'base64'), {flag:'wx',mode:0o600});
       }
     }
-    await writeFile(join(home,'scope-sentinel'), randomUUID(), {flag:'wx',mode:0o600});
-    return await run(work, home);
+    return await run(work);
   } finally {
-    if (managed) await managed.close();
-    else if (samePath(dirname(stage), root) && basename(stage).startsWith('.native-task-work-') && samePath(await realpath(stage), stage))
-      await rm(stage, {recursive:true,force:true,maxRetries:3});
+    if (samePath(dirname(work), root) && samePath(await realpath(work), work))
+      await rm(work, {recursive:true,force:true,maxRetries:3});
   }
 }
 export function skillName(id: string) { return 'mg-'+id.replace(/[._]+/g,'-').slice(0,42)+'-'+sha256(id).slice(0,8); }
@@ -159,15 +154,15 @@ export async function collectOutputs(work: string, home: string, threadId: strin
     }
   }
   await visit(output,'');
+  const outputNames = files.map(file => file.name);
   files.sort((a,b) => Buffer.compare(Buffer.from(a.name),Buffer.from(b.name)));
   for (const image of images) {
-    // The model may copy/edit an image in /work. Only the provider-owned, read-only thread store carries provenance.
-    const prefix = '/private/generated_images/'+threadId+'/';
-    if (!image.savedPath.startsWith(prefix) || !/^[^/\\\x00-\x1f]{1,200}\.png$/i.test(image.savedPath.slice(prefix.length)))
-      throw new TaskFault('原生图片回执路径不属于本轮提供方的只读原图目录。');
-    const path = join(home,'generated_images',threadId, image.savedPath.slice(prefix.length));
+    const path = image.savedPath;
+    if (!isAbsolute(path) || !samePath(dirname(path),join(home,'generated_images',threadId)) ||
+        !/^[^/\\\x00-\x1f]{1,200}\.png$/i.test(basename(path)))
+      throw new TaskFault('原生图片回执路径不属于本轮提供方的原图目录。');
     const bytes = await readNativePng(work, home, threadId, path, startedAt);
-    const nativeImage = {threadId,turnId,itemId:image.itemId};
+    const nativeImage = {threadId,turnId,itemId:image.itemId,sourcePathSha256:sha256(path)};
     const identical = files.find(f => !f.nativeImage && f.mediaType === 'image/png' && f.bytes.equals(bytes));
     if (identical) { identical.nativeImage = nativeImage; continue; }
     let name = 'native-'+image.itemId+'.png';
@@ -176,7 +171,7 @@ export async function collectOutputs(work: string, home: string, threadId: strin
     files.push({name:artifactPath(name),bytes,mediaType:'image/png',nativeImage}); total += bytes.length;
   }
   checkFiles(files.map(f => f.name),files.map(f => f.bytes.length));
-  return files;
+  return {files,outputNames};
 }
 
 async function durable(path: string, data: Buffer | string) {
@@ -244,7 +239,9 @@ export async function replaySlot(root: string, digest: string): Promise<NativeTa
       if (r.nativeImage !== undefined) {
         const proof = wire(r.nativeImage);
         if (type !== 'image/png' || bytes.length > nativeImageByteLimit || proof.threadId !== threadId || proof.turnId !== turnId || !safeId(proof.itemId)) throw new Error();
-        pngDimensions(bytes,'source'); f.nativeImage = {threadId,turnId,itemId:proof.itemId};
+        const sourcePathSha256=proof.sourcePathSha256;
+        if(sourcePathSha256!==undefined && (typeof sourcePathSha256!=='string'||!/^[a-f0-9]{64}$/.test(sourcePathSha256))) throw new Error();
+        pngDimensions(bytes,'source'); f.nativeImage = {threadId,turnId,itemId:proof.itemId,...(sourcePathSha256?{sourcePathSha256}:{})};
       }
       files.push(f);
     }

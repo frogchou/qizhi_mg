@@ -134,13 +134,18 @@ export class TaskRpc {
       if (this.interrupt) this.send({id: ++this.serial, method: 'turn/interrupt', params: this.interrupt});
       this.child.stdin.end();
     }
-    if (await this.exited(750)) return;
+    let closed = await this.exited(750);
     const pid = this.child.pid;
     if (pid && process.platform !== 'win32') {
-      try { process.kill(-pid, 'SIGTERM'); } catch { /* Already exited. */ }
-      if (await this.exited(350)) return;
-      try { process.kill(-pid, 'SIGKILL'); } catch { /* Already exited. */ }
+      const stopGroup = (signal: NodeJS.Signals) => {
+        try { process.kill(-pid, signal); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new TaskFault('未能终止本工单的 Codex 进程组。'); }
+      };
+      if (!closed) { stopGroup('SIGTERM'); closed = await this.exited(350); }
+      // The group can outlive its leader, including after a clean app-server exit.
+      stopGroup('SIGKILL');
     }
+    if (closed) return;
     this.child.kill('SIGKILL');
     this.child.stdin.destroy(); this.child.stdout.destroy();
     await this.exited(500);

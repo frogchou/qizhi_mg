@@ -1,19 +1,16 @@
-import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { inspectNativeHandoff, selectNativeFinish } from '../../assembled-agent/src/native-handoff.js';
 import { sha256 } from '../src/native-image-store.js';
-import { TaskRpc } from '../src/native-task-rpc.js';
 import { probeNativeTask, runNativeTask, type NativeTaskEvent, type NativeTaskTool } from '../src/native-task-session.js';
 
-let root:string, workspacePath:string, mode:string;
-vi.mock('../src/native-task-sandbox.js', async original => ({
-  ...await original<typeof import('../src/native-task-sandbox.js')>(),
-  readTaskAccount:async () => ({accessToken:'fixture-access-token',chatgptAccountId:'fixture-account'}),
-  launchTask:async (work:string, home:string, allowed:boolean, search:string, networkMode:string, signal?:AbortSignal) => new TaskRpc(spawn(process.execPath,
-    [resolve(__dirname,'native-task-fixture.cjs'),work,home,root,mode,allowed?'yes':'no',search,networkMode],
-    {cwd:work,env:{},stdio:['pipe','pipe','ignore'],detached:process.platform !== 'win32',windowsHide:true}),signal),
+let root:string, workspacePath:string, accountDirectory:string, mode:string;
+// Only substitute the provider executable. The real launcher chooses the child's cwd, arguments and environment.
+vi.mock('../src/index.js', async original => ({
+  ...await original<typeof import('../src/index.js')>(),
+  codexCommand:() => ({command:process.execPath,args:[resolve(__dirname,'native-task-fixture.cjs'),root,mode]}),
 }));
 const history = async () => (await readFile(join(root,'wire.jsonl'),'utf8')).trim().split('\n').map(l => JSON.parse(l));
 const tool = (invoke = vi.fn(async (_args:Record<string,unknown>, _id:string) => ({reply:'yes'}))):NativeTaskTool => ({
@@ -25,7 +22,14 @@ function shortenRpcTimeout(){
   return vi.spyOn(globalThis,'setTimeout').mockImplementation(((callback: (...args:any[])=>void,delay?:number,...args:any[])=>
     real(callback,delay===30_000?500:delay,...args)) as typeof setTimeout);
 }
-beforeEach(async () => { root=await mkdtemp(join(tmpdir(),'mg-native-task-test-'));workspacePath=join(root,'slot');mode='text'; });
+beforeEach(async () => {
+  root=await mkdtemp(join(tmpdir(),'mg-native-task-test-'));
+  workspacePath=join(root,'slot'); accountDirectory=join(root,'worker home'); mode='text';
+  await mkdir(accountDirectory); await mkdir(join(root,'custom codex'));
+  vi.stubEnv('HOME',accountDirectory); vi.stubEnv('USERPROFILE',accountDirectory);
+  vi.stubEnv('CODEX_HOME',join(root,'custom codex')); vi.stubEnv('TEST_NATIVE_USER_SETTING','user-defined');
+  vi.stubEnv('MG_NATIVE_CODEX_VENDOR',undefined); vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES','{}');
+});
 afterEach(async () => { vi.unstubAllEnvs(); await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:60}); });
 
 describe('native task session', () => {
@@ -59,7 +63,7 @@ describe('native task session', () => {
     expect(tools.map((t:{name:string})=>t.name)).toEqual(expect.arrayContaining(['create_temporary_input_file','run_package_script']));
     expect(log.some(r=>r.response===201&&r.success)).toBe(true);
     expect(JSON.stringify(events)).not.toContain('fixture-only-secret');
-    expect((await readdir(workspacePath)).some(name=>name.startsWith('.native-task-work-'))).toBe(false);
+    expect(await readdir(workspacePath)).not.toContainEqual(expect.stringMatching(/^materials-/));
   });
   it('restarts an unsubmitted session after an account-read timeout and executes the request once',async()=>{
     const timers=shortenRpcTimeout(); mode='account-timeout-once';
@@ -114,47 +118,33 @@ describe('native task session', () => {
       expect(methods).not.toContain('turn/start');
     }finally{timers.mockRestore();}
   },10_000);
-  it('probes the actual native command scope, account and skills without a model turn',async () => {
+  it('probes the existing account from its login environment without starting a turn',async () => {
     expect(await probeNativeTask({workspacePath})).toEqual({available:true});
-    const methods=(await history()).map(r=>r.method);
-    expect(methods).toEqual(expect.arrayContaining(['command/exec','account/login/start','skills/list']));
-    expect(methods).not.toContain('thread/start'); expect(methods).not.toContain('turn/start');
-  });
-  it.each(['insecure','signed-out','inherited-mcp','account-memories','missing-proxy','host-network'])('stops before submission for %s, then permits a safe retry',async scenario => {
-    mode=scenario;
-    expect((await probeNativeTask({workspacePath})).available).toBe(false);
-    await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
-    mode='text';
-    expect((await runNativeTask({workspacePath,prompt})).text).toBe('完成任务。');
-    expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
-  });
-  it('requires network access on the thread that executes the model tools',async () => {
-    mode='offline-thread';
-    await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
-    expect((await history()).some(r=>r.method==='turn/start')).toBe(false);
-  });
-  it('uses the node connection directly while retaining the named work-order filesystem profile',async()=>{
-    vi.stubEnv('MG_NATIVE_NETWORK_MODE','direct');
-    const events:NativeTaskEvent[]=[];
-    expect((await runNativeTask({workspacePath,prompt,onEvent:e=>{events.push(e);}})).text).toBe('完成任务。');
     const log=await history();
-    const check=log.find(r=>r.method==='command/exec')?.params;
-    expect(check.permissionProfile).toBe('middleground-task');
-    expect(check.command[2]).toContain('Unexpected proxy configured for direct connections');
-    expect(check.command[2]).toContain('pwd.getpwuid');
-    expect(check.command[2]).toContain('/private/auth.json');
-    expect(log.find(r=>r.method==='thread/start')?.params.permissions).toBe('middleground-task');
-    expect(events.find(e=>e.stage==='ready')?.message).toContain('节点直连');
+    const methods=log.map(r=>r.method);
+    expect(methods).toContain('account/read');
+    expect(methods).not.toContain('account/login/start'); expect(methods).not.toContain('command/exec');
+    expect(methods).not.toContain('thread/start'); expect(methods).not.toContain('turn/start');
+    expect(log.find(r=>r.launch)?.launch).toMatchObject({cwd:accountDirectory,home:accountDirectory,
+      codexHome:join(root,'custom codex'),setting:'user-defined'});
   });
-  it.each(['unexpected-proxy','unconfined-files','offline-thread','insecure'])('rejects a direct job whose environment differs from node policy: %s',async scenario=>{
-    vi.stubEnv('MG_NATIVE_NETWORK_MODE','direct'); mode=scenario;
+  it.each(['api-key','custom-provider'])('honors %s configuration and user skills with legacy isolation selectors still installed',async scenario => {
+    vi.stubEnv('MG_NATIVE_TASK_LAUNCHER','systemd'); vi.stubEnv('MG_NATIVE_BWRAP','system');
+    vi.stubEnv('MG_NATIVE_NETWORK_MODE','proxy');
+    mode=scenario;
+    expect((await runNativeTask({workspacePath,prompt})).text).toBe('完成任务。');
+    const log=await history(), thread=log.find(r=>r.method==='thread/start').params;
+    expect(thread.cwd).toBe(accountDirectory);
+    expect(thread.permissions).toBeUndefined(); expect(thread.approvalPolicy).toBeUndefined();
+    expect(thread.sandbox).toBeUndefined(); expect(thread.config).toBeUndefined();
+    expect(log.find(r=>r.launch)?.launch.args).not.toContain('default_permissions="middleground-task"');
+    expect(log.map(r=>r.method)).not.toContain('account/login/start');
+  });
+  it('reports a missing required login before submission and accepts a retry after sign-in',async () => {
+    mode='signed-out';
     await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:true});
-    expect((await history()).some(r=>r.method==='turn/start')).toBe(false);
-  });
-  it('reports an invalid node network mode before launching the provider',async()=>{
-    vi.stubEnv('MG_NATIVE_NETWORK_MODE','unknown');
-    expect(await probeNativeTask({workspacePath})).toMatchObject({available:false,reason:expect.stringContaining('MG_NATIVE_NETWORK_MODE')});
-    await expect(readFile(join(root,'wire.jsonl'))).rejects.toMatchObject({code:'ENOENT'});
+    mode='text'; expect((await runNativeTask({workspacePath,prompt})).text).toBe('完成任务。');
+    expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
   });
   it.each(['text','early'])('returns the final text, including %s events, with automatic skill selection',async scenario => {
     mode=scenario;
@@ -165,11 +155,14 @@ describe('native task session', () => {
     const first=await runNativeTask(input);
     expect(first).toEqual({text:'完成任务。',files:[],threadId:'thread-actual',turnId:'turn-actual'});
     const log=await history();
+    const thread=log.find(r=>r.method==='thread/start')?.params;
+    const work=thread.runtimeWorkspaceRoots.find((p:string)=>p!==accountDirectory);
+    expect(thread).toMatchObject({cwd:accountDirectory,dynamicTools:[]});
+    expect(thread.developerInstructions).toContain(JSON.stringify(work));
+    expect(thread.developerInstructions).toContain('outputs/final/');
     expect(log.find(r=>r.method==='turn/start')?.params.input).toEqual([{type:'text',text:prompt,text_elements:[]}]);
-    expect(log.find(r=>r.method==='thread/start')?.params).toMatchObject({
-      permissions:'middleground-task',approvalPolicy:'never',ephemeral:true,dynamicTools:[],config:{'features.memories':false},
-    });
-    expect(events.find(e=>e.stage==='ready')?.message).toMatch(/live/);
+    expect(log.find(r=>r.method==='skills/extraRoots/set').params.extraRoots).toEqual([join(work,'.agents','skills')]);
+    expect(events.find(e=>e.stage==='ready')).toBeDefined();
     expect(JSON.stringify(events)).not.toMatch(/fixture-access-token|本次材料|其他轮次/);
     mode='signed-out';
     expect(await runNativeTask(input)).toEqual(first);
@@ -191,11 +184,44 @@ describe('native task session', () => {
     mode='images';
     const result=await runNativeTask({workspacePath,prompt});
     expect(result.files.filter(f=>f.nativeImage).map(f=>f.nativeImage?.itemId)).toEqual(['image-a','image-b']);
-    expect(result.files.find(f=>f.name==='plot.png')?.nativeImage).toEqual({threadId:'thread-actual',turnId:'turn-actual',itemId:'image-a'});
+    expect(result.files.find(f=>f.name==='plot.png')?.nativeImage).toEqual({threadId:'thread-actual',turnId:'turn-actual',itemId:'image-a',
+      sourcePathSha256:sha256(join(root,'custom codex','generated_images','thread-actual','image-a.png'))});
     expect(await runNativeTask({workspacePath,prompt})).toEqual(result);
     await writeFile(join(workspacePath,'.native-task-output-0'),'damaged');
     await expect(runNativeTask({workspacePath,prompt})).rejects.toMatchObject({retrySafe:false});
     expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
+  });
+  it.each(['absolute-links','absolute-declarations'])('archives only verified output paths from %s',async scenario => {
+    mode=scenario;
+    const result=await runNativeTask({workspacePath,prompt});
+    const work=(await history()).find(r=>r.method==='thread/start').params.runtimeWorkspaceRoots[1];
+    const path=join(work,'outputs','报告 (1).csv'), missing=join(work,'outputs','missing.csv');
+    const links='[下载](outputs/'+encodeURIComponent('报告')+'%20%281%29.csv) [其他]('+missing+')';
+    expect(result.files.find(f=>f.name==='报告 (1).csv')?.bytes.toString()).toBe('data');
+    const artifacts=result.files.map((f,i)=>({ref:'ref-'+i,name:f.name.split('/').at(-1)!,sourceName:f.name,sha256:sha256(f.bytes),mediaType:f.mediaType}));
+    if (scenario==='absolute-links') {
+      expect(result.text).toBe(links+'\n原文 '+path);
+      const finish=selectNativeFinish({kind:'finish',output:{}},undefined,true,{kind:'native',text:result.text,artifacts});
+      expect(finish.runtimeArtifacts?.map(f=>f.name)).toEqual(['报告 (1).csv']);
+    } else {
+      expect(JSON.parse(result.text)).toEqual({deliverables:[{name:'outputs/报告 (1).csv',inspection:'outputs/checks/meta.json'}],
+        review:links,fields:{quote:path,unrelated:join(work,'inputs','报告 (1).csv')}});
+      const handoff=await inspectNativeHandoff(result.text,artifacts,artifacts,async f=>result.files.find(file=>file.name===f.sourceName)!.bytes);
+      expect(handoff?.issue).toBeUndefined();
+      expect(handoff?.files.map(f=>[f.name,f.inspection?.name])).toEqual([['报告 (1).csv','meta.json']]);
+    }
+    expect(await runNativeTask({workspacePath,prompt})).toEqual(result);
+  });
+  it('isolates image receipts by thread for simultaneous orders in one real account home',async () => {
+    mode='parallel-images';
+    const [a,b]=await Promise.all([workspacePath,join(root,'second order')].map(slot=>runNativeTask({workspacePath:slot,prompt})));
+    expect(a.threadId).not.toBe(b.threadId);
+    for (const order of [a,b]) {
+      const images=order.files.flatMap(f=>f.nativeImage?[f.nativeImage]:[]);
+      expect(images).toHaveLength(2);
+      expect(images.every(img=>img.threadId===order.threadId)).toBe(true);
+      expect(await readdir(join(root,'custom codex','generated_images',order.threadId))).toEqual(['image-a.png','image-b.png']);
+    }
   });
   it.each(['tool','duplicate'])('sends only the selected tool and runs a stable callback once for %s',async scenario => {
     mode=scenario;
@@ -251,7 +277,7 @@ describe('native task session', () => {
     await Promise.allSettled([runNativeTask(input),runNativeTask(input)]);
     expect((await runNativeTask(input)).text).toBe('完成任务。');
     expect((await history()).filter(r=>r.method==='turn/start')).toHaveLength(1);
-    expect((await readdir(workspacePath)).some(f=>f.startsWith('.native-task-work-'))).toBe(false);
+    expect(await readdir(workspacePath)).not.toContainEqual(expect.stringMatching(/^materials-/));
   });
   it('rejects unscoped input paths and non-node web configuration before billing',async () => {
     await expect(runNativeTask({workspacePath,prompt,files:[{path:'../sibling/secret',bytes:Buffer.from('x')}]})).rejects.toMatchObject({retrySafe:true});

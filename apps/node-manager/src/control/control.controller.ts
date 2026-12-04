@@ -9,6 +9,10 @@ import type { ReadyPackageRecord } from '../catalog/package-catalog.service.js';
 export class ControlController {
   public constructor(@Inject(ControlService) private readonly control: ControlService) {}
 
+  @Post('native-probes/:kind')
+  @HttpCode(200)
+  public probeNative(@Param('kind') kind:string) { return this.control.probeNative(kind); }
+
   @Post('self-checks')
   @HttpCode(202)
   public selfCheck(@Body() body: { agentId: string; version: string; packagePath: string }) { return this.control.requestSelfCheck(body); }

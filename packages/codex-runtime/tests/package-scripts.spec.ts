@@ -1,14 +1,24 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
 import { sha256 } from '../src/native-image-store.js';
 import { packageScriptTool, temporaryInputTool } from '../src/native-package-scripts.js';
 import { inTaskArea, requestDigest } from '../src/native-task-store.js';
 
 const content='print("fixture")\n';
 const script={path:'scripts/report.py',content,sha256:sha256(content)};
-it('exposes the sealed bytes in the read-only input mount and binds their digest to the request',async()=>{
+const roots:string[]=[];
+afterEach(async()=>{await Promise.all(roots.splice(0).map(root=>rm(root,{recursive:true,force:true})));});
+async function scriptArea() {
+  const work=await mkdtemp(join(tmpdir(),'order materials-'));
+  roots.push(work);
+  const path=join(work,'inputs','package',script.path);
+  await mkdir(dirname(path),{recursive:true});
+  await writeFile(path,content);
+  return {work,path};
+}
+it('exposes the sealed bytes in the material directory and binds their digest to the request',async()=>{
   const root=await mkdtemp(join(tmpdir(),'mg-script-test-'));
   try{
     const input={workspacePath:root,prompt:'fixture',packageScripts:[script]};
@@ -19,12 +29,14 @@ it('exposes the sealed bytes in the read-only input mount and binds their digest
     expect(()=>requestDigest({...input,packageScripts:[{...script,path:'scripts/../other'}]})).toThrow();
   }finally{await rm(root,{recursive:true,force:true});}
 });
-it('reports only observed exits from the named job permission profile and never reports arguments or output',async()=>{
+it('invokes sealed scripts from their host paths and reports only observed exits',async()=>{
+  const {work}=await scriptArea();
   const call=vi.fn().mockResolvedValue({exitCode:7,stdout:'fixture output',stderr:''});
-  const report=vi.fn(), issue=vi.fn(), tool=packageScriptTool([script],{call},report,issue)!;
+  const report=vi.fn(), issue=vi.fn(), tool=packageScriptTool([script],work,{call},report,issue)!;
   await expect(tool.invoke({path:script.path,args:['one argument with spaces']},'call-1')).resolves.toMatchObject({exitCode:7});
-  expect(call).toHaveBeenCalledWith('command/exec',expect.objectContaining({cwd:'/work',permissionProfile:'middleground-task',
-    command:['/usr/bin/python3','-I','/work/inputs/package/scripts/report.py','one argument with spaces']}));
+  expect(call).toHaveBeenCalledWith('command/exec',expect.objectContaining({
+    command:['python3',join(work,'inputs','package',script.path),'one argument with spaces']}));
+  expect(call.mock.calls[0][1]).not.toHaveProperty('permissionProfile');
   expect(report).toHaveBeenCalledWith({path:script.path,sha256:script.sha256,exitCode:7},'call-1');
   call.mockResolvedValue({stdout:'text only'});
   await expect(tool.invoke({path:script.path},'call-2')).rejects.toThrow();
@@ -39,6 +51,23 @@ it('reports only observed exits from the named job permission profile and never 
   expect(JSON.stringify(issue.mock.calls)).not.toMatch(/private fixture/i);
   expect(report).toHaveBeenCalledTimes(1);
 });
+it('withholds the sealed digest if the materialized entry changes before or during execution',async()=>{
+  const {work,path}=await scriptArea();
+  const report=vi.fn(),issue=vi.fn();
+  const call=vi.fn(async()=>{
+    await writeFile(path,'changed during execution');
+    return {exitCode:0};
+  });
+  const tool=packageScriptTool([script],work,{call},report,issue)!;
+  await writeFile(path,'changed before execution');
+  await expect(tool.invoke({path:script.path},'before')).rejects.toThrow();
+  expect(call).not.toHaveBeenCalled();
+  await writeFile(path,content);
+  await expect(tool.invoke({path:script.path},'during')).rejects.toThrow();
+  expect(call).toHaveBeenCalledOnce();
+  expect(issue.mock.calls).toEqual(['before','during'].map(id=>[{path:script.path,code:'execution_unconfirmed'},id]));
+  expect(report).not.toHaveBeenCalled();
+});
 it('bounds temporary inputs, keeps their contents out of paths, and removes them on failure',async()=>{
   const root=await mkdtemp(join(tmpdir(),'mg-script-input-test-'));
   let localPath='';
@@ -46,9 +75,9 @@ it('bounds temporary inputs, keeps their contents out of paths, and removes them
     await expect(inTaskArea(root,{packageScripts:[script]},async work=>{
       const tool=temporaryInputTool(work);
       const result=await tool.invoke({content:'fixture-only-secret'},'first') as {path:string};
-      expect(result.path).toMatch(/^\/work\/inputs\/\.mg-transient-[^/]+\/input$/);
+      expect(dirname(dirname(result.path))).toBe(join(work,'inputs'));
       expect(result.path).not.toContain('fixture-only-secret');
-      localPath=join(work,result.path.slice('/work/'.length));
+      localPath=result.path;
       expect(await readFile(localPath,'utf8')).toBe('fixture-only-secret');
       await expect(tool.invoke({content:'字'.repeat(6000)},'oversize')).rejects.toThrow();
       for(let i=0;i<15;i++)await tool.invoke({content:'x'},'file-'+i);

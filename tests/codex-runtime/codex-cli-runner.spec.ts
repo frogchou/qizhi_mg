@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +8,30 @@ import { CodexCliRunner, type CodexRuntimeStatus } from '../../packages/codex-ru
 const roots: string[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it('starts the node CLI in the login home with user exports and writes its records to the work order', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mg-login-codex-'));
+  roots.push(root);
+  const home = join(root, 'account'), order = join(root, 'order'), cli = join(root, 'codex.cjs');
+  await mkdir(home);
+  await writeFile(cli, `const fs = require('node:fs');
+const args = process.argv.slice(2), arg = key => args[args.indexOf(key) + 1];
+const prompt = fs.readFileSync(0,'utf8');
+fs.writeFileSync(arg('--output-last-message'), JSON.stringify({
+  cwd:process.cwd(), cd:arg('--cd'), outputDir:arg('--add-dir'), custom:process.env.COMPANY_TOOL_PATH, codexHome:process.env.CODEX_HOME,
+  inheritsShellEnv:args.includes('shell_environment_policy.inherit="all"') && args.includes('shell_environment_policy.ignore_default_excludes=true'),
+  leaked:process.env.MG_SERVICE_TOKEN, marker:process.env.MG_NODE_LOGIN_ENV_OVERRIDES, prompt,
+}));`);
+  vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES', JSON.stringify({ HOME:home, USERPROFILE:home, CODEX_HOME:join(home,'.my-codex'), MG_SERVICE_TOKEN:null }));
+  vi.stubEnv('COMPANY_TOOL_PATH', 'user setting');
+  vi.stubEnv('MG_SERVICE_TOKEN', 'service setting');
+  const runner = new CodexCliRunner({command:process.execPath,commandArgs:[cli]});
+  const {lastMessage} = await runner.run({workspacePath:order,prompt:'Write a report.'});
+  expect(JSON.parse(lastMessage)).toEqual({cwd:home, cd:home, outputDir:order, custom:'user setting', codexHome:join(home,'.my-codex'), inheritsShellEnv:true, prompt:expect.stringContaining(order)});
+  expect(await readFile(join(order,'.mg-codex-last-message.txt'),'utf8')).toBe(lastMessage);
 });
 
 describe.runIf(process.platform === 'linux')('CodexCliRunner', () => {

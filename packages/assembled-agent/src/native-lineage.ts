@@ -3,7 +3,7 @@ import { inflateSync } from 'node:zlib';
 import type { NativeDeliverable, NativeFile } from './sdk.js';
 import { object } from './types.js';
 
-export type ProviderTurn={threadId:string;items:{ref:string;itemId:string}[]};
+export type ProviderTurn={threadId:string;items:{ref:string;itemId:string;sourcePathSha256?:string}[]};
 type Marker={value:string;evidence:NonNullable<NativeDeliverable['sourceEvidence']>};
 const invalidSource=()=>new Error('成品登记的底图来源与本轮提供方回执不符。');
 const digest=/^[a-f0-9]{64}$/;
@@ -84,7 +84,8 @@ export async function recordedImageSource(input:{file:NativeFile;bytes:Buffer;fi
       if(value===f.sha256||value===f.ref)return true;
       const item=turn?.items.find(i=>i.ref===f.ref);
       if(!turn||!item)return false;
-      if(value.startsWith('/'))return value==='/private/generated_images/'+turn.threadId+'/'+item.itemId+'.png';
+      if(item.sourcePathSha256 && hash(value)===item.sourcePathSha256)return true;
+      if(value.startsWith('/'))return !item.sourcePathSha256 && value==='/private/generated_images/'+turn.threadId+'/'+item.itemId+'.png';
       // Compare the entire issued item token. A source credit may append a plain processing note after a semicolon.
       const credit=/^[^/\\;\x00-\x1f]{1,120}\s+\/\s+([^/\\;\s]+)(?:;\s*[\p{L}\s,，·]{1,160})?$/u.exec(value);
       const token=credit?.[1]??value;

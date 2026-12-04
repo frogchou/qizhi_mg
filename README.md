@@ -106,7 +106,7 @@ flowchart TB
 
 3. 参考 [中台环境模板](infra/env/control-plane.env.example) 和 [节点服务环境模板](infra/env/node-manager.env.example) 配置两个独立的服务环境文件，将真实值放在仓库外，权限设为 `0600`。中台配置数据库连接、管理员令牌的 SHA-256、节点服务地址及内部令牌、RAGFlow 地址和密钥；节点服务配置同一内部令牌的 SHA-256。管理员登录时输入原始令牌。按知识库范围配置 `RAGFLOW_DATASET_IDS`。
 
-4. 核对 [systemd 模板](infra/systemd/) 的 `WorkingDirectory`、Node 路径和 `EnvironmentFile`，按实际安装路径调整后安装服务。模板按单管理员、root 运行原型编写，部署在受信任的服务器上。先启动 `mg-node-manager`，再启动 `mg-control-plane`。
+4. 核对 [systemd 模板](infra/systemd/) 的 `WorkingDirectory`、Node 路径和 `EnvironmentFile`。模板使用 `middleground` 账号运行控制面、工单和版本自检；节点管理服务以 root 向 systemd 提交单元。按[节点管理器的部署说明](apps/node-manager/README.md)准备账号、数据目录与 Codex 登录后，先启动 `mg-node-manager`，再启动 `mg-control-plane`。
 
 5. 按模板端口打开 `http://<服务器>:3010/console/`。在控制台批准需要的智能体版本，首次自检通过后即可调度。用“你能帮我做什么？”检查已就绪能力，再提交具体需求。
 

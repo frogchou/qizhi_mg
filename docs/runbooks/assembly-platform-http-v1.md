@@ -10,7 +10,11 @@
 
 MCP 目录可选的 `resultContract` 描述 SDK 的 `job.reply.value`（中台回执的 `result`）。`encoding: "json-text"` 表示沿 `path` 取出文本后按 JSON 解码，再依 `schema` 校验。已验证的内置篇幅统计适配器路径为 `["content",0,"text"]`，返回三个非负整数 `words`、`nonWhitespaceCharacters`、`paragraphs`。标准 MCP `outputSchema` 描述工具声明的结构化结果。本附加说明沿用现有绑定、回执和摘要。
 
-在专用测试实例设置 `MG_ASSEMBLY_PLATFORM_ROLE=test`，在正式实例设置 `production`。两个实例各设置自己的 `MG_ASSEMBLY_PLATFORM_TOKEN_SHA256`（相应服务 Key 的 SHA-256 十六进制值），并配置相同的 `MG_ASSEMBLY_PLATFORM_PROMOTION_KEY`（至少 32 个 UTF-8 字节的随机值）。装配服务持有测试及正式接口各自的原始 Key，签名密钥仅在两个中台实例保管。每个实例独立配置数据库、目录、资源和节点。中台需要 Python 3.9+，可通过 `MG_ASSEMBLY_PYTHON` 指定解压解释器。节点按既有部署约定安装 Codex、Docker 及 `MG_ASSEMBLY_IMAGE` 对应镜像。
+单实例部署使用一个控制面、节点、数据库和资源目录。控制面设置 `MG_ASSEMBLY_PLATFORM_ROLE=unified` 和 `MG_ASSEMBLY_PLATFORM_TOKEN_SHA256`（装配集成 Key 的 SHA-256 十六进制摘要）。装配服务的 `STUDIO_MIDDLE_URL` 指向该中台，`STUDIO_MIDDLE_KEY` 填对应的原始 Key。工厂管理员凭据和桌面装配凭据各自配置。控制面私有的 `MG_ASSEMBLY_PLATFORM_PROMOTION_KEY` 使用至少 32 个 UTF-8 字节的随机值，供工单认可回执的签名及核验使用。
+
+统一实例同时提供下表中测试和生产角色的接口。`GET /contract` 保留 v1 的 `role:"production"`，并返回 `supportedRoles:["test","production"]`。同一封包可以先试跑、先送审或同时提交，两条路径共同引用同一个封存候选。正式登记后进入待审核状态。
+
+对于分开部署的既有实例，继续使用 `MG_ASSEMBLY_PLATFORM_ROLE=test` 或 `production`、各自的装配集成 Key 和相同的回执签名密钥。中台需要 Python 3.9+，可通过 `MG_ASSEMBLY_PYTHON` 指定解压解释器。节点需要 Codex、Docker 及 `MG_ASSEMBLY_IMAGE` 对应镜像。
 
 所有下列接口前缀为 `/v1/assembly-platform`，请求使用 `Authorization: Bearer <该实例的装配服务 Key>`。工厂审核、下线、删除继续使用原管理员接口。外部连接应通过 HTTPS 或受信任的服务网络。
 

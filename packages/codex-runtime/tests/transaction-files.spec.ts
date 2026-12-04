@@ -22,7 +22,7 @@ it('publishes a verified file only to the active read-only inputs tree, with ide
       const memory=transactionFileTools(input,work).find(t=>t.name==='list_transaction_memory')!;
       await memory.invoke({cursor:args.fileId},'memory');expect(library.memory).toHaveBeenCalledWith(args.fileId);
       const [first,second]=await Promise.all([read.invoke(args,'first'),read.invoke(args,'second')]);
-      expect(first).toEqual({path:'/work/inputs/transaction-library/'+file.path,sha256:file.sha256,sizeBytes:bytes.length});
+      expect(first).toEqual({path:join(work,'inputs/transaction-library',file.path),sha256:file.sha256,sizeBytes:bytes.length});
       expect(second).toEqual(first);expect(library.read).toHaveBeenCalledTimes(1);
       expect(await readFile(join(work,'inputs/transaction-library',file.path))).toEqual(bytes);
       vi.mocked(library.read).mockResolvedValueOnce({...file,path:'../unrelated'});

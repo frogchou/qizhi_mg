@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { samePath, sha256 } from './native-image-store.js';
 import { artifactPath } from './native-task-store.js';
 import { TaskFault, type NativeTaskInput, type NativeTaskTool } from './native-task-types.js';
@@ -17,15 +17,15 @@ async function publishInput(work:string,path:string,bytes:Buffer){
     }
     if(!(await lstat(dir)).isDirectory()||!samePath(dir,await realpath(dir)))throw new TaskFault('事务输入目录无效或经过链接。');
   }
-  // Stage outside both mounts. The read-only worker sees a complete file at its final name, or no file.
-  const temporary=join(dirname(work),'.transaction-input-'+randomUUID());
+  // Publish the completed bytes at their final path without replacing another input.
+  const temporary=join(work,'.transaction-input-'+randomUUID());
   try{
     await writeFile(temporary,bytes,{flag:'wx',mode:0o600});
     await link(temporary,join(work,'inputs','transaction-library',path));
   }finally{await rm(temporary,{force:true});}
 }
 
-/** Only this host process adds files to the worker's existing read-only /work/inputs mount. */
+/** Return the host path of the materialized transaction file to the running Codex session. */
 export function transactionFileTools(input:NativeTaskInput,work:string):NativeTaskTool[] {
   const library=input.transactionFiles;if(!library)return [];
   const granted=new Map<string,{path:string;sha256:string;sizeBytes:number}>(),locations=new Map<string,string>();
@@ -44,7 +44,7 @@ export function transactionFileTools(input:NativeTaskInput,work:string):NativeTa
     if(count>=32||file.bytes.length>24*1024*1024||bytesUsed+file.bytes.length>48*1024*1024)throw new TaskFault('事务资料超出本轮输入上限，每轮最多 32 个文件、单个 24 MiB、合计 48 MiB。');
     const relative='inputs/transaction-library/'+path;
     await publishInput(work,path,file.bytes);
-    const receipt={path:'/work/'+relative,sha256:file.sha256,sizeBytes:file.bytes.length};
+    const receipt={path:join(work,relative),sha256:file.sha256,sizeBytes:file.bytes.length};
     granted.set(id,receipt);locations.set(key,id);count++;bytesUsed+=file.bytes.length;
     return receipt;
   }

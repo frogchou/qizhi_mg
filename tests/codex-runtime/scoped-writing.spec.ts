@@ -26,7 +26,7 @@ describe('reviewed writing resources',()=>{
     const cli=join(root,'fake-codex.cjs');
     await writeFile(cli,[
       "const fs=require('node:fs');const args=process.argv.slice(2);",
-      "if(args[0]==='mcp'){console.log(JSON.stringify([{name:'global_crm',transport:{type:'stdio',env:{TOKEN:'global-secret'}}},{name:'global_web',transport:{type:'streamable_http',url:'https://example.invalid'}}]));}",
+      "if(args[0]==='mcp'){console.log(JSON.stringify([{name:'global.crm',transport:{type:'stdio',env:{TOKEN:'global-secret'}}},{name:'global_web',transport:{type:'streamable_http',url:'https://example.invalid'}}]));}",
       "else{const prompt=fs.readFileSync(0,'utf8');fs.writeFileSync(args[args.indexOf('--output-last-message')+1],JSON.stringify({args,prompt,inherited:process.env.MG_TEST_SECRET||''}));}",
     ].join('\n'));
     await mkdir(join(root,'skills/editorial'),{recursive:true});
@@ -40,12 +40,18 @@ describe('reviewed writing resources',()=>{
     expect(result.prompt).toContain('编审准则甲');
     expect(JSON.stringify(result)).not.toMatch(/绝密准则乙|private-environment|global-secret/);
     expect(result.args).toEqual(expect.arrayContaining(['--ignore-user-config','--ignore-rules','--ephemeral','read-only','shell_tool','features.plugins=false','skills.include_instructions=false']));
-    expect(result.args).toContainEqual(expect.stringMatching(/^mcp_servers\.global_crm=\{enabled=false,command=/));
-    expect(result.args).toContainEqual(expect.stringMatching(/^mcp_servers\.global_web=\{enabled=false,url=/));
+    expect(result.args).toContainEqual(expect.stringContaining('"global.crm"={enabled=false,command='));
+    expect(result.args).toContainEqual(expect.stringContaining('"global_web"={enabled=false,url='));
     expect(result.args).toContainEqual(expect.stringMatching(/required=true,enabled_tools=\["t0_writing_measure_text"\]/));
     const noSelection=JSON.parse((await runner.run({workspacePath:root,prompt:'空配置',resources:{packageRoot:root}})).lastMessage);
     expect(noSelection.prompt).toBe('空配置');
     expect(noSelection.args.join(' ')).not.toContain('writing-mcp.ts');
+    vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES', JSON.stringify({MG_TEST_SECRET:null,HOME:root,USERPROFILE:root}));
+    const workerRun=JSON.parse((await runner.run({workspacePath:root,prompt:'使用账号设置',resources})).lastMessage);
+    expect(workerRun.args).not.toContain('--ignore-user-config');
+    expect(workerRun.args).not.toContain('--ignore-rules');
+    expect(workerRun.inherited).toBe('');
+    expect(workerRun.prompt).toContain('编审准则甲');
     await expect(runner.run({workspacePath:root,prompt:'x',resources:{packageRoot:root,skills:['../../outside']}})).rejects.toThrow('标识');
     await expect(runner.run({workspacePath:root,prompt:'x',resources:{...resources,locks:{skills:{editorial:digest('其他版本')},mcpTools:{}}}})).rejects.toThrow('偏离');
   });

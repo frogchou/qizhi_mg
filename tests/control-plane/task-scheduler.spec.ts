@@ -10,6 +10,7 @@ import { TaskSessionService } from '../../apps/control-plane/src/tasks/task-sess
 import { TaskInteractionService } from '../../apps/control-plane/src/tasks/task-interaction.service';
 import { TaskWorkspaceService } from '../../apps/control-plane/src/tasks/task-workspace.service';
 import { requiredTestDatabaseUrl } from './test-database';
+import type { CodexRunner } from '../../packages/codex-runtime/src/index';
 
 const dataSource = createControlPlaneDataSource(requiredTestDatabaseUrl());
 const roots: string[] = [];
@@ -35,9 +36,14 @@ async function environment(plan: unknown = compiledPlan()) {
   const activities = { append: vi.fn().mockResolvedValue(undefined) };
   const sessions = new TaskSessionService(workspaces);
   const interactions = new TaskInteractionService(dataSource, workspaces, sessions, activities as any);
+  const evaluator: CodexRunner = {
+    run: async input => ({ lastMessage: JSON.stringify({ items: input.outputSchemaPath?.includes('criteria')
+      ? [{ basis:'制作438c项目介绍PPT', priority:'required', artifactKind:'file' }]
+      : [{ id:'R1', status:'uncertain', reason:'质量节点要求人工复核。', evidenceIds:[] }] }) }),
+  };
   const scheduler = new (TaskSchedulerService as any)(dataSource, workspaces, sessions, launcher, {
     workspaceRoot: root, callbackBaseUrl: 'http://127.0.0.1:3010', runtimeRoot: join(root, 'runtime'), leaseSeconds: 120,
-  }, activities, interactions);
+  }, activities, interactions, evaluator);
   return { task, workspaces, launcher, scheduler, activities, interactions };
 }
 

@@ -16,3 +16,7 @@ export interface ProcessSupervisor {
 export interface SelfCheckSupervisor {
   selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void>;
 }
+
+export interface NativeProbeSupervisor {
+  probeNative(kind: 'runtime' | 'image'): Promise<{ available: boolean; reason?: string }>;
+}

@@ -431,7 +431,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
         await record({number:attempt,state:'writing',correction,issues:[...issues],offline});
         const fixedDirections=fixedSource?'本次显式采用操作者已导入的完整业务实现。以下源码按摘要冻结并逐字封存。阅读其行为，按本次确认的业务规范生成输入输出字段、必需用例及获准的原生交接说明。回复只填写所给 schema 字段。须检验该实现能否满足每一项明确要求，同样执行实际制品验证。\n'+fixedSource:'';
         const scriptDirections='inputBindings 仅供本次生成核对必需输入。对工作流程、nativeInstructions 和脚本实际依赖的输入列出 input、owner、source、resource，与中台来源目录及已选资源核对；没有这类输入时填 []。scripts 是本版随包提供的真实脚本文件列表，每项填写 scripts/ 下的相对 path 和完整 UTF-8 content。根据当前委托和 bundledScriptPaths 提交实际文件，勿只在交接说明内嵌代码。脚本输入必须与中台实际工具定义一致。无脚本时填 []。'+
-          (native?'原生会话在 /work/inputs/package/<path> 只读挂载文件。通过 middleground.run_package_script 以声明的相对路径调用，并按实际回执报告执行结果。':'本包关闭了原生会话，可随包交付源文件。工单程序不得声称运行了这些文件。');
+          (native?'随包文件位于本轮材料目录的 inputs/package/<path>。通过 middleground.run_package_script 以声明的相对路径调用，并按实际回执报告执行结果。':'本包关闭了原生会话，可随包交付源文件。工单程序不得声称运行了这些文件。');
         if(!locked)body=await model([prompt,scriptDirections,input.previous?.scripts?.length?'前版封存脚本：'+JSON.stringify(input.previous.scripts):'',correction,fixedDirections].filter(Boolean).join('\n'),fixedSource?fixedProposal:editBase?editProposal:proposal);
       }
       phase='代码与字段格式检查';

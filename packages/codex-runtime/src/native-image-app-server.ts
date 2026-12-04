@@ -1,10 +1,9 @@
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
-import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
-import { codexCommand, codexEnvironment } from './index.js';
+import { codexCommand, disabledMcpServers } from './index.js';
 import { ImageFault, nativeImageByteLimit, samePath } from './native-image-store.js';
 
 type Wire = Record<string,unknown>;
@@ -37,13 +36,8 @@ async function launchArguments(command:string,prefix:string[],cwd:string,env:Nod
     const result=await exec(command,[...prefix,...config,'mcp','list','--json'],{cwd,env,signal,windowsHide:true,timeout:10_000,maxBuffer:2*1024*1024});
     servers=JSON.parse(result.stdout);
   } catch { checkCancellation(signal); throw new ImageFault('无法读取 Codex 的 MCP 配置，请检查本机 CLI 版本。'); }
-  if(!Array.isArray(servers) || servers.length>512) throw new ImageFault('无法核对 Codex 的 MCP 范围。');
-  for(const server of servers) {
-    const name=record(server).name;
-    if(typeof name!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(name)) throw new ImageFault('无法核对 Codex 的 MCP 范围。');
-    config.push('-c','mcp_servers.'+name+'.enabled=false');
-  }
-  return [...prefix,...config,'app-server'];
+  try { return [...prefix,...config,...disabledMcpServers(servers).args,'app-server']; }
+  catch { throw new ImageFault('无法核对 Codex 的 MCP 范围。'); }
 }
 
 /** One local stdio connection. No protocol bodies or stderr are logged or forwarded. */
@@ -60,16 +54,15 @@ export class NativeImageAppServer {
   private pending?: {id:number;method:string;resolve:(reply:Wire)=>void;reject:(error:Error)=>void};
   private readonly abort = () => this.fail(new ImageFault('原生图片任务已取消。'));
 
-  public static async open(cwd:string,signal?:AbortSignal) {
+  public static async open(cwd:string,env:NodeJS.ProcessEnv,signal?:AbortSignal) {
     checkCancellation(signal);
-    const {command,args:prefix}=codexCommand();
-    const env=codexEnvironment();
+    const {command,args:prefix}=codexCommand(env);
     const args=await launchArguments(command,prefix,cwd,env,signal);
     checkCancellation(signal);
     const child=spawn(command,args,{cwd,env,stdio:['pipe','pipe','ignore'],windowsHide:true,detached:process.platform!=='win32'});
-    return new NativeImageAppServer(child,signal);
+    return new NativeImageAppServer(child,resolve(cwd,env.CODEX_HOME || '.codex'),signal);
   }
-  private constructor(private readonly child:ChildProcessByStdio<Writable,Readable,null>,private readonly signal?:AbortSignal) {
+  private constructor(private readonly child:ChildProcessByStdio<Writable,Readable,null>,private readonly codexHome:string,private readonly signal?:AbortSignal) {
     void this.failure.catch(()=>undefined);
     const disconnected=()=>this.fail(new ImageFault('Codex 图片会话在完成前断开。'));
     this.closed=new Promise(done=>child.once('close',()=>{disconnected();done();}));
@@ -143,7 +136,7 @@ export class NativeImageAppServer {
   public async discover(cwd:string) {
     const init=await this.call('initialize',{clientInfo:{name:'middleground_native_image',title:'原生图片任务',version:'1.0'}});
     this.send({method:'initialized'});
-    const expectedHome=await realpath(resolve(process.env.CODEX_HOME || join(homedir(),'.codex')));
+    const expectedHome=await realpath(this.codexHome);
     if(typeof init.codexHome!=='string' || !isAbsolute(init.codexHome) || !samePath(await realpath(init.codexHome),expectedHome)) {
       throw new ImageFault('无法核对 Codex 原生图片存储目录。');
     }

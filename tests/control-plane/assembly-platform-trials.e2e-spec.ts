@@ -9,7 +9,7 @@ import { AppModule } from '../../apps/control-plane/src/app.module.js';
 import { AssemblyOperations } from '../../apps/control-plane/src/assembly/operations.js';
 import { AssemblyResourcesService } from '../../apps/control-plane/src/assembly/resources.service.js';
 import { runEnvelope } from '../../packages/assembled-agent/src/execution.js';
-import { readSnapshot } from '../../packages/assembled-agent/src/package.js';
+import { readSnapshot, verifyCandidate } from '../../packages/assembled-agent/src/package.js';
 import { normalizeDraft } from '../../apps/control-plane/src/assembly/rules.js';
 import { verifyTrialReceipt } from '../../apps/control-plane/src/assembly-platform/receipt.js';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
@@ -80,6 +80,14 @@ it('绑定一个外部封包，重试复用同一工单，复核当前交付后�
   expect(verifyTrialReceipt({...result.receipt,other:true},request)).toBe(false);
   expect((await detail()).json().receipt).toEqual(result.receipt);
   expect((await db.query('SELECT count(*)::int AS n FROM assembly_platform_trial_requests'))[0].n).toBe(1);
+  vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','unified');
+  try {
+    const {agentId,version,packageDigest,archiveBase64}=request;
+    const promoted=await app.inject({method:'POST',url:'/v1/assembly-platform/releases',headers,
+      payload:{agentId,version,packageDigest,archiveBase64,receipt:result.receipt}});
+    expect(promoted.statusCode,promoted.body).toBe(201);
+    expect(promoted.json()).toMatchObject({packageDigest,status:'pending_review'});
+  } finally {vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','test');}
 },30_000);
 
 it('试跑令牌不能访问其他工单，生产角色不能提交测试',async()=>{
@@ -93,6 +101,34 @@ it('试跑令牌不能访问其他工单，生产角色不能提交测试',async
   try {expect((await post('',request)).statusCode).toBe(403);}
   finally {vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','test');}
 });
+
+it.each(['trial-first','submission-first','concurrent'])('unified factory shares one candidate for %s trial and release requests',async order=>{
+  vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','unified');
+  try {
+    const api='/v1/assembly-platform', agentId='single-factory-'+order;
+    const contract=await app.inject({method:'GET',url:api+'/contract',headers});
+    expect(contract.statusCode,contract.body).toBe(200);
+    expect(contract.json()).toMatchObject({role:'production',supportedRoles:['test','production']});
+    const source='export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}';
+    const dir=join(root,agentId);
+    const {packageDigest}=await seal(dir,{...config,agentId},{skills:[],mcpTools:[]},{source,inputFields:[],resultFields:[],cases:[]},compile(source));
+    const pkg={agentId,version:config.version,packageDigest,archiveBase64:await archiveDirectory(dir)};
+    const trial=()=>post('',{...pkg,goal:'回显测试',requestId:randomUUID()});
+    const submit=()=>app.inject({method:'POST',url:api+'/releases',headers,payload:{...pkg,submission:{mode:'manual_review',testState:'not_run'}}});
+    const [first,second]=order==='concurrent'?await Promise.all([trial(),submit()]):
+      order==='trial-first'?[await trial(),await submit()]:[await submit(),await trial()];
+    for(const response of [first,second]) expect(response.statusCode,response.body).toBe(201);
+    const rows=await db.query(`SELECT c.id FROM assembly_drafts d JOIN assembly_candidates c ON c.draft_id=d.id
+      JOIN assembly_runs run ON run.candidate_id=c.id JOIN assembly_releases r ON r.candidate_id=c.id
+      WHERE d.external_package_digest=$1`,[packageDigest]);
+    expect(rows).toHaveLength(1);
+    await verifyCandidate(join(root,'assembly','candidates',rows[0].id),packageDigest);
+    await verifyCandidate(join(root,'installed','mg-assembled-external-'+packageDigest),packageDigest);
+    const release=await app.inject({method:'GET',url:api+'/releases/'+agentId+'/'+config.version,headers});
+    expect(release.json()).toMatchObject({packageDigest,status:'pending_review'});
+    expect((await app.inject({method:'POST',url:'/v1/agents/'+agentId+'/versions/'+config.version+'/approve',headers})).statusCode).toBe(401);
+  } finally {vi.stubEnv('MG_ASSEMBLY_PLATFORM_ROLE','test');}
+},30_000);
 
 it('lists metadata, accepts a references-only archive, and resolves the real Skill and MCP under the matching lease',async()=>{
   const catalog='/v1/assembly-platform/resources/';

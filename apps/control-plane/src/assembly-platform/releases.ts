@@ -14,6 +14,7 @@ import { registerPending } from '../registry/pending-version.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import { extractCandidateArchive } from './archive.js';
+import { insertExternalCandidate, lockedExternalCandidate } from './external-candidate.js';
 import { checkPlatformPackageResources } from './package-resources.js';
 import { releaseEvidence } from './release-submission.js';
 
@@ -92,14 +93,11 @@ export class PlatformReleases {
         }
         await checkAssemblyTarget(manager,ref,null,true);
         if(!compatibleEnvironment(bundle.buildEnvironment)) throw new ConflictException('生产实例与测试包的运行环境不兼容。');
+        const candidate=await lockedExternalCandidate(manager,digest);
         for(const skill of bundle.resources.skills) await lockedRow(manager,'skill',skill,true);
         for(const tool of bundle.resources.mcpTools) await lockedRow(manager,'mcp',tool,true);
         await installVerifiedDirectory(stage,target,digest);
-        const draftId=randomUUID(), candidateId=randomUUID();
-        await manager.query('INSERT INTO assembly_drafts(id,description,config,external_package_digest) VALUES($1,$2,$3,$4)',
-          [draftId,bundle.config.description,bundle.config,digest]);
-        await manager.query(`INSERT INTO assembly_candidates(id,draft_id,revision,config,package_path,package_digest,resource_lock,build_environment)
-          VALUES($1,$2,1,$3,$4,$5,$6,$7)`,[candidateId,draftId,bundle.config,target,digest,bundle.resources,bundle.buildEnvironment]);
+        const {candidateId}=candidate??await insertExternalCandidate(manager,randomUUID(),digest,target,bundle);
         await manager.query(`INSERT INTO assembly_releases(agent_id,version,candidate_id,package_digest,package_path,state,request_key,external_trial_receipt,external_manual_submission)
           VALUES($1,$2,$3,$4,$5,'registered',$4,$6,$7)`,[ref.agentId,ref.version,candidateId,digest,target,evidence.receipt,evidence.manual]);
         const snapshot={...bundle.manifest,packagePath:target,packageDigest:digest,inputSchema,resultSchema};

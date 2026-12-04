@@ -54,7 +54,7 @@ export function workOrderContractForAssembly(nativeEnabled?:boolean, nativeAvail
     '中台内置输入来源与归属（只说明执行能力，不增加业务验收项）',
     ...(nativeEnabled===false?[]:['原生 Codex 会话的目录约定：'+nativeDirectoryGuide]),
     ...Object.entries(inputs).map(([id,entry])=>id+' ['+entry.owner+'] '+entry.description),
-    '事务工作文件承载仍在修改的文档、源码、数据和本事务需要长期复用的文件。原生会话及随包脚本使用本单 workFiles.path（'+transactionWorkPath+'）。会话正常完成时提交变更；并发版本冲突会返回失败，需要读取新版本再处理。',
+    '事务工作文件承载仍在修改的文档、源码、数据和本事务需要长期复用的文件。原生会话及随包脚本使用材料目录下的 '+transactionWorkPath+'。会话正常完成时提交变更，并发版本冲突会返回失败，需要读取新版本再处理。',
     '业务 SDK 收到 workFiles 授权时返回 list_work_files 或 read_work_file(path)，从回执取得 revision；write_work_file(path,baseRevision,content,encoding?) 用最近读取的版本创建或更新文件，content=null 表示删除。工作文件可在同一事务后续工单及同一测试事务内复用；独立试跑只用本单工作区。',
     '包的业务逻辑可由其程序、随包脚本、运行时及已授权资源完成。确定某业务步骤依赖中台专用接口之前，先核对用户是否明确指定该接口，以及通用工具能否完成该步骤。保留实际授权、身份验证、文件用途和运行范围。',
     '业务步骤需要授权或核验材料时，说明实际依据，先核对本单已绑定的材料及其适用范围。只有确实缺少且须由用户补充的材料才向用户索取。',

@@ -13,7 +13,7 @@ import type { CodexRunner } from '../../../../packages/codex-runtime/src/index.j
 import { FactoryDatasets } from '../factory/factory-resources.js';
 import type { TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
-import type { RegistryService } from '../registry/registry.service.js';
+import type { NodeManagerClient, RegistryService } from '../registry/registry.service.js';
 import type { AssemblyResourcesService } from './resources.service.js';
 import { AssemblyOperations, enqueue, type Operation } from './operations.js';
 import { fixedConfirmationPreview } from './quote-publication.js';
@@ -47,11 +47,11 @@ export class AssemblyService {
   readonly root:string;
   readonly workspaces:DraftWorkspaces;
   constructor(private db:DataSource,private runtime:TaskRuntimeConfig,private resources:AssemblyResourcesService,private registry:RegistryService,
-    readonly trials:AssemblyTrials,private model?:CodexRunner) {
+    readonly trials:AssemblyTrials,node:Pick<NodeManagerClient,'probeNative'>,private model?:CodexRunner) {
     this.root=process.env.MG_ASSEMBLY_ROOT||join(dirname(runtime.workspaceRoot),'assembly');
     this.workspaces=new DraftWorkspaces(db,this.root);
     this.datasets=new FactoryDatasets(runtime);
-    this.native=new NativeSkillCatalog(join(this.root,'runtime-probes','codex'));
+    this.native=new NativeSkillCatalog(node);
     this.jobs=new AssemblyOperations(db,(...args)=>this.execute(...args));
   }
   start(){this.jobs.start();void this.recoverReleases().catch(e=>console.error('[assembly] release recovery',e.message));}

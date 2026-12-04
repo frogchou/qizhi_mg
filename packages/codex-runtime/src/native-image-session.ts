@@ -1,8 +1,9 @@
 import { AssemblyPlatformLimitError, ImageBudgetConfigurationError, nodeImageLimits } from './image-limits.js';
+import { codexEnvironment, codexUserHome } from './index.js';
 import { checkCancellation, NativeImageAppServer, record } from './native-image-app-server.js';
 import {
   claimTurn, ImageFault, invocationRoot, NativeImageSessionError, persistResult, previousResult, readNativePng, recordTurn,
-  safeId, samePath, sha256, verifyEmptyImageRoots, withImageWorkspace, type NativeImageResult,
+  safeId, samePath, sha256, prepareImageSources, type NativeImageResult,
 } from './native-image-store.js';
 
 export { nativeImageByteLimit, NativeImageSessionError } from './native-image-store.js';
@@ -17,19 +18,17 @@ function publicError(e:unknown,submitted:boolean) {
   const message=e instanceof ImageFault||e instanceof ImageBudgetConfigurationError ? e.message : '无法读取或保存本次原生图片任务。';
   return new NativeImageSessionError(message,!submitted);
 }
-async function withServer<T>(root:string,signal:AbortSignal|undefined,work:(server:NativeImageAppServer,cwd:string)=>Promise<T>) {
-  return withImageWorkspace(root,async cwd=>{
-    const server=await NativeImageAppServer.open(cwd,signal);
-    try { return await work(server,cwd); } finally { await server.close(); }
-  });
+async function withServer<T>(signal:AbortSignal|undefined,work:(server:NativeImageAppServer,cwd:string)=>Promise<T>) {
+  const env=codexEnvironment(), cwd=codexUserHome(env);
+  const server=await NativeImageAppServer.open(cwd,env,signal);
+  try { return await work(server,cwd); } finally { await server.close(); }
 }
 /** A local capability probe. It never starts a thread, a model turn or a generation. */
 export async function probeNativeImageSkill(input:ProbeInput):Promise<{available:boolean;reason?:string}> {
   try {
     checkCancellation(input.signal);
     nodeImageLimits();
-    const root=await invocationRoot(input.workspacePath);
-    await withServer(root,input.signal,(server,cwd)=>server.discover(cwd));
+    await withServer(input.signal,(server,cwd)=>server.discover(cwd));
     return {available:true};
   } catch(e) { return {available:false,reason:publicError(e,false).message}; }
 }
@@ -127,17 +126,18 @@ export async function runNativeImage(input:RunInput):Promise<NativeImageResult> 
       return cached;
     }
     nodeImageLimits();
-    return await withServer(root,input.signal,async (server,cwd)=>{
+    return await withServer(input.signal,async (server,cwd)=>{
       const skill=await server.discover(cwd);
       const thread=await server.call('thread/start',{
-        cwd,approvalPolicy:'never',sandbox:'read-only',ephemeral:true,developerInstructions:imageInstructions,
+        cwd,approvalPolicy:'never',sandbox:'read-only',ephemeral:true,
+        developerInstructions:imageInstructions+' 本次工单的图片交付目录为 '+root+'。',
         config:{'features.memories':false,skills:{include_instructions:true,config:[...skill.disabledSkills,{path:skill.path,enabled:true}]}},
       });
       const threadId=record(thread.thread).id;
       const sandbox=record(thread.sandbox);
       if(!safeId(threadId) || typeof thread.cwd!=='string' || !samePath(thread.cwd,cwd) || thread.approvalPolicy!=='never' ||
         sandbox.type!=='readOnly' || sandbox.networkAccess!==false) throw new ImageFault('Codex 未确认图片任务的工作目录和只读权限。');
-      await verifyEmptyImageRoots(cwd,skill.home,threadId);
+      const existing=await prepareImageSources(root,skill.home,threadId);
       checkCancellation(input.signal);
       const tracker=watchTurn(threadId,emit);
       server.observe=tracker.observe;
@@ -156,7 +156,7 @@ export async function runNativeImage(input:RunInput):Promise<NativeImageResult> 
       tracker.bind(turnId);
       const image=await server.waitFor(tracker.result);
       server.interruptTarget=undefined;
-      const png=await readNativePng(cwd,skill.home,threadId,image.path,startedAt);
+      const png=await readNativePng(root,skill.home,threadId,image.path,startedAt,{cwd,existing});
       const result={png,threadId,turnId,itemId:image.itemId};
       await persistResult(root,digest,result);
       checkCancellation(input.signal);
