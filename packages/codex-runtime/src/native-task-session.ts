@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { safeId, sha256 } from './native-image-store.js';
 import { TaskRpcTimeout, type ServerReply, type TaskRpc } from './native-task-rpc.js';
+import { quiesceManagedTask } from './native-managed-task.js';
 import { packageScriptTool, temporaryInputTool } from './native-package-scripts.js';
 import { transactionFileTools } from './native-transaction-files.js';
 import { checkoutTransactionWork, commitTransactionWork } from './transaction-work.js';
@@ -310,6 +311,7 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
       } finally {
         bound.reject(new TaskFault('原生任务已结束。'));
         await rpc.close(); // Quiesce the task process tree before reading ordinary outputs.
+        await quiesceManagedTask(work);
       }
       const {threadId,turnId,startedAt,text,images} = validated;
       const files = await collectOutputs(work,home,threadId,turnId,images,startedAt);

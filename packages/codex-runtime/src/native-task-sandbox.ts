@@ -5,11 +5,13 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { TaskRpc } from './native-task-rpc.js';
 import { checkSignal, TaskFault, wire } from './native-task-types.js';
 import { currentNodeNetworkPolicy, launchWithNodeNetwork } from './node-network.js';
+import { managedLauncher, managedTaskProcess } from './native-managed-task.js';
 
-export const taskCwd = '/work', taskHome = '/private', permissionProfile = 'middleground-task';
-// Protect enterprise resource grants and keep independent model threads inside the platform's delegation path.
-// Ordinary native tools, including the code-mode tool host, retain their provider defaults.
-export const disabledFeatures = ['apps','plugins','remote_plugin','hooks','skill_mcp_dependency_install','memories','multi_agent'];
+export const taskCwd = '/work', taskHome = '/private';
+const profile = require('./native-task-profile.cjs') as {
+  permissionProfile:string; disabledFeatures:string[]; taskConfig:(image:boolean,search:string,network:string,model?:string)=>string[];
+};
+export const {permissionProfile,disabledFeatures} = profile;
 
 export function nativeNetworkMode(): 'proxy' | 'direct' {
   const value=process.env.MG_NATIVE_NETWORK_MODE ?? 'proxy';
@@ -26,6 +28,13 @@ export function nativeWebSearch() {
   const mode = process.env.MG_NATIVE_WEB_SEARCH ?? 'live';
   if (!['cached','live','disabled'].includes(mode)) throw new TaskFault('节点 MG_NATIVE_WEB_SEARCH 需要选择 cached、live 或 disabled。');
   return mode;
+}
+export function nativeBubblewrap(vendor: string) {
+  const selection = process.env.MG_NATIVE_BWRAP ?? 'bundled';
+  if (selection === 'bundled') return join(vendor, 'codex-resources', 'bwrap');
+  // Ubuntu supplies an AppArmor profile for its packaged executable at this path.
+  if (selection === 'system') return '/usr/bin/bwrap';
+  throw new TaskFault('节点 MG_NATIVE_BWRAP 需要选择 bundled 或 system。');
 }
 async function installation() {
   if (process.platform !== 'linux') throw new TaskFault('原生任务需要支持 Linux 命名空间和 Codex 文件权限配置的节点。');
@@ -77,6 +86,12 @@ async function taskResolver(direct: boolean, namespace?: string) {
 }
 export async function launchTask(work: string, home: string, allowImage: boolean, search: string, networkMode: ReturnType<typeof nativeNetworkMode>, signal?: AbortSignal) {
   checkSignal(signal);
+  const model = process.env.MG_NATIVE_CODEX_MODEL;
+  if (model && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(model)) throw new TaskFault('节点设置的 Codex 模型名无效。');
+  if (managedLauncher()) {
+    if (networkMode !== 'proxy') throw new TaskFault('受管原生任务需要 proxy 网络。');
+    return new TaskRpc(managedTaskProcess(work,{allowImage,search,model}),signal);
+  }
   const policy = networkMode === 'direct' ? currentNodeNetworkPolicy() : undefined;
   const vendor = await installation();
   const resolverFile = await taskResolver(networkMode === 'direct', policy?.namespace);
@@ -96,33 +111,15 @@ export async function launchTask(work: string, home: string, allowImage: boolean
     '/usr/share/ca-certificates','/usr/share/mime','/usr/share/zoneinfo','/usr/share/locale','/usr/share/git-core']) args.push('--ro-bind-try',path,path);
   args.push('--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/home/task','--bind',home,taskHome,'--bind',work,taskCwd,
     '--ro-bind',join(work,'inputs'),taskCwd+'/inputs','--ro-bind',join(work,'.agents'),taskCwd+'/.agents','--chdir',taskCwd);
-  const fs = [ '":minimal"="read"', '"/work"="write"', '"/work/inputs"="read"', '"/work/.agents"="read"',
-    '"/private/skills/.system"="read"', '"/opt/codex"="read"', '"/usr/local/bin/node"="read"', '"/tmp"="write"' ];
   if (networkMode==='direct') {
     // OpenSSH looks up the task UID with getpwuid(). Bind only this disposable identity.
     const passwd=join(dirname(work),'passwd');
     await writeFile(passwd,'task:x:0:0:Task:/home/task:/bin/bash\n',{flag:'wx',mode:0o444});
     args.push('--ro-bind',passwd,'/etc/passwd');
-    fs.push('"/etc/passwd"="read"');
   }
-  if (allowImage) fs.push('"/private/generated_images"="read"');
-  else fs.push('"/private/skills/.system/imagegen"="deny"');
-  const config = ['default_permissions="'+permissionProfile+'"','permissions.'+permissionProfile+'.filesystem={'+fs.join(',')+'}',
-    'features.network_proxy='+String(networkMode==='proxy'),
-    'permissions.'+permissionProfile+'.network='+(networkMode==='proxy'
-      ? '{enabled=true,mode="full",domains={"*"="allow"},allow_local_binding=false,allow_upstream_proxy=false}' : '{enabled=true}'),
-    'approval_policy="never"','cli_auth_credentials_store="ephemeral"',
-    'web_search='+JSON.stringify(search),'project_doc_max_bytes=0','notify=[]','skills.include_instructions=true',
-    ...disabledFeatures.map(f => 'features.'+f+'=false')];
-  if (!allowImage) config.push('features.image_generation=false',
-    'skills.config=[{path="/private/skills/.system/imagegen/SKILL.md",enabled=false}]');
-  const model = process.env.MG_NATIVE_CODEX_MODEL;
-  if (model) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(model)) throw new TaskFault('节点设置的 Codex 模型名无效。');
-    config.push('model='+JSON.stringify(model));
-  }
+  const config = profile.taskConfig(allowImage,search,networkMode,model || undefined);
   checkSignal(signal);
-  const command=join(vendor,'codex-resources','bwrap');
+  const command=nativeBubblewrap(vendor);
   const argv=[...args,'/opt/codex/bin/codex',...flags(config),'app-server'];
   const options:SpawnOptionsWithStdioTuple<'pipe','pipe','ignore'>={cwd:work, env:{},stdio:['pipe','pipe','ignore'],detached:true};
   const child = policy ? launchWithNodeNetwork(command,argv,options,policy) : spawn(command,argv,options);

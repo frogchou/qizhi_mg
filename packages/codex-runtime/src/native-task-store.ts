@@ -9,6 +9,7 @@ import { invocationRoot, nativeImageByteLimit, readNativePng, safeId, samePath, 
 import { pngDimensions } from './png.js';
 import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
 import { NativeTaskError, object, TaskFault, wire, type NativeTaskFile, type NativeTaskInput, type NativeTaskResult } from './native-task-types.js';
+import { allocateManagedArea, managedLauncher } from './native-managed-task.js';
 
 const countLimit = 32, fileLimit = 24 * 1024 * 1024, totalLimit = 48 * 1024 * 1024;
 export const textLimit = 512 * 1024;
@@ -76,11 +77,12 @@ export function requestDigest(input: NativeTaskInput) {
 
 /** Work and private state are fresh siblings. The host's claim and completed bytes never enter either mount. */
 export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'>, run: (work: string, home: string) => Promise<T>) {
-  const stage = await mkdtemp(join(root, '.native-task-work-'));
+  const managed=managedLauncher() ? await allocateManagedArea() : undefined;
+  const stage=managed?.stage ?? await mkdtemp(join(root, '.native-task-work-'));
   try {
     const work = join(stage, 'work'), home = join(stage, 'private');
     await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs'), {recursive:true}),
-      mkdir(join(work,'.agents','skills'), {recursive:true}), mkdir(home)]);
+      mkdir(join(work,'.agents','skills'), {recursive:true}), mkdir(home,{recursive:true})]);
     for(const script of validatedPackageScripts(input.packageScripts??[])){
       const path=join(work,'inputs','package',artifactPath(script.path));
       await mkdir(dirname(path),{recursive:true});
@@ -114,7 +116,8 @@ export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'f
     await writeFile(join(home,'scope-sentinel'), randomUUID(), {flag:'wx',mode:0o600});
     return await run(work, home);
   } finally {
-    if (samePath(dirname(stage), root) && basename(stage).startsWith('.native-task-work-') && samePath(await realpath(stage), stage))
+    if (managed) await managed.close();
+    else if (samePath(dirname(stage), root) && basename(stage).startsWith('.native-task-work-') && samePath(await realpath(stage), stage))
       await rm(stage, {recursive:true,force:true,maxRetries:3});
   }
 }
