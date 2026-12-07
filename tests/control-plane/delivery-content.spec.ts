@@ -74,3 +74,10 @@ describe('交付正文', () => {
     expect(deliveryMaterial(nodes).deliveries[0].answer).toContain('第二份说明中台调度');
   });
 });
+
+it('shows only the active question files, including non-image files, without marking them final',()=>{
+  const base={task,plans:[plan],nodes:[],artifacts:[{...file,id:'preview'},{...file,id:'old'}]};
+  const question={title:'核对清单',prompt:'核对内容',state:'pending',previewArtifactIds:['preview','missing']};
+  expect(buildTaskDelivery({...base,interactions:[question]}).artifactIds).toEqual(['preview']);
+  expect(buildTaskDelivery({...base,interactions:[{...question,state:'answered'}]}).artifactIds).toEqual([]);
+});

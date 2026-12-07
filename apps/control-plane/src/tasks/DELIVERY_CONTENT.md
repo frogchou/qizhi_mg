@@ -17,8 +17,10 @@
 | answers[].title | 可阅读的成果标题 |
 | answers[].body | 未截断的完整正文 |
 | answers[].format | Markdown 或纯文本 |
-| artifactIds | 直接交付文件在 `artifacts` 列表中的 ID |
+| artifactIds | 直接交付文件和当前待确认文件在 `artifacts` 列表中的 ID |
 | supportingArtifactIds | 过程和质检附件的 ID |
+
+原生会话调用 `ask_user` 前，将需要用户查看的文件写到 `outputs/final/`。中台只将本轮该目录内的文件归档为待确认文件，排除过程文件和自动保存的底图。`needs_user_input` 的可选 `artifacts` 使用 `outputs/review-<轮次>/<文件名>` 和 SHA-256。归档记录与提问在同一事务提交。工单详情中待回答的 `interactions[].previewArtifactIds` 按提问所属节点和执行尝试匹配，与 `delivery.artifactIds` 共用归档。答复后不再将这批文件作为待确认文件展示，最终交付由完成结果独立声明。
 
 字段存在时前端必须采用它，包括空数组，不能又回退到旧计划中的结果。前端先展示正文，随后展示交付文件；辅助记录默认折叠。Markdown 不执行 HTML 或脚本，链接受安全协议限制。
 

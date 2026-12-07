@@ -120,8 +120,9 @@ lines.on('line', line => {
       ]}]});
     }
     case 'thread/start':
-      dynamic=p.dynamicTools;work=p.runtimeWorkspaceRoots.find(root=>root!==cwd);
-      return reply({thread:{id:threadId},cwd:p.cwd,sandbox:{type:'workspaceWrite'}});
+      dynamic=p.dynamicTools;work=p.cwd;
+      return reply({thread:{id:threadId},cwd:p.cwd,approvalPolicy:p.approvalPolicy,
+        sandbox:{type:p.sandbox==='danger-full-access'?'dangerFullAccess':'workspaceWrite'}});
     case 'turn/start':
       if (mode==='turn-timeout') return;
       if (mode==='lost') return process.exit(7);

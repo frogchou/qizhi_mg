@@ -209,8 +209,11 @@ it('checkpoints native clarification and capability requests and passes their ac
     if(++calls===1){
       const ask=tools.find(t=>t.name==='ask_user')!;
       expect(await ask.invoke({question:'认证被拒绝。请通过中台绑定本单可读的受控密码文件或等效凭据，并提供其授权路径或使用方式。无需在回复中粘贴密码。'},'ask-binding')).toMatchObject({status:'unavailable',message:expect.stringContaining('普通答复')});
-      expect(await ask.invoke({question:'哪家仓库？'},'ask-1')).toMatchObject({status:'waiting'});
-      return nativeResult('等待确认仓库');
+      expect(await ask.invoke({question:'哪家仓库？[核对清单](sandbox:/tmp/materials-ABC/outputs/final/清单.txt)'},'ask-1')).toMatchObject({status:'waiting'});
+      return {...nativeResult('等待确认仓库'),files:[
+        {name:'final/清单.txt',mediaType:'text/plain',bytes:Buffer.from('本轮可见')},
+        {name:'cache/private.txt',mediaType:'text/plain',bytes:Buffer.from('草稿')},
+      ]};
     }
     if(calls===2){
       expect(request.prompt).toContain('东库');
@@ -222,7 +225,9 @@ it('checkpoints native clarification and capability requests and passes their ac
     return {...nativeResult('库存17件'),turnId:'turn-c'};
   };
   const waiting=await runEnvelope({...opts,nativeTask});if(waiting.status!=='needs_user_input')throw new Error(JSON.stringify(waiting));
-  expect(waiting.interaction.prompt).toBe('哪家仓库？');
+  expect(waiting.interaction.prompt).toContain('交付成果');
+  expect(waiting.interaction.prompt).not.toContain('sandbox:');
+  expect(waiting).toMatchObject({artifacts:[{path:'outputs/review-1/清单.txt',sha256:hash('本轮可见')}]});
   const replay=await runEnvelope({...opts,nativeTask});
   expect(replay).toMatchObject({status:'needs_user_input',checkpoint:waiting.checkpoint});expect(calls).toBe(1);
   const answered={...opts.envelope,instanceId:'lease-two',resume:{checkpoint:waiting.checkpoint,fromInteractionId:'reply-1',

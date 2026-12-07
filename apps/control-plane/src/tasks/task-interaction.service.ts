@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import type { DataSource } from 'typeorm';
+import type { DataSource, EntityManager } from 'typeorm';
 
 import type { InteractionCheckpoint, InteractionRequest, TaskResume } from '../../../../packages/agent-protocol/src/index.js';
 import type { TaskActivityInput } from '../observability/task-activity.service.js';
@@ -16,6 +16,7 @@ export type TaskInteraction = {
   id: string;
   taskId: string;
   taskPlanId?: string;
+  requestedByAttemptId?: string;
   taskNodeId?: string;
   planNodeKey: string;
   source: Source;
@@ -51,7 +52,7 @@ export class TaskInteractionService {
     return this.request({ ...input, source: 'control_plane' });
   }
 
-  public async requestAgentInteraction(input: { taskId: string; taskPlanId?: string; taskNodeId: string; planNodeKey: string; request: InteractionRequest; checkpoint: InteractionCheckpoint; requestedByAttemptId: string; resumeRound?: number }): Promise<TaskInteraction> {
+  public async requestAgentInteraction(input: { taskId: string; taskPlanId?: string; taskNodeId: string; planNodeKey: string; request: InteractionRequest; checkpoint: InteractionCheckpoint; requestedByAttemptId: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
     return this.request({ ...input, source: 'agent' });
   }
 
@@ -169,7 +170,7 @@ export class TaskInteractionService {
     };
   }
 
-  private async request(input: { taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; source: Source; checkpoint?: InteractionCheckpoint; requestedByAttemptId?: string; resumeRound?: number }): Promise<TaskInteraction> {
+  private async request(input: { taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; source: Source; checkpoint?: InteractionCheckpoint; requestedByAttemptId?: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
     const existing = await this.dataSource.query<Row[]>(`SELECT * FROM task_interactions WHERE task_id=$1 AND plan_node_key=$2 AND resume_round=$3 AND state='pending'`, [input.taskId, input.planNodeKey, input.resumeRound ?? 0]);
     if (existing[0]) return mapInteraction(existing[0]);
     const id = randomUUID();
@@ -177,6 +178,7 @@ export class TaskInteractionService {
     const rows = await this.dataSource.transaction(async (manager) => {
       const result = rowsOf(await manager.query(`INSERT INTO task_interactions (id, task_id, task_plan_id, task_node_id, plan_node_key, source, kind, title, prompt, response_schema, response_target, state, checkpoint, requested_by_attempt_id, resume_round) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,'pending',$12::jsonb,$13,$14) ON CONFLICT DO NOTHING RETURNING *`, [id, input.taskId, input.taskPlanId ?? null, input.taskNodeId ?? null, input.planNodeKey, input.source, input.request.kind, input.request.title, input.request.prompt, JSON.stringify(input.request.responseSchema), input.request.responseTarget, JSON.stringify(input.checkpoint ?? null), input.requestedByAttemptId ?? null, input.resumeRound ?? 0]));
       if (result[0]) {
+        await input.beforePublish?.(manager);
         await manager.query(`INSERT INTO task_interaction_messages (interaction_id, sequence, role, content, structured_content) VALUES ($1,1,$2,$3,$4::jsonb)`, [id, input.source === 'agent' ? 'agent' : 'control_plane', input.request.prompt, JSON.stringify({ title: input.request.title, kind: input.request.kind })]);
         return result;
       }
@@ -211,7 +213,7 @@ export class TaskInteractionService {
 
 function mapInteraction(row: Row): TaskInteraction {
   return {
-    id: text(row.id), taskId: text(row.task_id), taskPlanId: optionalText(row.task_plan_id), taskNodeId: optionalText(row.task_node_id), planNodeKey: text(row.plan_node_key), source: text(row.source) as Source, kind: text(row.kind) as InteractionRequest['kind'], title: text(row.title), prompt: text(row.prompt), responseSchema: object(row.response_schema) as InteractionRequest['responseSchema'], responseTarget: text(row.response_target), state: text(row.state) as InteractionState, checkpoint: row.checkpoint ? object(row.checkpoint) as InteractionCheckpoint : undefined, answer: row.answer ? object(row.answer) : undefined, answerMessage: optionalText(row.answer_message), idempotencyKey: optionalText(row.idempotency_key), resumeRound: Number(row.resume_round ?? 0), requestedAt: iso(row.requested_at), answeredAt: row.answered_at ? iso(row.answered_at) : undefined, resumedAt: row.resumed_at ? iso(row.resumed_at) : undefined,
+    id: text(row.id), requestedByAttemptId: optionalText(row.requested_by_attempt_id), taskId: text(row.task_id), taskPlanId: optionalText(row.task_plan_id), taskNodeId: optionalText(row.task_node_id), planNodeKey: text(row.plan_node_key), source: text(row.source) as Source, kind: text(row.kind) as InteractionRequest['kind'], title: text(row.title), prompt: text(row.prompt), responseSchema: object(row.response_schema) as InteractionRequest['responseSchema'], responseTarget: text(row.response_target), state: text(row.state) as InteractionState, checkpoint: row.checkpoint ? object(row.checkpoint) as InteractionCheckpoint : undefined, answer: row.answer ? object(row.answer) : undefined, answerMessage: optionalText(row.answer_message), idempotencyKey: optionalText(row.idempotency_key), resumeRound: Number(row.resume_round ?? 0), requestedAt: iso(row.requested_at), answeredAt: row.answered_at ? iso(row.answered_at) : undefined, resumedAt: row.resumed_at ? iso(row.resumed_at) : undefined,
   };
 }
 

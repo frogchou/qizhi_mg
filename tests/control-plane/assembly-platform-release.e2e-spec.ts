@@ -42,8 +42,8 @@ afterAll(async()=>{
   if(root)await rm(root,{recursive:true,force:true});
 });
 
-async function publication(version:string,description='回传本次请求') {
-  const agentId='portable-summary-test', config=normalizeDraft({agentId,version,displayName:'摘要测试',description,
+async function publication(version:string,description='回传本次请求',agentId='portable-summary-test') {
+  const config=normalizeDraft({agentId,version,displayName:'摘要测试',description,
     capability:'example.summary',workflow:'返回摘要',criteria:['返回文本'],useRuntimeNative:false});
   const pkgRoot=join(root,randomUUID());
   const generated:GeneratedAgency={source:'export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}',
@@ -68,7 +68,7 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   const results=await Promise.all([submit(first),submit(first)]);
   for(const result of results){
     expect(result.statusCode,result.body).toBe(201);
-    expect(result.json()).toEqual({agentId:id,version:first.version,packageDigest:first.packageDigest,status:'pending_review'});
+    expect(result.json()).toMatchObject({agentId:id,version:first.version,packageDigest:first.packageDigest,status:'pending_review'});
   }
   expect(await database.query('SELECT count(*)::int AS n FROM assembly_releases')).toEqual([{n:1}]);
   expect(await database.query('SELECT count(*)::int AS n FROM assembly_runs')).toEqual([{n:0}]);
@@ -79,12 +79,16 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   await database.runMigrations();
   expect((await reviewerEntry(id,first.version)).assembly.submission.mode).toBe('verified_trial');
   const other=await publication('1.0.0','同一版本的不同源码配置');
-  expect((await submit(other)).statusCode).toBe(409);
+  expect(results.filter(r=>r.json().reused)).toHaveLength(1);
+  const collision=await submit(other);
+  expect(collision.statusCode).toBe(409);
+  expect(collision.json()).toMatchObject({code:'assembly_version_occupied',nextVersion:'1.0.1',statusCode:409,
+    message:expect.stringContaining('已登记该版本的其他生成包')});
   const registry=app.get(RegistryService);
   await registry.approve(id,first.version);
   const read=()=>app.inject({method:'GET',url:route+'/'+id+'/'+first.version,headers});
   expect((await read()).json().status).toBe('ready');
-  expect((await submit(first)).json().status).toBe('ready');
+  expect((await submit(first)).json()).toMatchObject({status:'ready',reused:true});
   const publishedCode=join(root,'installed','mg-assembled-external-'+first.packageDigest,'dist','business.mjs');
   const originalBytes=await readFile(publishedCode);
   await writeFile(publishedCode,'changed after registration');
@@ -92,7 +96,9 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   await writeFile(publishedCode,originalBytes);
   await registry.deleteVersion(id,first.version);
   expect((await read()).json().status).toBe('deleted');
-  expect((await submit(first)).statusCode).toBe(409);
+  const retired=await submit(first);
+  expect(retired.statusCode).toBe(409);
+  expect(retired.json()).toMatchObject({code:'assembly_version_retired',nextVersion:'1.0.1'});
   expect((await submit(await publication('0.9.9'))).statusCode).toBe(409);
 },30_000);
 
@@ -113,13 +119,16 @@ it.each([['not_run','2.0.0'],['failed','2.1.0'],['accepted','2.2.0']])('queues m
   const results=await Promise.all([submit(request),submit(request)]);
   for(const res of results){
     expect(res.statusCode,res.body).toBe(201);
-    expect(res.json()).toEqual({agentId:pkg.agentId,version,packageDigest:pkg.packageDigest,status:'pending_review'});
+    expect(res.json()).toMatchObject({agentId:pkg.agentId,version,packageDigest:pkg.packageDigest,status:'pending_review'});
   }
   expect((await submit({...request,submission:{mode:'manual_review',testState:'stopped'}})).statusCode).toBe(201);
   expect((await submit({...pkg,receipt})).statusCode).toBe(201);
   expect((await submit({...pkg,receipt:forged})).statusCode).toBe(403);
   const otherPkg=await publication(version,'另一封存内容');
-  expect((await submit(otherPkg)).statusCode).toBe(409);
+  expect(results.filter(r=>r.json().reused)).toHaveLength(1);
+  const conflict=await submit(otherPkg);
+  expect(conflict.statusCode).toBe(409);
+  expect(conflict.json()).toMatchObject({code:'assembly_version_occupied',nextVersion:version.slice(0,-1)+'1'});
   const row=await reviewerEntry(pkg.agentId,version);
   expect(row).toMatchObject({status:'pending_review',approvedAt:null,assembly:{runId:null,packageDigest:pkg.packageDigest}});
   expect(row.assembly.submission).toEqual(submission);
@@ -155,4 +164,47 @@ it('registers only references matching the production catalog, retaining its sep
   expect(accepted.json().status).toBe('pending_review');
   const [candidate]=await database.query('SELECT resource_lock FROM assembly_candidates WHERE package_digest=$1',[accepted.json().packageDigest]);
   expect(candidate.resource_lock).toEqual({format:'platform-resource-refs/v1',skills:[{id:resource.id,version:resource.version,digest:resource.digest}],mcpTools:[]});
+});
+
+it('restores a deleted external agent only for a newer reviewed submission, never a retired version',async()=>{
+  const id='restore-external-test', registry=app.get(RegistryService);
+  const submit=(payload:object)=>app.inject({method:'POST',url:route,headers,payload});
+  const first=await publication('1.0.0','初版',id);
+  expect((await submit(first)).statusCode).toBe(201);
+  await registry.approve(id,'1.0.0');
+  const {receipt,...pkg}=await publication('1.0.1','新版',id);
+  const request={...pkg,submission:{mode:'manual_review',testState:'not_run'}};
+  const identity=async()=> (await database.query('SELECT lifecycle,deleted_at FROM agents WHERE id=$1',[id]))[0];
+  await registry.deleteAgent(id);
+  const deleted=await identity();
+  expect(deleted.lifecycle).toBe('deleted');
+  expect((await submit(first)).json()).toMatchObject({code:'assembly_version_retired',nextVersion:'1.0.1'});
+  expect((await submit(await publication('0.9.9','旧版',id))).json()).toMatchObject({code:'assembly_version_too_low',nextVersion:'1.0.1'});
+  expect((await submit({...pkg,receipt:{...receipt,signature:'0'.repeat(64)}})).statusCode).toBe(403);
+  expect(await identity()).toEqual(deleted);
+  const results=await Promise.all([submit(request),submit(request)]);
+  for(const response of results){
+    expect(response.statusCode,response.body).toBe(201);
+    expect(response.json()).toMatchObject({status:'pending_review',packageDigest:pkg.packageDigest});
+  }
+  expect(results.filter(r=>r.json().reused)).toHaveLength(1);
+  expect(await identity()).toEqual({lifecycle:'active',deleted_at:null});
+  expect(await reviewerEntry(id,'1.0.1')).toMatchObject({status:'pending_review',approvedAt:null});
+  const catalog=app.get(CapabilityCatalogService);
+  expect(await catalog.listReady([id+'@1.0.1'])).toEqual([]);
+  expect(await database.query("SELECT payload->>'version' AS version FROM audit_events WHERE action='agent.restored' AND payload->>'agentId'=$1",[id])).toEqual([{version:'1.0.1'}]);
+  await registry.approve(id,'1.0.1');
+  expect(await database.query('SELECT version,status FROM agent_versions WHERE agent_id=$1 ORDER BY version',[id]))
+    .toEqual([{version:'1.0.0',status:'deleted'},{version:'1.0.1',status:'ready'}]);
+},30_000);
+
+it('does not reopen an agent while node revocation is incomplete',async()=>{
+  const id='deleting-external-test';
+  const submit=(payload:object)=>app.inject({method:'POST',url:route,headers,payload});
+  expect((await submit(await publication('1.0.0','初版',id))).statusCode).toBe(201);
+  await database.query("UPDATE agents SET lifecycle='deleting' WHERE id=$1",[id]);
+  const conflict=await submit(await publication('1.0.1','新版',id));
+  expect(conflict.statusCode).toBe(409);
+  expect(conflict.json()).toMatchObject({code:'assembly_agent_deleting',message:expect.stringContaining('删除完成')});
+  expect(await database.query('SELECT version FROM assembly_releases WHERE agent_id=$1',[id])).toEqual([{version:'1.0.0'}]);
 });

@@ -11,7 +11,7 @@ type Lineage = Identity & {candidateId:string;runId:string;packageDigest:string}
 type Release = Lineage & {packagePath:string;description:string|null};
 type History = {version:string;assembled:boolean}[];
 
-async function releaseHistory(db:EntityManager, agentId:string):Promise<History> {
+export async function releaseHistory(db:EntityManager, agentId:string):Promise<History> {
   if (!agentId) return [];
   return db.query<History>(`SELECT v.version,r.candidate_id IS NOT NULL AS assembled
     FROM agent_versions v LEFT JOIN assembly_releases r ON r.agent_id=v.agent_id AND r.version=v.version WHERE v.agent_id=$1
@@ -26,7 +26,7 @@ function assertTarget(config:Identity, base:Identity|null, history:History, chec
     if (history.some(entry=>!newer(config.version,entry.version))) {
       const next=nextReleaseVersion(history.map(entry=>entry.version),999_999_999);
       throw new ConflictException({statusCode:409,code:'assembly_version_too_low',nextVersion:next,
-        message:'目标版本必须高于该智能体的所有历史和待登记版本，可使用 '+next+'。'});
+        message:'目标版本必须高于该智能体的所有历史和待登记版本，建议使用 '+next+'。'});
     }
   }
 }

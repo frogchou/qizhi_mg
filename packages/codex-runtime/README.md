@@ -1,8 +1,10 @@
 # Codex 运行时适配层
 
-`CodexCliRunner` 在节点执行账号的主目录启动工单的本机 Codex CLI，并把最终文本保存到工单指定的文件。
+`CodexCliRunner` 在节点工单目录中通过 `@openai/codex-sdk` 启动线程，使用节点执行账号的登录配置。工单固定使用 `skipGitRepoCheck: true`、`sandboxMode: "danger-full-access"`、`approvalPolicy: "never"`，可以读写该账号有权限的文件，也可以使用节点网络。
 
-运行时以 `--output-last-message` 写入的非空最终消息作为已完成标志。CLI 正常退出时直接返回；若 CLI 在最终消息落盘后仍未退出，适配层会给予 500ms 收尾时间，然后终止该残留进程并把已落盘的最终消息交给调用方。取消请求优先于该收尾机制。
+SDK 的完成事件触发最终答复落盘，成功后保存到 `.mg-codex-last-message.txt`。控制面自己的规划等调用沿用 CLI 的 `--output-last-message`。进程在答复落盘后有 500ms 收尾时间，取消请求优先。
+
+调度时，中台在节点的 `input/work-order-context.json` 写入 `hostPaths`。提示词提供工单目录、节点输入、交付目录和绑定文件的绝对路径。事务工单还提供事务根、记忆目录、目录索引和已验收成果目录。智能体可将需要后续工单读取的记忆文件写入 `transactionMemory`，中台继续维护自己的事件文件和 `transaction.json`。这些路径用于说明文件用途，实际访问范围由执行账号权限决定。
 
 Codex 调用没有隐式的总时限：只有调用方明确传入 `timeoutMs` 才会启用硬超时。每个 Codex 子进程启动后立即、并在运行期间默认每 10 秒通过 `onStatus` 报告 `started` / `running`、已运行时长、是否产生输出和距最近输出的时长。PPT 与质量智能体把这些报告变成协议 `heartbeat`；中台规划器把它们写为 `planning_codex_status` 活动。两者都会持久化并经 SSE 推送到控制台。因此“进程仍在运行但暂无输出”和“进程已失联”可以被明确区分；前者不会被适配层按固定时长终止。
 
@@ -25,7 +27,7 @@ Codex 调用没有隐式的总时限：只有调用方明确传入 `timeoutMs` �
 
 ## 通用原生工单会话
 
-`runNativeTask` 使用执行账号已配置的 Codex 提供方、登录和技能。平台将本轮材料目录的绝对路径写入会话说明，绑定附件放在其中的 `inputs/` 下。工单选定的企业 Skill 注册到本次 app-server。企业工具通过 `middleground` 命名空间注册，每次调用都核对工单线程、轮次、工具名、参数和调用号。
+`runNativeTask` 在本轮材料目录启动 Codex 线程，显式请求并核对完整文件访问和无人值守策略。装配智能体使用 app-server 注册企业工具与技能，以获取工具回调、真实轮次和文件回执。绑定附件放在材料目录的 `inputs/`，会话同时收到调度器下发的实际路径清单。企业工具通过 `middleground` 命名空间注册，每次调用都核对工单线程、轮次、工具名、参数和调用号。
 
 工单从材料目录的 `outputs/` 收集文件，`outputs/final/` 下的最终文件进入下载清单。输入和输出各限 32 个文件，单个最多 24 MiB，合计最多 48 MiB。原生图片还须核验当前线程和轮次的成功事件、用户 Codex 目录中原图的实际路径、文件时间和 PNG 解码结果。`allowImage: false` 会关闭本次会话的原生图片工具。
 

@@ -113,6 +113,13 @@ export class InstanceResultsService {
     const interaction = await this.interactions.requestAgentInteraction({
       taskId: row.taskId, taskPlanId: row.planId, taskNodeId: row.nodeId, planNodeKey: row.nodeKey,
       request: result.interaction, checkpoint, requestedByAttemptId: row.attemptId, resumeRound: row.attemptNumber,
+      beforePublish: async manager => {
+        if(!result.artifacts?.length)return;
+        const leased=await manager.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' FOR UPDATE",[row.attemptId]);
+        if(!leased.length)throw new ConflictException('预览对应的执行轮次已结束。');
+        await this.artifacts.archiveVerifiedArtifacts({taskId:row.taskId,taskNodeId:row.nodeId,
+          taskAttemptId:row.attemptId,nodeWorkspace:row.nodeWorkspace,artifacts:result.artifacts},manager);
+      },
     });
     const updated = await this.dataSource.transaction(async (manager) => {
       const attempts = rowsOf(await manager.query(`UPDATE task_attempts SET state='yielded', result=$2::jsonb, result_received_at=now(), updated_at=now() WHERE id=$1 AND state='leased' RETURNING id`, [row.attemptId, JSON.stringify(persistedResult)]));

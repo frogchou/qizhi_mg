@@ -7,9 +7,10 @@ import { compatibleEnvironment, readSnapshot, verifyCandidate } from '../../../.
 import { AssemblyService } from '../assembly/assembly.service.js';
 import { lockedRow } from '../assembly/resources.broker.js';
 import { AssemblyResourcesService } from '../assembly/resources.service.js';
-import { checkAssemblyTarget } from '../assembly/upgrade.js';
+import { nextReleaseVersion } from '../registry/next-release-version.js';
+import { checkAssemblyTarget, releaseHistory } from '../assembly/upgrade.js';
 import { assertSupportedCapabilitySchemas } from '../planning/capability-schema.js';
-import { lockedIdentity, registryAudit } from '../registry/agent-retirement.js';
+import { lockedIdentity, registryAudit, restoreForReview } from '../registry/agent-retirement.js';
 import { registerPending } from '../registry/pending-version.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TASK_RUNTIME_CONFIG, type TaskRuntimeConfig } from '../tasks/tasks.service.js';
@@ -18,7 +19,7 @@ import { insertExternalCandidate, lockedExternalCandidate } from './external-can
 import { checkPlatformPackageResources } from './package-resources.js';
 import { releaseEvidence } from './release-submission.js';
 
-type ReleaseStatus = {agentId:string;version:string;packageDigest:string;status:string};
+type ReleaseStatus = {agentId:string;version:string;packageDigest:string;status:string;reused?:true};
 const releaseView = `SELECT r.agent_id AS "agentId",r.version,r.package_digest AS "packageDigest",v.status
   FROM assembly_releases r JOIN agent_versions v ON v.agent_id=r.agent_id AND v.version=r.version
   WHERE r.agent_id=$1 AND r.version=$2`;
@@ -84,14 +85,27 @@ export class PlatformReleases {
         await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,914))',[ref.agentId]);
         await manager.query(`INSERT INTO agents(id,display_name) VALUES($1,$2) ON CONFLICT(id) DO NOTHING`,[ref.agentId,bundle.config.displayName]);
         const agent=await lockedIdentity(manager,ref.agentId);
-        if(agent.lifecycle!=='active') throw new ConflictException('智能体已删除或正在退役，无法接收外部发布。');
+        if(agent.lifecycle==='deleting') throw new ConflictException({statusCode:409,code:'assembly_agent_deleting',
+          message:'工厂正在删除该智能体，请等待删除完成后再提交新版本。'});
         const [existing]=await manager.query<ReleaseStatus[]>(externalReleaseView+' FOR UPDATE OF v',[ref.agentId,ref.version]);
         if(existing){
-          if(existing.packageDigest!==digest || ['deleted','deleting'].includes(existing.status)) throw new ConflictException('该版本已退役或绑定其他快照。');
+          const retired=['deleted','deleting'].includes(existing.status);
+          if(retired || existing.packageDigest!==digest) {
+            const history=await releaseHistory(manager,ref.agentId);
+            const nextVersion=nextReleaseVersion(history.map(row=>row.version),999_999_999);
+            const reason=retired?'该版本已退役，不能重复使用。请升级版本并重新生成后提审，建议使用 ':'工厂已登记该版本的其他生成包，不能覆盖。请升级版本并重新生成后提审，建议使用 ';
+            throw new ConflictException({statusCode:409,code:retired?'assembly_version_retired':'assembly_version_occupied',
+              ...ref,nextVersion,message:reason+nextVersion+'。'});
+          }
           try {await verifyCandidate(target,digest);} catch {throw new ConflictException('已安装的文件与此版本的封存摘要不符。');}
-          return existing;
+          return {...existing,reused:true};
         }
         await checkAssemblyTarget(manager,ref,null,true);
+        if(agent.lifecycle==='deleted'){
+          // An external submission may only reopen an identity previously published through this channel.
+          const [prior]=await manager.query('SELECT 1 FROM assembly_releases WHERE agent_id=$1 AND run_id IS NULL AND state=\'registered\' LIMIT 1',[ref.agentId]);
+          if(!prior) throw new ConflictException('该标识属于已安装的智能体，请从对应的已安装版本发起升级。');
+        }
         if(!compatibleEnvironment(bundle.buildEnvironment)) throw new ConflictException('生产实例与测试包的运行环境不兼容。');
         const candidate=await lockedExternalCandidate(manager,digest);
         for(const skill of bundle.resources.skills) await lockedRow(manager,'skill',skill,true);
@@ -101,6 +115,7 @@ export class PlatformReleases {
         await manager.query(`INSERT INTO assembly_releases(agent_id,version,candidate_id,package_digest,package_path,state,request_key,external_trial_receipt,external_manual_submission)
           VALUES($1,$2,$3,$4,$5,'registered',$4,$6,$7)`,[ref.agentId,ref.version,candidateId,digest,target,evidence.receipt,evidence.manual]);
         const snapshot={...bundle.manifest,packagePath:target,packageDigest:digest,inputSchema,resultSchema};
+        if(agent.lifecycle==='deleted') await restoreForReview(manager,'assembly-platform',ref,bundle.config.displayName);
         await registerPending(manager,'assembly-platform',snapshot);
         await registryAudit(manager,'assembly-platform','assembly.external_release_received',{...ref,packageDigest:digest,candidateId,submissionMode:evidence.mode});
         return {...ref,packageDigest:digest,status:'pending_review'};

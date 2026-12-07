@@ -255,6 +255,10 @@ const AgentTerminalResultSchema = Type.Composite([AgentResultIdentitySchema, Typ
 
 export const AgentNeedsUserInputResultSchema = Type.Composite([AgentResultIdentitySchema, Type.Object({
   status: Type.Literal('needs_user_input'),
+  artifacts: Type.Optional(Type.Array(Type.Object({
+    path: Type.String({pattern:'^outputs/review-[1-9][0-9]*/[^/\\\\]+$',maxLength:240}),
+    sha256: Type.String({pattern:'^[a-f0-9]{64}$'}),
+  },{additionalProperties:false}),{maxItems:32})),
   summary: Type.String({ minLength: 1, maxLength: 4_000 }),
   interaction: InteractionRequestSchema,
   checkpoint: InteractionCheckpointSchema,

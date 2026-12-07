@@ -20,7 +20,7 @@ import { scopedModel, skillContext } from './generator.js';
 import { exportNativeImage, nativeDeliveryProblem, nativeImageSkill, requestNativeImage, type ImageReceipt, type NativeImages } from './native-artifacts.js';
 import { executableSnapshot } from './package.js';
 import { receiptAudit, waitAction, type AuditReceipt, type NativeTaskRunner } from './native-bridge.js';
-import { exportNativeFile, nativeFileBudget, nativeHandoff, nativeReply, nativeSessionProof, nativeTaskScope, restoreNativeRounds, runNativeRound } from './native-task.js';
+import { stageReviewFiles, reviewQuestion, exportNativeFile, nativeFileBudget, nativeHandoff, nativeReply, nativeSessionProof, nativeTaskScope, restoreNativeRounds, runNativeRound } from './native-task.js';
 import { canonicalNativeExports, exposeHandoff, missingNativeDelivery, selectNativeFinish, type NativeHandoff } from './native-handoff.js';
 import { checkContract } from './business-contracts.js';
 import type { Action, FileData, Job, Reply } from './sdk.js';
@@ -282,8 +282,10 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
       const issue=runtimeInputQuestionIssue(action.question);
       if(issue)return failed(issue);
       const checkpoint=await saveState(input,root,action,trace);
-      return {...identity,status:'needs_user_input',summary:action.question,checkpoint,interaction:{kind:'clarification',title:action.title??'补充工作资料',
-        prompt:action.question,responseTarget:'answer',responseSchema:{type:'object',properties:{answer:{type:'string',minLength:1,maxLength:4_000}},
+      const artifacts=await stageReviewFiles(root,history.at(-1));
+      const question=reviewQuestion(action.question,artifacts.length);
+      return {...identity,status:'needs_user_input',summary:question,checkpoint,...(artifacts.length?{artifacts}:{}),interaction:{kind:'clarification',title:action.title??'补充工作资料',
+        prompt:question,responseTarget:'answer',responseSchema:{type:'object',properties:{answer:{type:'string',minLength:1,maxLength:4_000}},
           required:['answer'],additionalProperties:false}}};
     }
     if (action.kind==='capability') return {...identity,...await capabilityResult(input,root,resources,action,trace)};

@@ -12,25 +12,33 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-it('starts the node CLI in the login home with user exports and writes its records to the work order', async () => {
+it('starts an unattended SDK thread in the order directory with login exports and the dispatched paths', async () => {
   const root = await mkdtemp(join(tmpdir(), 'mg-login-codex-'));
   roots.push(root);
-  const home = join(root, 'account'), order = join(root, 'order'), cli = join(root, 'codex.cjs');
+  const home = join(root, 'account'), order = join(root, 'order'), cli = join(order, 'exec');
   await mkdir(home);
+  await mkdir(join(order,'input'),{recursive:true});
+  const transactionMemory=join(root,'共享事务','memory');
+  await writeFile(join(order,'input','work-order-context.json'),JSON.stringify({hostPaths:{transactionMemory}}));
+  vi.stubEnv('MG_TASK_ENVELOPE_PATH',join(order,'envelope.json'));
   await writeFile(cli, `const fs = require('node:fs');
 const args = process.argv.slice(2), arg = key => args[args.indexOf(key) + 1];
 const prompt = fs.readFileSync(0,'utf8');
-fs.writeFileSync(arg('--output-last-message'), JSON.stringify({
-  cwd:process.cwd(), cd:arg('--cd'), outputDir:arg('--add-dir'), custom:process.env.COMPANY_TOOL_PATH, codexHome:process.env.CODEX_HOME,
+const answer = JSON.stringify({
+  cwd:process.cwd(), cd:arg('--cd'), sandbox:arg('--sandbox'), never:args.includes('approval_policy="never"'),
+  noGit:args.includes('--skip-git-repo-check'), network:args.includes('sandbox_workspace_write.network_access=true'), custom:process.env.COMPANY_TOOL_PATH, codexHome:process.env.CODEX_HOME,
   inheritsShellEnv:args.includes('shell_environment_policy.inherit="all"') && args.includes('shell_environment_policy.ignore_default_excludes=true'),
   leaked:process.env.MG_SERVICE_TOKEN, marker:process.env.MG_NODE_LOGIN_ENV_OVERRIDES, prompt,
-}));`);
+});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:answer}}));
+console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));`);
   vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES', JSON.stringify({ HOME:home, USERPROFILE:home, CODEX_HOME:join(home,'.my-codex'), MG_SERVICE_TOKEN:null }));
   vi.stubEnv('COMPANY_TOOL_PATH', 'user setting');
   vi.stubEnv('MG_SERVICE_TOKEN', 'service setting');
-  const runner = new CodexCliRunner({command:process.execPath,commandArgs:[cli]});
+  const runner = new CodexCliRunner({command:process.execPath});
   const {lastMessage} = await runner.run({workspacePath:order,prompt:'Write a report.'});
-  expect(JSON.parse(lastMessage)).toEqual({cwd:home, cd:home, outputDir:order, custom:'user setting', codexHome:join(home,'.my-codex'), inheritsShellEnv:true, prompt:expect.stringContaining(order)});
+  expect(JSON.parse(lastMessage)).toEqual({cwd:order, cd:order, sandbox:'danger-full-access', never:true,noGit:true,network:true,
+    custom:'user setting', codexHome:join(home,'.my-codex'), inheritsShellEnv:true, prompt:expect.stringContaining(JSON.stringify(transactionMemory))});
   expect(await readFile(join(order,'.mg-codex-last-message.txt'),'utf8')).toBe(lastMessage);
 });
 

@@ -9,7 +9,7 @@ import type { DataSource } from 'typeorm';
 import { AgentManifestSchema, type AgentManifest } from '../../../../packages/agent-protocol/src/index.js';
 import { OperationalLogger } from '../observability/operational-logger.js';
 import { assertSupportedCapabilitySchemas } from '../planning/capability-schema.js';
-import { identityStatus, lockedIdentity, registryAudit, retireAgent, retireVersion } from './agent-retirement.js';
+import { identityStatus, lockedIdentity, registryAudit, restoreForReview, retireAgent, retireVersion } from './agent-retirement.js';
 import { PublicationMismatch, recoverQuarantinedLaunches, verifiedPublication } from './published-package.js';
 import { newer, type ReleaseRequest } from './managed-release.js';
 import { declarationBytes, declarationHashes, packageChanged, packageTree } from './installed-package-files.js';
@@ -109,10 +109,7 @@ export class RegistryService {
         await registryAudit(manager,actor,'agent.release_path_rejected',{agentId:manifest.agentId,version:manifest.version,packagePath,conflicts:pathConflicts});
         return {rejection:`Package path is already assigned to a reviewed version: ${pathConflicts.map((row) => row.version).join(', ')}. Publish the new version in a new directory.`};
       }
-      if (restoring) {
-        await manager.query("UPDATE agents SET lifecycle='active',deleted_at=NULL,display_name=$2 WHERE id=$1",[manifest.agentId,manifest.displayName]);
-        await registryAudit(manager,actor,'agent.restored',{agentId:manifest.agentId,version:manifest.version});
-      }
+      if (restoring) await restoreForReview(manager,actor,manifest,manifest.displayName);
       let status = existing[0]?.status;
       if (!existing[0]) {
         const observed = !packageDigest && !sourceDigest ? await this.nativeSourceFingerprint(packagePath,manifest,inputSchema,resultSchema) : {};

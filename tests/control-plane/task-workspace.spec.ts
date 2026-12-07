@@ -61,6 +61,9 @@ describe('TaskWorkspaceService', () => {
       expect(guide.leaseOperations.includes('work-notes/append')).toBe(inTransaction);
       expect(guide.leaseOperations.includes('transaction-memory/list')).toBe(inTransaction);
       expect(guide.memoryPath).toBe(inTransaction ? context.memoryPath : undefined);
+      expect(guide.hostPaths.node).toBe(path);
+      expect(guide.hostPaths.outputs).toBe(join(path,'outputs'));
+      expect(guide.hostPaths.transactionMemory).toBe(inTransaction ? join(service.transactionRoot('meeting'),'memory') : undefined);
     }
   });
 

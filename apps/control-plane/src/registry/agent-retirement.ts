@@ -2,6 +2,13 @@ import { ConflictException, NotFoundException, ServiceUnavailableException } fro
 import type { DataSource, EntityManager } from 'typeorm';
 import type { NodeManagerClient } from './registry.service.js';
 
+/** Caller holds the identity lock and has validated the new version. Old versions stay deleted. */
+export async function restoreForReview(db:EntityManager, actor:string, ref:{agentId:string;version:string}, displayName:string) {
+  const {agentId,version}=ref;
+  await db.query("UPDATE agents SET lifecycle='active',deleted_at=NULL,display_name=$2 WHERE id=$1",[agentId,displayName]);
+  await registryAudit(db,actor,'agent.restored',{agentId,version});
+}
+
 type Lifecycle = 'active' | 'deleting' | 'deleted';
 type Identity = { lifecycle: Lifecycle; deleted_version_count: number };
 type Status = { agentId: string; status: Lifecycle; versionCount: number };

@@ -106,7 +106,17 @@ export class TaskWorkspaceService {
     const message=envelope as Partial<TaskEnvelope>;
     if (guideContext) {
       const guide = nodeWorkspaceGuide(guideContext, message, guideContext.memoryPath);
-      await atomicWrite(root, 'input', 'work-order-context.json', JSON.stringify(guide, null, 2));
+      const transaction = guideContext.kind === 'transaction' && guideContext.transactionId
+        ? this.transactionRoot(guideContext.transactionId) : undefined;
+      const hostPaths = {
+        task: this.taskRoot(taskId, transaction ? guideContext.transactionId : undefined),
+        node: root, inputs: join(root,'input'), outputs: join(root,'outputs'),
+        files: guide.inputs.map(file => ({name:file.name, path:resolve(root,file.path)})),
+        ...(guide.memoryPath ? {transactionMemorySnapshot:resolve(root,guide.memoryPath)} : {}),
+        ...(transaction ? {transaction, transactionMemory:join(transaction,'memory'),
+          transactionIndex:join(transaction,'memory','transaction.json'), transactionResults:join(transaction,'results')} : {}),
+      };
+      await atomicWrite(root, 'input', 'work-order-context.json', JSON.stringify({...guide,hostPaths}, null, 2));
     }
     const path = join(root,'envelope.json');
     await this.writeJson(path, envelope);

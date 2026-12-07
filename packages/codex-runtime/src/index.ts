@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { resolveCodexResources, type CodexResources } from './writing-resources.js';
 import { exposedToolName } from './writing-mcp.js';
+import { orderPathInstructions } from './order-paths.js';
 
 export type { CodexResources } from './writing-resources.js';
 
@@ -86,51 +87,56 @@ export class CodexCliRunner implements CodexRunner {
     const workspace = resolve(input.workspacePath);
     await mkdir(workspace, { recursive: true });
     const env = codexEnvironment();
-    const worker = process.env.MG_NODE_LOGIN_ENV_OVERRIDES !== undefined;
-    const cwd = worker ? codexUserHome(env) : workspace;
+    const worker = process.env.MG_NODE_LOGIN_ENV_OVERRIDES !== undefined || !!process.env.MG_TASK_ENVELOPE_PATH;
     const executable = this.options.command ? {command: this.options.command, args: [] as string[]} : codexCommand(env);
     const command = executable.command;
     const prefix = [...executable.args, ...(this.options.commandArgs ?? [])];
-    const scoped = input.resources ? await writingInvocation(input, command, prefix, cwd, env, worker) : undefined;
-    const readOnly = Boolean(input.researchMode || scoped);
-    const fileAccess = readOnly ? ['--sandbox', 'read-only']
-      : worker ? ['--add-dir', workspace] : ['--sandbox', 'danger-full-access'];
-    const lastMessagePath = join(workspace, '.mg-codex-last-message.txt');
+    const scoped = input.resources ? await writingInvocation(input, command, prefix, workspace, env, worker) : undefined;
+    const published = join(workspace, '.mg-codex-last-message.txt');
+    const lastMessagePath = worker ? join(workspace,'.mg-codex-'+randomUUID()+'.txt') : published;
     // The sentinel belongs to one Codex invocation only. Keeping a previous
     // final message here would make the completion poll terminate new work.
-    await rm(lastMessagePath, { force: true });
-    const args = [
-      ...prefix,
-      ...(input.researchMode === 'discovery' && !scoped ? ['--search'] : []),
-      ...(readOnly ? ['--disable', 'shell_tool', '--disable', 'unified_exec'] : []),
-      'exec',
-      ...(worker ? loginShellEnvironmentArgs : []),
-      ...(!worker || readOnly ? ['-c', 'features.memories=false'] : []),
-      ...(scoped?.args ?? []),
-      ...(input.researchMode ? ['--json'] : []),
-      ...(input.researchMode === 'synthesis' ? ['-c', 'web_search="disabled"'] : []),
-      '--cd', cwd,
-      '--skip-git-repo-check',
-      ...fileAccess,
-      '--output-last-message', lastMessagePath,
-    ];
-    for(const image of input.imagePaths??[]) {
+    if (!worker) await rm(lastMessagePath, { force: true });
+    const images = input.imagePaths ?? [];
+    for(const image of images) {
       if(!isAbsolute(image) || dirname(image)!==workspace || !/^review-[1-4]\.png$/.test(basename(image)))
         throw new Error('验收图片必须来自本次核验工作目录。');
-      args.push('--image',image);
     }
-    if (input.outputSchemaPath) args.push('--output-schema', resolve(workspace,input.outputSchemaPath));
-    // File contents and multi-round context may exceed the OS limit of one argument.
-    if(input.imagePaths?.length) args.push('--');
-    args.push('-');
+    const schema = input.outputSchemaPath && resolve(workspace,input.outputSchemaPath);
     let output: ProcessOutput;
     try {
-      const prompt = scoped?.prompt ?? input.prompt;
+      let executablePath = command;
+      let args: string[];
+      let prompt = scoped?.prompt ?? input.prompt;
+      if (worker) {
+        executablePath = process.execPath;
+        args = [join(__dirname,'sdk-worker.mjs')];
+        const instructions = await orderPathInstructions();
+        const config = [...loginShellEnvironmentArgs,...(scoped?.args ?? [])];
+        const configOverrides = config.flatMap((arg,i) => arg === '-c' ? [config[i+1]] : []);
+        prompt = JSON.stringify({
+          prompt:['本轮工作目录为 '+JSON.stringify(workspace)+'。',instructions,prompt].filter(Boolean).join('\n\n'),
+          executable:executable.args.length ? undefined : command, configOverrides,
+          webSearchMode:input.researchMode==='discovery' ? 'live' : input.researchMode==='synthesis' ? 'disabled' : undefined,
+          schema, images, result:lastMessagePath,
+        });
+      } else {
+        const readOnly = Boolean(input.researchMode || scoped);
+        args = [...prefix,
+          ...(input.researchMode === 'discovery' && !scoped ? ['--search'] : []),
+          ...(readOnly ? ['--disable','shell_tool','--disable','unified_exec'] : []),
+          'exec','-c','features.memories=false', ...(scoped?.args ?? []),
+          ...(input.researchMode ? ['--json'] : []),
+          ...(input.researchMode === 'synthesis' ? ['-c','web_search="disabled"'] : []),
+          '--cd',workspace,'--skip-git-repo-check','--sandbox',readOnly ? 'read-only' : 'danger-full-access',
+          '--output-last-message',lastMessagePath,...images.flatMap(image => ['--image',image]),
+          ...(schema ? ['--output-schema',schema] : []),...(images.length ? ['--'] : []),'-'];
+      }
       output = await runProcess(
-        command,
+        executablePath,
         args,
-        worker ? '本次工单的资料与交付目录为 ' + workspace + '。以下任务说明中的相对文件名均以此目录为基准。\n\n' + prompt : prompt,
-        cwd,
+        prompt,
+        workspace,
         env,
         input.timeoutMs ?? this.options.defaultTimeoutMs,
         lastMessagePath,
@@ -142,12 +148,15 @@ export class CodexCliRunner implements CodexRunner {
       );
     } catch (error) {
       const processError = error instanceof CodexProcessError ? error : new CodexProcessError(asMessage(error), { stdout: '', stderr: '' });
+      if (worker) await rm(lastMessagePath,{force:true});
       await writeLogs(input.workspacePath, processError.output);
       if (scoped && !input.signal?.aborted) throw new Error('写作运行未完成，请检查 Codex 登录、版本和所选工具的可用性。');
       throw processError;
     }
     await writeLogs(input.workspacePath, output);
-    return { lastMessage: await readFile(lastMessagePath, 'utf8') };
+    const lastMessage = await readFile(lastMessagePath,'utf8');
+    if (worker) await rename(lastMessagePath,published);
+    return { lastMessage };
   }
 }
 
@@ -225,7 +234,7 @@ async function writeLogs(workspacePath: string, output: ProcessOutput): Promise<
 function runProcess(command: string, args: string[], prompt: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number | undefined, lastMessagePath: string, signal?: AbortSignal, onOutput?: (entry: { stream: 'stdout' | 'stderr'; chunk: string }) => void | Promise<void>, onStatus?: (status: CodexRuntimeStatus) => void | Promise<void>, statusIntervalMs = 10_000, onSearch?: (query: string) => void): Promise<ProcessOutput> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
-    const grouped = process.platform !== 'win32' && Boolean(signal);
+    const grouped = process.platform !== 'win32';
     const child = spawn(command, args, { cwd, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'], env });
     let inputError: Error | undefined;
     child.stdin.on('error', (error: Error) => { inputError = error; });

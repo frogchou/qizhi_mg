@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NestFactory } from '@nestjs/core';
@@ -64,7 +64,16 @@ describe('instance result API', () => {
     await writeFile(join(workspace, 'checkpoint.json'), checkpointContent);
     await resetLeasedAttempt();
 
-    const response = await app.inject({ method: 'POST', url: '/internal/v1/instances/instance-result/result', payload: { leaseToken, result: yieldedPayload(checkpointContent) } });
+    await mkdir(join(workspace,'outputs','review-1'),{recursive:true});
+    await writeFile(join(workspace,'outputs','review-1','proof.txt'),'preview proof');
+    const preview={path:'outputs/review-1/proof.txt',sha256:createHash('sha256').update('preview proof').digest('hex')};
+    const postPreview=(sha256:string)=>app.inject({ method:'POST',url:'/internal/v1/instances/instance-result/result',
+      payload:{leaseToken,result:{...yieldedPayload(checkpointContent),artifacts:[{...preview,sha256}]}}});
+    expect((await postPreview('a'.repeat(64))).statusCode).toBe(400);
+    expect(await dataSource.query("SELECT id FROM task_interactions WHERE task_id='task-result'")).toEqual([]);
+    const response = await postPreview(preview.sha256);
+    const files=await dataSource.query("SELECT task_attempt_id, original_path FROM task_artifacts WHERE task_id='task-result'");
+    expect(files).toEqual([{task_attempt_id:'attempt-result',original_path:preview.path}]);
     expect(response.statusCode).toBe(201);
     expect((await dataSource.query<{ state: string }[]>(`SELECT state FROM tasks WHERE id='task-result'`))[0].state).toBe('awaiting_user_input');
     expect((await dataSource.query<{ state: string }[]>(`SELECT state FROM task_nodes WHERE id='node-result'`))[0].state).toBe('awaiting_user_input');

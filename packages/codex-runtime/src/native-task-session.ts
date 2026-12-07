@@ -13,6 +13,7 @@ import { packageScriptTool, temporaryInputTool } from './native-package-scripts.
 import { transactionFileTools } from './native-transaction-files.js';
 import { checkoutTransactionWork, commitTransactionWork } from './transaction-work.js';
 import { launchTask } from './native-task-launcher.js';
+import { orderPathInstructions } from './order-paths.js';
 import { portableOutputReferences } from './native-output-references.js';
 import { bindTurn, claimSlot, collectOutputs, inTaskArea, replaySlot, requestDigest, saveResult, skillName, taskRoot, textLimit,
   type GeneratedImage } from './native-task-store.js';
@@ -237,10 +238,10 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
     const allowImage = input.allowImage !== false;
     return await retryStartup(()=>inTaskArea(root,input,async work => {
       const checkout=input.transactionWork?await checkoutTransactionWork(work,input.transactionWork):undefined;
-      const {rpc,cwd} = launchTask(allowImage,input.signal), bound = ready<string>();
+      const {rpc} = launchTask(allowImage,input.signal), bound = ready<string>();
       let validated:{home:string;threadId:string;turnId:string;startedAt:number;text:string;images:GeneratedImage[]};
       try {
-        const {controls,home} = await connect(rpc,cwd,work,input,emit);
+        const {controls,home} = await connect(rpc,work,work,input,emit);
         const scriptTool=packageScriptTool(input.packageScripts??[],work,rpc,(scriptExecution,itemId)=>emit({stage:'package_script_completed',
           message:'随包脚本 '+scriptExecution.path+' 已退出，退出码 '+scriptExecution.exitCode+'。',itemId,scriptExecution}),
           (scriptIssue,itemId)=>emit({stage:'package_script_issue',message:{
@@ -251,11 +252,13 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
         const tools=prepareTools([...(input.tools??[]),...(scriptTool?[scriptTool,temporaryInputTool(work)]:[]),...transactionFileTools(input,work)]);
         const dynamicTools = tools.size ? [{type:'namespace',name:namespace,description:'本工单授权的企业工具和工单操作。',tools:
           [...tools.values()].map(({tool}) => ({type:'function',name:tool.name,description:tool.description,inputSchema:tool.inputSchema}))}] : [];
-        const thread = await rpc.call('thread/start',{cwd,runtimeWorkspaceRoots:[cwd,work],
-          developerInstructions:instructions(work),dynamicTools});
+        const thread = await rpc.call('thread/start',{cwd:work,runtimeWorkspaceRoots:[work],
+          sandbox:'danger-full-access',approvalPolicy:'never',
+          developerInstructions:[instructions(work),await orderPathInstructions()].filter(Boolean).join('\n'),dynamicTools});
         const threadId = wire(thread.thread).id;
-        if (!safeId(threadId) || typeof thread.cwd !== 'string' || !samePath(thread.cwd,cwd))
-          throw new TaskFault('Codex 未确认执行账号的工作目录和工单会话。');
+        if (!safeId(threadId) || typeof thread.cwd !== 'string' || !samePath(thread.cwd,work) ||
+          thread.approvalPolicy !== 'never' || wire(thread.sandbox).type !== 'dangerFullAccess')
+          throw new TaskFault('Codex 未确认本轮工作目录、完整访问权限和无人值守策略。');
         const generated = join(home,'generated_images',threadId);
         try { await lstat(generated); throw new TaskFault('原生工具的会话目录已存在，无法确认文件来源。'); }
         catch(e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }

@@ -27,6 +27,30 @@ export const nativeTaskScope=(taskId:string,nodeId:string,packageDigest:string,t
 function fileRef(scope:string,index:number,threadId:string,turnId:string,name:string,sha256:string,itemId?:string) {
   return 'native-'+hash(JSON.stringify([scope,index,threadId,turnId,name,sha256,itemId]));
 }
+
+/** Publish only user-facing outputs of this turn, never the provider's implicit image or scratch files. */
+export async function stageReviewFiles(root:string,round:Round|undefined) {
+  const artifacts:{path:string;sha256:string}[]=[];
+  if(!round)return artifacts;
+  let remaining=nativeFileBudget;
+  for(const file of round.files){
+    if(!file.sourceName?.startsWith('final/'))continue;
+    const bytes=await verifiedFile(root,file);
+    remaining-=bytes.length;
+    if(remaining<0)throw new Error('待确认文件超过本轮交付上限。');
+    const path=await atomicWrite(root,'outputs/review-'+round.index,file.name,bytes);
+    artifacts.push({path,sha256:file.sha256});
+  }
+  return artifacts;
+}
+
+export function reviewQuestion(question:string,count:number) {
+  const clean=question.replace(/\[([^\]\n]+)\]\(<?(?:sandbox:|file:|\/|outputs\/)[^)\n]*>?\)/gi,'$1')
+    .replace(/(?:sandbox:|file:\/\/|\/[^\s()]*\/materials-[^/\s]+\/outputs\/)[^\s)\]，。；]+/gi,'（文件）');
+  if(!count)return clean;
+  const note='请在「交付成果」查看本轮待确认文件（'+count+' 份）。\n\n';
+  return clean.length+note.length<=4000?note+clean:clean;
+}
 async function verifiedFile(root:string,file:StoredFile) {
   const bytes=await readRegular(root,file.source.path,fileLimit);
   if(bytes.length!==file.sizeBytes || hash(bytes)!==file.sha256)throw new Error('原生会话文件与已登记的字节数或摘要不符。');
@@ -146,6 +170,8 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
   const claim=await optionalRecord(workspacePath,'.native-task-submitted.json',4096);
   // A prior worker may have submitted a turn with either historical prompt. Match only existing receipts.
   if(cached||claim){
+    // Before workers started in the materials directory this sentence was part of the stored digest.
+    prompts.push(prompts[0].replace('Codex 从本轮材料目录启动。工单清单中的相对路径', 'Codex 从节点执行账号的主目录启动。工单清单中的相对路径'));
     const previousOrder=describeNativeOrder(input.workOrderContext,available,
       '/work 是本轮工作区。绑定材料位于 /work/inputs/（只读）。最终文件放入 /work/outputs/final/ 或其子目录，完成后进入工单下载清单。过程文件放在交付目录外。文字成果可直接回复。');
     prompts.push(preferencePrompt(materials,previousOrder));

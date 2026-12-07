@@ -134,9 +134,8 @@ describe('native task session', () => {
     mode=scenario;
     expect((await runNativeTask({workspacePath,prompt})).text).toBe('完成任务。');
     const log=await history(), thread=log.find(r=>r.method==='thread/start').params;
-    expect(thread.cwd).toBe(accountDirectory);
-    expect(thread.permissions).toBeUndefined(); expect(thread.approvalPolicy).toBeUndefined();
-    expect(thread.sandbox).toBeUndefined(); expect(thread.config).toBeUndefined();
+    expect(thread.cwd).toBe(thread.runtimeWorkspaceRoots[0]);
+    expect(thread).toMatchObject({approvalPolicy:'never',sandbox:'danger-full-access'});
     expect(log.find(r=>r.launch)?.launch.args).not.toContain('default_permissions="middleground-task"');
     expect(log.map(r=>r.method)).not.toContain('account/login/start');
   });
@@ -157,7 +156,7 @@ describe('native task session', () => {
     const log=await history();
     const thread=log.find(r=>r.method==='thread/start')?.params;
     const work=thread.runtimeWorkspaceRoots.find((p:string)=>p!==accountDirectory);
-    expect(thread).toMatchObject({cwd:accountDirectory,dynamicTools:[]});
+    expect(thread).toMatchObject({cwd:work,dynamicTools:[]});
     expect(thread.developerInstructions).toContain(JSON.stringify(work));
     expect(thread.developerInstructions).toContain('outputs/final/');
     expect(log.find(r=>r.method==='turn/start')?.params.input).toEqual([{type:'text',text:prompt,text_elements:[]}]);
@@ -194,7 +193,7 @@ describe('native task session', () => {
   it.each(['absolute-links','absolute-declarations'])('archives only verified output paths from %s',async scenario => {
     mode=scenario;
     const result=await runNativeTask({workspacePath,prompt});
-    const work=(await history()).find(r=>r.method==='thread/start').params.runtimeWorkspaceRoots[1];
+    const work=(await history()).find(r=>r.method==='thread/start').params.cwd;
     const path=join(work,'outputs','报告 (1).csv'), missing=join(work,'outputs','missing.csv');
     const links='[下载](outputs/'+encodeURIComponent('报告')+'%20%281%29.csv) [其他]('+missing+')';
     expect(result.files.find(f=>f.name==='报告 (1).csv')?.bytes.toString()).toBe('data');

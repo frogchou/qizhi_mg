@@ -47,11 +47,17 @@ describe('reviewed writing resources',()=>{
     expect(noSelection.prompt).toBe('空配置');
     expect(noSelection.args.join(' ')).not.toContain('writing-mcp.ts');
     vi.stubEnv('MG_NODE_LOGIN_ENV_OVERRIDES', JSON.stringify({MG_TEST_SECRET:null,HOME:root,USERPROFILE:root}));
+    await writeFile(join(root,'exec'),`const prompt=require('node:fs').readFileSync(0,'utf8');
+const text=JSON.stringify({args:process.argv.slice(2),prompt,inherited:process.env.MG_TEST_SECRET||''});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));`);
     const workerRun=JSON.parse((await runner.run({workspacePath:root,prompt:'使用账号设置',resources})).lastMessage);
     expect(workerRun.args).not.toContain('--ignore-user-config');
     expect(workerRun.args).not.toContain('--ignore-rules');
     expect(workerRun.inherited).toBe('');
     expect(workerRun.prompt).toContain('编审准则甲');
+    expect(workerRun.args).toContain('danger-full-access');
+    expect(workerRun.args).toContainEqual(expect.stringContaining('enabled_tools=["t0_writing_measure_text"]'));
     await expect(runner.run({workspacePath:root,prompt:'x',resources:{packageRoot:root,skills:['../../outside']}})).rejects.toThrow('标识');
     await expect(runner.run({workspacePath:root,prompt:'x',resources:{...resources,locks:{skills:{editorial:digest('其他版本')},mcpTools:{}}}})).rejects.toThrow('偏离');
   });

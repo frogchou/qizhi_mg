@@ -83,7 +83,7 @@ export function primaryArtifactPaths(node: DeliveryResultNode): string[] {
   return declared.filter(p => !(quality(node) && ['acceptance-criteria.json', 'quality-assessment.json'].includes(p.replaceAll('\\', '/').split('/').at(-1)!)));
 }
 
-export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]; artifacts: Row[]; revisions?: Row[]; acceptanceRounds?: Row[]; interactions?: {state:string;title:string;prompt:string}[] }): TaskDelivery {
+export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]; artifacts: Row[]; revisions?: Row[]; acceptanceRounds?: Row[]; interactions?: {state:string;title:string;prompt:string;previewArtifactIds?:string[]}[] }): TaskDelivery {
   const { task } = input;
   const revisionNumber = Number(task.revision_number ?? task.revisionNumber ?? 0);
   const delivery: TaskDelivery = { revisionNumber, answers: [], artifactIds: [], supportingArtifactIds: [] };
@@ -135,7 +135,12 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
     (primary ? delivery.artifactIds : delivery.supportingArtifactIds).push(text(file.id));
   }
   for(const interaction of input.interactions??[]){
-    if(interaction.state!=='pending' || interaction.title!=='确认发布语录')continue;
+    if(interaction.state!=='pending')continue;
+    for(const id of interaction.previewArtifactIds??[]) {
+      if(input.artifacts.some(file=>file.id===id)&&!delivery.artifactIds.includes(id))delivery.artifactIds.push(id);
+    }
+    // Older publisher versions associated files by digest instead of attempt.
+    if(interaction.previewArtifactIds?.length || interaction.title!=='确认发布语录')continue;
     const sha=/^图片 SHA-256　([0-9a-f]{64})$/m.exec(interaction.prompt)?.[1];
     const file=sha && input.artifacts.find(f=>f.sha256===sha);
     if(file && !delivery.artifactIds.includes(text(file.id)))delivery.artifactIds.push(text(file.id));
