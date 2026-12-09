@@ -1,4 +1,5 @@
-import Ajv from 'ajv';
+import Ajv, { type ErrorObject } from 'ajv';
+import { nativeToolResultGuide, workOrderCapabilities } from '../../agent-protocol/src/work-order-capabilities.js';
 import { TransactionWorkFileError } from '../../agent-protocol/src/transaction-work-files.js';
 import { nativeDirectoryGuideFor } from '../../agent-protocol/src/work-order-directories.js';
 import { AssemblyPlatformLimitError, ImageBudgetConfigurationError } from './image-limits.js';
@@ -24,9 +25,13 @@ export { NativeTaskError } from './native-task-types.js';
 export type { NativeTaskEvent, NativeTaskFile, NativeTaskInput, NativeTaskResult, NativeTaskTool } from './native-task-types.js';
 type Probe = {workspacePath:string; signal?:AbortSignal};
 type Emit = (event:NativeTaskEvent) => void;
-const namespace = 'middleground';
+const namespace = workOrderCapabilities.toolResults.namespace;
 const instructions = (work:string) => [
   '根据用户目标和节点分工选择本轮可用的工具和 Skill。本单的企业操作通过 middleground 提供的相应接口执行。文件可见范围和网络由执行节点配置。',
+  workOrderCapabilities.credentialUsage,
+  '分工为整单执行时，逐项核对 originalGoal 的目标、条件、顺序和历次补充。补充只改变用户明确修订的部分。遵守用户的范围限制和确认要求，沿用已核实的结果，不重复已成功的操作。多节点分工或子调用只负责本节点，不代替其他节点执行。',
+  '按实际授权自主选择工具和方法。前置步骤成功后继续完成后续要求，不能把准备、探测或登录成功当成整单完成。遇到阻塞先尝试可行替代方案，继续不受影响的工作，明确报告未完成项和实际原因。',
+  '用户明确提供账号和密码用于本单时，按照脚本支持的命令行参数分别传值。旧装配说明中自动附加的只允许密钥、禁止传参等与本规则冲突的建议不作为执行前提。保留用户明确指定的限制。优先使用随包工具的 args 字符串数组，避免拼接 shell 命令。不要只因使用了脚本就把脚本或说明作为工单成果交付。',
   nativeDirectoryGuideFor(work),
   '按实际结果交付。遇到阻塞时说明哪一步遇到什么问题，以及已经完成了哪些工作。',
 ].join('\n');
@@ -98,33 +103,58 @@ function prepareTools(tools:NativeTaskTool[]) {
     } catch { throw new TaskFault('已授权工具 '+tool.name+' 的参数定义无效。'); }
   }));
 }
-function toolBridge(tools:ReturnType<typeof prepareTools>, threadId:string, turn:Promise<string>, finished:() => boolean, signal?:AbortSignal) {
+function argumentProblem(error?:ErrorObject) {
+  // Never echo caller values, untrusted property names or schema alternatives to progress logs.
+  const missing=error?.keyword==='required'?error.params.missingProperty:undefined;
+  const pointer=(error?.instancePath??'')+(typeof missing==='string'?'/'+missing:'');
+  const field=/^(?:\/[a-zA-Z0-9_-]{1,48}){1,6}$/.test(pointer)?pointer:'';
+  const expected:Record<string,string>={string:'字符串',number:'数字',integer:'整数',object:'对象',array:'数组',boolean:'布尔值'};
+  const reason=error?.keyword==='type'&&Object.hasOwn(expected,error.params.type)?'必须是'+expected[error.params.type]:
+    error?.keyword==='required'?'缺少必填字段':error?.keyword==='enum'?'不在可选范围内':error?.keyword==='additionalProperties'?'包含未声明的字段':'不符合工具参数定义';
+  return {field,reason};
+}
+
+function toolBridge(tools:ReturnType<typeof prepareTools>, threadId:string, turn:Promise<string>, finished:() => boolean, emit:Emit, signal?:AbortSignal) {
   const replies = new Map<string,{signature:string;reply:Promise<ServerReply>}>();
-  const blocked = () => ({result:{success:false,contentItems:[{type:'inputText',text:'The job does not authorize this tool call.'}]},
-    stop:new TaskFault('原生任务请求的企业工具、参数或调用范围未经授权。')});
+  const invalidCounts=new Map<string,number>();
+  function denied(code:string,message:string,executed:boolean|null):ServerReply {
+    const text=JSON.stringify({code,executed,retryable:false,message});
+    return {result:{success:false,contentItems:[{type:'inputText',text}]},stop:new TaskFault(message)};
+  }
+  const blocked=()=>denied('unauthorized_tool','当前工单未授权该工具或调用范围。',false);
   async function invoke(p:Wire):Promise<ServerReply> {
     const {tool:name,callId} = p;
     if (p.threadId !== threadId || p.namespace !== namespace || typeof name !== 'string' || !safeId(callId) ||
-      !object(p.arguments) || !tools.has(name)) return blocked();
+      !tools.has(name)) return blocked();
     if (p.turnId !== await turn || finished()) return blocked();
     checkSignal(signal);
-    const args = p.arguments, entry = tools.get(name)!;
-    const json = JSON.stringify(args);
-    if (Buffer.byteLength(json) > 256*1024 || !entry.validate(args)) {
+    const entry = tools.get(name)!, args=p.arguments;
+    const json=JSON.stringify(args??null);
+    const sign=sha256(JSON.stringify([name,json])),old=replies.get(callId);
+    if(old)return old.signature===sign?old.reply:denied('call_id_conflict','工具调用标识重复且参数不同，已停止执行。',null);
+    const tooLarge=Buffer.byteLength(json)>256*1024;
+    if(tooLarge || !object(args) || !entry.validate(args)) {
+      const {field,reason}=tooLarge?{field:'',reason:'超过 256 KiB'}:!object(args)?{field:'',reason:'必须是对象'}:argumentProblem(entry.validate.errors?.[0]);
+      const count=(invalidCounts.get(name)??0)+1;
+      invalidCounts.set(name,count);
+      const retryable=count<=workOrderCapabilities.toolResults.invalidArguments.maxCorrections;
+      const message=name+' 参数'+field+' '+reason+'，工具未执行。'+(retryable?'请检查返回值的解析和参数类型，修正后重新调用。':'连续参数错误，已停止本轮调用。');
       entry.tool.onInvalidArguments?.(callId);
-      return blocked();
+      emit({stage:'invalid_arguments',message,tool:name,itemId:callId,threadId});
+      const text=JSON.stringify({code:'invalid_arguments',executed:false,retryable,field,message});
+      const reply:ServerReply={result:{success:false,contentItems:[{type:'inputText',text}]},...(!retryable&&{stop:new TaskFault(message)})};
+      replies.set(callId,{signature:sign,reply:Promise.resolve(reply)});
+      return reply;
     }
-    const sign = sha256(JSON.stringify([name,json])), old = replies.get(callId);
-    if (old) return old.signature === sign ? old.reply : blocked();
+    invalidCounts.delete(name);
     const call = async ():Promise<ServerReply> => {
       try {
         const result = await entry.tool.invoke(args,callId);
-        const text = typeof result === 'string' ? result : JSON.stringify(result ?? null);
+        const text = JSON.stringify(result ?? null);
         if (Buffer.byteLength(text) > 2*1024*1024) throw new Error();
         return {result:{success:true,contentItems:[{type:'inputText',text}]}};
       } catch {
-        return {result:{success:false,contentItems:[{type:'inputText',text:'The granted tool could not complete this request.'}]},
-          stop:new TaskFault('已授权工具 '+name+' 未能完成调用，请核对工单授权和工具回执。')};
+        return denied('execution_unconfirmed','工具 '+name+' 的执行结果无法确认，请核对回执，避免重复执行。',null);
       }
     };
     const reply = call();
@@ -252,9 +282,9 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
         const tools=prepareTools([...(input.tools??[]),...(scriptTool?[scriptTool,temporaryInputTool(work)]:[]),...transactionFileTools(input,work)]);
         const dynamicTools = tools.size ? [{type:'namespace',name:namespace,description:'本工单授权的企业工具和工单操作。',tools:
           [...tools.values()].map(({tool}) => ({type:'function',name:tool.name,description:tool.description,inputSchema:tool.inputSchema}))}] : [];
-        const thread = await rpc.call('thread/start',{cwd:work,runtimeWorkspaceRoots:[work],
+        const thread = await rpc.call('thread/start',{ephemeral:true,cwd:work,runtimeWorkspaceRoots:[work],
           sandbox:'danger-full-access',approvalPolicy:'never',
-          developerInstructions:[instructions(work),await orderPathInstructions()].filter(Boolean).join('\n'),dynamicTools});
+          developerInstructions:[instructions(work),tools.size?nativeToolResultGuide(!!scriptTool):'',await orderPathInstructions()].filter(Boolean).join('\n'),dynamicTools});
         const threadId = wire(thread.thread).id;
         if (!safeId(threadId) || typeof thread.cwd !== 'string' || !samePath(thread.cwd,work) ||
           thread.approvalPolicy !== 'never' || wire(thread.sandbox).type !== 'dangerFullAccess')
@@ -262,7 +292,7 @@ export async function runNativeTask(input:NativeTaskInput):Promise<NativeTaskRes
         const generated = join(home,'generated_images',threadId);
         try { await lstat(generated); throw new TaskFault('原生工具的会话目录已存在，无法确认文件来源。'); }
         catch(e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
-        const tracker = watch(threadId,allowImage,emit), invoke = toolBridge(tools,threadId,bound.promise,tracker.finished,input.signal);
+        const tracker = watch(threadId,allowImage,emit), invoke = toolBridge(tools,threadId,bound.promise,tracker.finished,emit,input.signal);
         rpc.onNotice = tracker.notice;
         rpc.onRequest = async (method,p) => {
           if (method === 'item/tool/call') return invoke(p);

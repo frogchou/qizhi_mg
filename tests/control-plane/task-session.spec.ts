@@ -32,6 +32,14 @@ describe('TaskSessionService', () => {
     expect((await readdir(root)).filter((name) => name.includes('state.') && name !== 'state.json')).toEqual([]);
   });
 
+  it('redacts credentials embedded in progress messages and command arguments',async()=>{
+    const {workspace,session}=await setup();
+    await session.append('task-438c',{kind:'test',message:'密码：LOG-CANARY!',detail:{args:['--password','LOG-CANARY!']}});
+    const text=await readFile(join(workspace.taskRoot('task-438c'),'session','conversation.jsonl'),'utf8');
+    expect(text).not.toContain('LOG-CANARY');
+    expect(text).toContain('[REDACTED]');
+  });
+
   it('refuses secrets in session or state files', async () => {
     const { session } = await setup();
 

@@ -3,6 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+it('keeps stdout and stderr out of logs while preserving the requested result',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'mg-private-log-'));roots.push(root);
+  const cli=join(root,'fake.cjs');
+  await writeFile(cli,`const fs=require('node:fs'), args=process.argv;
+    if(!args.includes('--ephemeral'))process.exit(2);
+    const value='test-canary-734';
+    console.log(value);console.error(value);
+    fs.writeFileSync(args[args.indexOf('--output-last-message')+1],value);`);
+  const got=await new CodexCliRunner({command:process.execPath,commandArgs:[cli]}).run({workspacePath:root,prompt:'查看口令'});
+  expect(got.lastMessage).toBe('test-canary-734');
+  for(const stream of ['stdout','stderr'])expect(await readFile(join(root,'.mg-codex-'+stream+'.log'),'utf8')).not.toContain(got.lastMessage);
+});
+
 import { CodexCliRunner, type CodexRuntimeStatus } from '../../packages/codex-runtime/src/index';
 
 const roots: string[] = [];

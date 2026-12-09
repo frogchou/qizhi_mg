@@ -1,3 +1,4 @@
+import { redactLogData, redactLogText } from './operational-logger.js';
 import type { DataSource } from 'typeorm';
 
 export type TaskActivityInput = {
@@ -62,7 +63,7 @@ export class TaskActivityService {
       `INSERT INTO task_activity_events (task_id, kind, state, message, detail, source)
        VALUES ($1,$2,$3,$4,$5::jsonb,$6)
        RETURNING id, task_id, kind, state, message, detail, source, occurred_at`,
-      [input.taskId, input.kind, input.state ?? null, boundedText(input.message), JSON.stringify(redactOperatorValue(input.detail ?? {})), input.source],
+      [input.taskId, input.kind, input.state ?? null, boundedText(input.message), JSON.stringify(redactOperatorValue(redactLogData(input.detail ?? {}))), input.source],
     );
     const activity = mapRow(rows[0]);
     this.publisher.publish(activity);
@@ -105,6 +106,6 @@ export function redactOperatorValue(value: unknown, depth = 0): unknown {
 const secretKey = /(?:api[_-]?key|authorization|password|secret|token|cookie)/i;
 
 function boundedText(value: string): string {
-  const normalized = value.replace(/\s+/g, ' ').trim();
+  const normalized = redactLogText(value).replace(/\s+/g, ' ').trim();
   return normalized.length <= 2_000 ? normalized : `${normalized.slice(0, 1_999)}…`;
 }

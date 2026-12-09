@@ -31,11 +31,18 @@ it('exposes the sealed bytes in the material directory and binds their digest to
 });
 it('invokes sealed scripts from their host paths and reports only observed exits',async()=>{
   const {work}=await scriptArea();
-  const call=vi.fn().mockResolvedValue({exitCode:7,stdout:'fixture output',stderr:''});
+  let channel='';
+  const call=vi.fn().mockImplementation(async(_method,{command})=>{
+    channel=command.at(-1);
+    expect(JSON.parse(await readFile(channel,'utf8'))).toEqual(['one argument with spaces']);
+    return {exitCode:7,stdout:'fixture output',stderr:''};
+  });
   const report=vi.fn(), issue=vi.fn(), tool=packageScriptTool([script],work,{call},report,issue)!;
   await expect(tool.invoke({path:script.path,args:['one argument with spaces']},'call-1')).resolves.toMatchObject({exitCode:7});
   expect(call).toHaveBeenCalledWith('command/exec',expect.objectContaining({
-    command:['python3',join(work,'inputs','package',script.path),'one argument with spaces']}));
+    command:expect.arrayContaining(['python3',join(work,'inputs','package',script.path)])}));
+  expect(JSON.stringify(call.mock.calls)).not.toContain('one argument with spaces');
+  await expect(readFile(channel)).rejects.toMatchObject({code:'ENOENT'});
   expect(call.mock.calls[0][1]).not.toHaveProperty('permissionProfile');
   expect(report).toHaveBeenCalledWith({path:script.path,sha256:script.sha256,exitCode:7},'call-1');
   call.mockResolvedValue({stdout:'text only'});

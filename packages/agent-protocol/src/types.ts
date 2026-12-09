@@ -11,6 +11,8 @@ export interface ReadyCapability {
   description?: string;
   effect?: 'read' | 'compose' | 'simulate' | 'external_write';
   preferredCapabilities?: string[];
+  /** Released assembly whose worker receives the effective order as originalGoal. */
+  useRuntimeNative?: boolean;
   runtime?: 'codex' | 'pi' | 'native';
   entryCommand?: string[];
   inputSchema: TSchema;

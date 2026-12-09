@@ -3,6 +3,22 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
+  it('keeps an explicit confirmation stage even with a single native worker', async () => {
+    const nodes = [
+      {id:'preview',type:'agent_call',capability:'presentation.create',input:{brief:'仅制作预览，等待确认。'},workspace:{mode:'isolated'}},
+      {id:'confirm',type:'human_interaction',dependsOn:['preview'],interaction:{
+        kind:'confirmation', title:'确认预览',prompt:'是否确认？',responseTarget:'task.session.preview',
+        responseSchema:{type:'object',required:['decision'],additionalProperties:false,properties:{decision:{type:'string',enum:['confirm','revise']}}},
+      }},
+      {id:'finish',type:'end',dependsOn:['confirm']},
+    ];
+    const reply = {...output,nodeReasons:[{nodeId:'preview',reason:'先预览'}],planJson:JSON.stringify({version:'v1',nodes})};
+    const run = vi.fn().mockResolvedValue({lastMessage:JSON.stringify(reply)});
+    const planned = await new CodexPlannerService({run}).plan({task:{id:'order',goal:'制作后请我确认',acceptanceMode:'human_review'},
+      capabilities:[{...capabilities[1],useRuntimeNative:true}],workspacePath:'/tmp/mock'});
+    expect(planned.plan.nodes).toEqual(nodes);
+  });
+
 import type { ReadyCapability } from '../../packages/agent-protocol/src/index';
 import type { CodexRunner } from '../../packages/codex-runtime/src/index';
 import { CodexPlannerService } from '../../apps/control-plane/src/planning/codex-planner.service';
@@ -51,6 +67,35 @@ const output = {
 };
 
 describe('CodexPlannerService', () => {
+  it.each([
+    ['登录后生成并保存密钥，再用密钥登录成功后查询服务版本及运行实例。第 1 次人工补充需求：使用口令 DEMO_ONLY', '仅验证初次登录，不生成密钥。'],
+    ['整理数据，绘制图表并校对，确认前不要发送。', '只检查数据是否可读。'],
+  ])('keeps the complete assignment for one native worker: %s', async (goal, brief) => {
+    const worker = { ...capabilities[1], useRuntimeNative:true, inputSchema:Type.Object({brief:Type.String(),referenceMaterials:Type.Array(Type.String())}) };
+    const node = {id:'work',type:'agent_call',capability:worker.capability,input:{brief,referenceMaterials:[]},
+      workspace:{mode:'isolated'},taskInputBindings:[{target:'referenceMaterials',inputId:'doc',format:'task_input_paths'}]};
+    const reply = {...output,summary:brief,nodeReasons:[{nodeId:'work',reason:brief}],
+      planJson:JSON.stringify({version:'v1',nodes:[node,{id:'finish',type:'end',dependsOn:['work']}]})};
+    const run = vi.fn().mockResolvedValue({lastMessage:JSON.stringify(reply)});
+    const plan = (capability:ReadyCapability) => new CodexPlannerService({run}).plan({
+      task:{id:'order',goal,acceptanceMode:'human_review',revisionNumber:1}, capabilities:[capability], workspacePath:'/tmp/mock',
+    });
+    const planned = await plan(worker);
+    expect(planned.plan.nodes[0]).toMatchObject({...node,input:{brief:expect.stringContaining('originalGoal'),referenceMaterials:[]}});
+    expect(JSON.stringify(planned)).not.toContain(brief);
+    expect(JSON.stringify(planned)).not.toContain('DEMO_ONLY');
+    expect(run.mock.calls[0][0].prompt).toContain(goal);
+    expect(run.mock.calls[0][0].prompt).toContain('逐项覆盖');
+    expect((await plan(capabilities[1])).plan.nodes[0]).toEqual(node);
+  });
+
+  it('retains separate assignments when multiple workers share a goal', async () => {
+    const run = vi.fn().mockResolvedValue({lastMessage:JSON.stringify(output)});
+    const planned = await new CodexPlannerService({run}).plan({task:{id:'order',goal:'先查再制作',acceptanceMode:'human_review'},
+      capabilities:capabilities.map(c=>({...c,useRuntimeNative:true})),workspacePath:'/tmp/mock'});
+    expect(planned.plan).toEqual(JSON.parse(output.planJson));
+  });
+
   it('passes only the ready capability catalog to Codex and returns a constrained Chinese planning summary', async () => {
     const runner: CodexRunner = { run: vi.fn().mockResolvedValue({ lastMessage: JSON.stringify(output) }) };
     const planner = new CodexPlannerService(runner);
@@ -78,7 +123,8 @@ describe('CodexPlannerService', () => {
     expect(prompt).toContain('taskInputBindings');
     expect(prompt).toContain('节点分工中的前提须有来源');
     expect(prompt).toContain('未经核实的假设仅列入 assumptions 或 risks');
-    expect(prompt).toContain('既有的授权、保密和审计规则');
+    expect(prompt).toContain('可直接用脚本参数传入');
+    expect(prompt).toContain('进度和日志不记录密码');
   });
 
   it('shows a metadata-only list of frozen task materials to the planner', async () => {

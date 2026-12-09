@@ -23,3 +23,13 @@ describe('OperationalLogger', () => {
     }));
   });
 });
+it('redacts password syntax and argument lists without changing the delivery',()=>{
+  const write=vi.fn(), logger=new OperationalLogger({write});
+  const detail={line:'服务器 密码：Demo@_07! 端口：22',command:'run --password "two words!" --host x',
+    nested:[{密码:'nested-value',args:['--password','pa$$ with spaces','--flag']}],json:'{"password":"json-value"}'};
+  logger.info('deployment','check',{detail});
+  const out=write.mock.calls[0][0];
+  expect(out).not.toMatch(/Demo@|two words|nested-value|pa\$\$|json-value/);
+  expect(out).toContain('端口');
+  expect(detail.nested[0].args[1]).toBe('pa$$ with spaces');
+});

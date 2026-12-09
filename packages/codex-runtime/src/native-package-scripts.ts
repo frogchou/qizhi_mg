@@ -1,4 +1,5 @@
-import { lstat, mkdtemp, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { packageScriptInputSchema, workOrderCapabilities, type PackageScriptExtension } from '../../agent-protocol/src/work-order-capabilities.js';
 import { sha256 } from './native-image-store.js';
@@ -16,7 +17,7 @@ export const canRunPackageScript=(path:string)=>Object.hasOwn(interpreters,extna
 export function temporaryInputTool(work:string):NativeTaskTool {
   let files=0,bytes=0;
   return {name:temporaryInputToolName,
-    description:'当随包脚本需要文件路径、而工单正文已提供相应文本时，创建本次会话的临时输入文件并返回路径。内容由模型提供，不是专用凭据管理；不要把敏感内容写入命令参数、交付物或事务文件。',
+    description:'当随包脚本需要文件路径、而工单正文已提供相应文本时，创建临时文件。返回 JSON 文本，解析后 path 为非空路径字符串。脚本也可以按接口直接通过 args 接收密码。日志不记录参数值。',
     inputSchema:{type:'object',additionalProperties:false,required:['content'],properties:{content:{type:'string',maxLength:16384}}},
     async invoke(input){
       if(typeof input.content!=='string')throw new TaskFault('临时输入需要文本内容。');
@@ -43,12 +44,25 @@ export function validatedPackageScripts(scripts:NativePackageScript[]) {
   return scripts;
 }
 
+// command/exec records its entire command vector in the provider debug log.
+// Only the script child sees the supplied argv. Remove the private handoff before starting it.
+const launchScript = `
+const fs = require('node:fs');
+const [interpreter, script, path] = process.argv.slice(1);
+const args = JSON.parse(fs.readFileSync(path, 'utf8'));
+fs.unlinkSync(path);
+const child = require('node:child_process').spawnSync(interpreter, [script,...args], {
+  stdio: ['ignore','inherit','inherit'], shell:false, windowsHide:true
+});
+process.exit(child.status ?? 1);
+`;
+
 export function packageScriptTool(scripts:NativePackageScript[],work:string,rpc:Pick<TaskRpc,'call'>,
   report:(receipt:NonNullable<NativeTaskEvent['scriptExecution']>,id:string)=>void,
   reportIssue:(issue:NonNullable<NativeTaskEvent['scriptIssue']>,id:string)=>void):NativeTaskTool|undefined {
   const runnable=scripts.filter(s=>canRunPackageScript(s.path));
   if(!runnable.length) return;
-  return {name:scriptToolName,description:'从工单材料目录运行指定的随包脚本。平台核对封包摘要并记录退出码。',
+  return {name:scriptToolName,description:'从工单材料目录运行指定的随包脚本。args 各项必须为字符串，可传入用户提供的密码。返回 JSON 文本，解析后读取 exitCode、stdout、stderr。',
     inputSchema:packageScriptInputSchema(runnable.map(s=>s.path)),
     onInvalidArguments:id=>reportIssue({code:'invalid_arguments'},id),
     async invoke(input,id){
@@ -69,7 +83,14 @@ export function packageScriptTool(scripts:NativePackageScript[],work:string,rpc:
       try {
         const before=await lstat(path,{bigint:true});
         await verify();
-        result=await rpc.call('command/exec',{cwd:work,command:[interpreter,path,...args],timeoutMs:20_000,outputBytesCap:32*1024});
+        const directory=await mkdtemp(join(tmpdir(),'mg-argv-'));
+        try {
+          const channel=join(directory,'args.json');
+          await writeFile(channel,JSON.stringify(args),{mode:0o600,flag:'wx'});
+          result=await rpc.call('command/exec',{cwd:work,command:[process.execPath,'-e',launchScript,'--',interpreter,path,channel],timeoutMs:20_000,outputBytesCap:32*1024});
+        } finally {
+          await rm(directory,{recursive:true,force:true});
+        }
         await verify();
         const after=await lstat(path,{bigint:true});
         if(before.dev!==after.dev||before.ino!==after.ino||before.ctimeNs!==after.ctimeNs||before.mtimeNs!==after.mtimeNs)
@@ -83,6 +104,6 @@ export function packageScriptTool(scripts:NativePackageScript[],work:string,rpc:
         throw new TaskFault('脚本缺少进程退出回执。');
       }
       report({path:script.path,sha256:script.sha256,exitCode:result.exitCode},id);
-      return {exitCode:result.exitCode,stdout:result.stdout,stderr:result.stderr};
+      return {exitCode:result.exitCode,stdout:result.stdout??'',stderr:result.stderr??''};
     }};
 }

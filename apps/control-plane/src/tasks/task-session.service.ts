@@ -1,3 +1,4 @@
+import { redactLogData } from '../observability/operational-logger.js';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -16,7 +17,7 @@ export class TaskSessionService {
     rejectSecrets(entry);
     const path = await this.workspaces.resolveTaskPath(taskId, join('session', 'conversation.jsonl'));
     await mkdir(dirname(path), { recursive: true });
-    await appendFile(path, `${JSON.stringify({ ...entry, occurredAt: new Date().toISOString() })}\n`, 'utf8');
+    await appendFile(path, `${JSON.stringify(redactLogData({ ...entry, occurredAt: new Date().toISOString() }))}\n`, 'utf8');
   }
 
   public async writeStateSnapshot(taskId: string, snapshot: Record<string, unknown>): Promise<void> {
@@ -33,7 +34,7 @@ export class TaskSessionService {
     const path = await this.workspaces.resolveTaskPath(taskId, 'state.json');
     const temporary = `${path}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temporary, `${JSON.stringify({ ...snapshot, updatedAt: new Date().toISOString() }, null, 2)}\n`, {encoding:'utf8',flag:'wx'});
+      await writeFile(temporary, `${JSON.stringify(redactLogData({ ...snapshot, updatedAt: new Date().toISOString() }), null, 2)}\n`, {encoding:'utf8',flag:'wx'});
       await rename(temporary, path);
     } finally {
       await rm(temporary,{force:true});

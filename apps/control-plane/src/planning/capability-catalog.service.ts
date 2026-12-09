@@ -22,6 +22,7 @@ type ReadyVersionRow = {
   version: string;
   displayName: string;
   manifest: PersistedManifest;
+  useRuntimeNative?: boolean;
 };
 
 /**
@@ -35,9 +36,12 @@ export class CapabilityCatalogService {
   public async listReady(versionIds?:string[]): Promise<ReadyCapability[]> {
     const rows = await this.dataSource.query<ReadyVersionRow[]>(`
       SELECT DISTINCT ON (v.agent_id)
-        v.agent_id AS "agentId", v.version, a.display_name AS "displayName", v.manifest
+        v.agent_id AS "agentId", v.version, a.display_name AS "displayName", v.manifest,
+        c.config->'useRuntimeNative' = 'true'::jsonb AS "useRuntimeNative"
       FROM agent_versions v
       JOIN agents a ON a.id = v.agent_id
+      LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
+      LEFT JOIN assembly_candidates c ON c.id=rel.candidate_id AND c.package_digest=rel.package_digest
       WHERE v.status = 'ready' AND ($1::text[] IS NULL OR v.id=ANY($1))
       ORDER BY v.agent_id, v.approved_at DESC NULLS LAST, v.created_at DESC,v.id
     `,[versionIds??null]);
@@ -76,6 +80,7 @@ export class CapabilityCatalogService {
         version: row.version,
         displayName: row.displayName,
         runtime: manifest.runtime,
+        ...(row.useRuntimeNative ? {useRuntimeNative:true} : {}),
         entryCommand: Array.isArray(manifest.entryCommand) ? manifest.entryCommand : undefined,
         capability: declaration.name,
         description: declaration.description,

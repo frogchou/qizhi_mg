@@ -27,13 +27,14 @@ function image(id, bad=false) {
   item('started',{type:'imageGeneration',id,status:'in_progress'});
   item('completed',{type:'imageGeneration',id,status:'completed',savedPath:path.join(bad ? path.join(work,'outputs') : dest,id+'.png')});
 }
+let payloadPath;
 function finish() {
   if (mode === 'hang') return;
   if (mode === 'lost') return process.exit(7);
   if (mode === 'approval') return send({id:40,method:'item/permissions/requestApproval',params:ids});
   if (mode === 'ask') return send({id:42,method:'item/tool/requestUserInput',params:{...ids,itemId:'user-question-1',
     questions:[{id:'length',header:'报告篇幅',question:'需要多长的报告？',options:[{label:'一页'},{label:'三页'}]}]}});
-  if (mode === 'temporary-input') return send({id:200,method:'item/tool/call',params:{...ids,callId:'temporary-input-1',
+  if (['temporary-input','correct-input'].includes(mode)) return send({id:200,method:'item/tool/call',params:{...ids,callId:'temporary-input-1',
     namespace:'middleground',tool:'create_temporary_input_file',arguments:{content:'fixture-only-secret'}}});
   if (['tool','wrong-scope','undeclared','bad-arguments','tool-failure','duplicate'].includes(mode)) {
     const p={...ids,callId:'business-call-1',namespace:'middleground',tool:mode==='undeclared' ? 'other' : dynamic[0]?.tools[0]?.name,
@@ -74,14 +75,29 @@ lines.on('line', line => {
   const msg=JSON.parse(line), p=msg.params || {};
   if (!msg.method) {
     trace({response:msg.id,success:msg.result?.success,denied:msg.result?.permissions});
-    if (mode==='temporary-input' && msg.id===200 && msg.result?.success) {
+    if (['temporary-input','correct-input'].includes(mode) && msg.id===200 && msg.result?.success) {
       const {path:inputPath}=JSON.parse(msg.result.contentItems[0].text);
       if (typeof inputPath!=='string' || !inputPath.startsWith(path.join(work,'inputs','.mg-transient-'))) return process.exit(8);
       if (fs.readFileSync(inputPath,'utf8')!=='fixture-only-secret') return process.exit(9);
+      payloadPath=inputPath;
+      if(mode==='correct-input')return send({id:202,method:'item/tool/call',params:{...ids,callId:'bad-path',namespace:'middleground',
+        tool:'run_package_script',arguments:{path:'scripts/report.py',args:['--payload-file',null]}}});
       return send({id:201,method:'item/tool/call',params:{...ids,callId:'run-with-input-1',namespace:'middleground',
         tool:'run_package_script',arguments:{path:'scripts/report.py',args:['--password-file',inputPath]}}});
     }
-    if (mode==='temporary-input' && msg.id===201 && msg.result?.success) { emitMessage('临时输入已交给脚本。'); end(); }
+    if(mode==='correct-input'&&msg.id===202){
+      const issue=JSON.parse(msg.result.contentItems[0].text);
+      if(msg.result.success||issue.code!=='invalid_arguments'||issue.field!=='/args/1'||issue.executed!==false||!issue.retryable)process.exit(11);
+      return send({id:201,method:'item/tool/call',params:{...ids,callId:'fixed-path',namespace:'middleground',
+        tool:'run_package_script',arguments:{path:'scripts/report.py',args:['--payload-file',payloadPath]}}});
+    }
+    if(mode==='bad-arguments'&&msg.id>=100&&msg.id<103&&!msg.result?.success){
+      const issue=JSON.parse(msg.result.contentItems[0].text);
+      if(!issue.retryable||issue.field!=='/topic')return process.exit(12);
+      return send({id:msg.id+1,method:'item/tool/call',params:{...ids,callId:'retry-'+msg.id,namespace:'middleground',
+        tool:'lookup',arguments:{topic:3}}});
+    }
+    if (['temporary-input','correct-input'].includes(mode) && msg.id===201 && msg.result?.success) { emitMessage('临时输入已交给脚本。'); end(); }
     if(msg.id===42 && Object.keys(msg.result?.answers ?? {}).length===0) { emitMessage('已登记问题，正在等待用户答复。'); end(); }
     if ((msg.id===100 || msg.id===101) && msg.result?.success) {
       toolResultCount++;
@@ -94,7 +110,7 @@ lines.on('line', line => {
   switch (msg.method) {
     case 'initialize': return reply({codexHome:home,platformOs:process.platform});
     case 'command/exec': {
-      const inputPath=p.command.at(-1);
+      const inputPath=JSON.parse(fs.readFileSync(p.command.at(-1),'utf8')).at(-1);
       return reply({exitCode:fs.readFileSync(inputPath,'utf8')==='fixture-only-secret'?0:1,stdout:'done',stderr:''});
     }
     case 'account/read': {

@@ -1,11 +1,26 @@
 // The parent supervises this process group and keeps the existing heartbeat and cancellation protocol.
 import { Codex } from '@openai/codex-sdk';
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { text } from 'node:stream/consumers';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const job = JSON.parse(await text(process.stdin));
-const codex = new Codex({codexPathOverride:job.executable, configOverrides:job.configOverrides});
+// The pinned SDK has no ephemeral thread option. Preserve its argv and add the CLI flag on Linux workers.
+const shim = process.platform==='linux' ? await mkdtemp(join(tmpdir(),'mg-private-cli-')) : undefined;
+try {
+  let executable=job.executable;
+  if(shim){
+    executable=join(shim,'codex');
+    await writeFile(executable,'#!/bin/sh\n[ "$1" = exec ] || exit 64\nshift\nexec "$MG_CODEX_EXECUTABLE" exec --ephemeral "$@"\n',{mode:0o700});
+  }
+  await run(new Codex({codexPathOverride:executable,configOverrides:job.configOverrides,
+    ...(shim?{env:{...process.env,MG_CODEX_EXECUTABLE:job.executable||'codex'}}:{})}));
+} finally {
+  if(shim) await rm(shim,{recursive:true,force:true});
+}
+async function run(codex) {
 const thread = codex.startThread({
   workingDirectory:process.cwd(),
   skipGitRepoCheck:true,
@@ -40,3 +55,4 @@ for await (const event of events) {
   }
 }
 if (!completed) throw new Error('Codex 未返回完成回执。');
+}

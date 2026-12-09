@@ -5,7 +5,7 @@ import type { DataSource } from 'typeorm';
 
 import { AgentEventSchema, type AgentEvent } from '../../../../packages/agent-protocol/src/index.js';
 import { TaskActivityService } from '../observability/task-activity.service.js';
-import { OperationalLogger } from '../observability/operational-logger.js';
+import { OperationalLogger, redactLogData } from '../observability/operational-logger.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 
 @Injectable()
@@ -26,7 +26,7 @@ export class InstanceEventsService {
         AND a.state='leased' AND a.lease_expires_at>now() FOR UPDATE OF a`,[instanceId,event.leaseToken]);
       if (!rows[0]) throw new ForbiddenException('Instance does not hold the active lease.');
       try {
-        await manager.query('INSERT INTO task_events (instance_id,sequence,event_type,payload) VALUES ($1,$2,$3,$4::jsonb)',[instanceId,event.sequence,event.type,JSON.stringify(event.payload)]);
+        await manager.query('INSERT INTO task_events (instance_id,sequence,event_type,payload) VALUES ($1,$2,$3,$4::jsonb)',[instanceId,event.sequence,event.type,JSON.stringify(redactLogData(event.payload))]);
       } catch(error) { if(isUniqueViolation(error)) throw new ConflictException('Duplicate event sequence for instance.'); throw error; }
       if(event.type==='checkpoint') await manager.query('INSERT INTO task_checkpoints (id,task_attempt_id,checkpoint) VALUES ($1,$2,$3::jsonb)',[randomUUID(),rows[0].id,JSON.stringify(event.payload)]);
       await manager.query("UPDATE task_attempts SET last_heartbeat_at=now(),lease_expires_at=now()+interval '10 minutes',updated_at=now() WHERE id=$1",[rows[0].id]);

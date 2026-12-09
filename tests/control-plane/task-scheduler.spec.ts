@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source';
-import { TaskSchedulerService, type NodeManagerLauncher } from '../../apps/control-plane/src/tasks/task-scheduler.service';
+import { previousDeliveryContext, TaskSchedulerService, type NodeManagerLauncher } from '../../apps/control-plane/src/tasks/task-scheduler.service';
 import { TaskSessionService } from '../../apps/control-plane/src/tasks/task-session.service';
 import { TaskInteractionService } from '../../apps/control-plane/src/tasks/task-interaction.service';
 import { TaskWorkspaceService } from '../../apps/control-plane/src/tasks/task-workspace.service';
@@ -68,6 +68,17 @@ describe('TaskSchedulerService', () => {
     expect(launcher.startInstance).toHaveBeenCalledTimes(2);
     expect(await dataSource.query("SELECT id FROM task_attempts WHERE state='cancelled'")).toHaveLength(2);
   });
+  it('uses only the matching revision answers as history, without previous planner restrictions', async () => {
+    await environment();
+    const history = {answers:[{node:'a',answer:'上轮已提交，回执 33'}],planner:{summary:'只检查，禁止后续操作'}};
+    await dataSource.query(`INSERT INTO task_revisions(id,task_id,revision_number,decision,message,upload_ids,input_ids,idempotency_key,effective_goal,previous_delivery)
+      VALUES(gen_random_uuid(),'task-438c',1,'amend','补充','{}','{}','test','目标',$1)`,[JSON.stringify(history)]);
+    const context = await previousDeliveryContext(dataSource,'task-438c',1);
+    expect(context).toContain('上轮已提交，回执 33');
+    expect(context).not.toContain('只检查');
+    expect(await previousDeliveryContext(dataSource,'task-438c',2)).toBe('');
+  });
+
   it('records a readable activity when an independent agent is launched', async () => {
     const { scheduler, activities } = await environment();
 

@@ -51,8 +51,8 @@ describe('native task session', () => {
     expect(methods.filter(m=>m==='account/read')).toHaveLength(2);
     expect(methods).not.toContain('turn/start');
   });
-  it('provides a temporary input file for a bundled script and removes it after the session',async()=>{
-    mode='temporary-input';
+  it.each(['temporary-input','correct-input'])('hands a validated path to a script exactly once: %s',async scenario=>{
+    mode=scenario;
     const content='print("fixture")\n';
     const script={path:'scripts/report.py',content,sha256:sha256(content)};
     const events:NativeTaskEvent[]=[];
@@ -61,6 +61,21 @@ describe('native task session', () => {
     const log=await history();
     const tools=log.find(r=>r.method==='thread/start').params.dynamicTools[0].tools;
     expect(tools.map((t:{name:string})=>t.name)).toEqual(expect.arrayContaining(['create_temporary_input_file','run_package_script']));
+    const start=log.find(r=>r.method==='thread/start').params;
+    expect(start.ephemeral).toBe(true);
+    expect(start.developerInstructions).toContain('脚本支持的命令行参数');
+    expect(start.developerInstructions).toContain('交付');
+    expect(start.developerInstructions).toContain('逐项核对 originalGoal');
+    expect(start.developerInstructions).toContain('不代替其他节点');
+    expect(JSON.stringify(tools)).not.toContain('不要把敏感内容写入命令参数');
+    expect(start.developerInstructions).toContain('JSON.parse');
+    expect(start.developerInstructions).toContain('invalid_arguments');
+    expect(tools.find((t:{name:string})=>t.name==='create_temporary_input_file').description).toContain('path');
+    expect(log.filter(r=>r.method==='command/exec')).toHaveLength(1);
+    if(mode==='correct-input'){
+      expect(log.some(r=>r.response===202&&!r.success)).toBe(true);
+      expect(events.some(e=>e.message.includes('/args/1')&&e.message.includes('字符串'))).toBe(true);
+    }
     expect(log.some(r=>r.response===201&&r.success)).toBe(true);
     expect(JSON.stringify(events)).not.toContain('fixture-only-secret');
     expect(await readdir(workspacePath)).not.toContainEqual(expect.stringMatching(/^materials-/));
@@ -247,6 +262,7 @@ describe('native task session', () => {
     const err=await runNativeTask(input).catch(e=>e);
     expect(err).toMatchObject({retrySafe:false});expect(err.message).not.toContain('private-fixture-secret');
     expect(invoke).toHaveBeenCalledTimes(scenario==='tool-failure'?1:0);
+    if(scenario==='bad-arguments')expect(err.message).toContain('/topic');
     if(scenario==='approval') expect((await history()).find(r=>r.response===40)?.denied).toEqual({});
     mode='text';
     await expect(runNativeTask(input)).rejects.toMatchObject({retrySafe:false});
