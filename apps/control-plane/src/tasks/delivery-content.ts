@@ -111,6 +111,13 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
     .filter(n => (!n.state || n.state === 'completed') && object(n.output).status !== 'failed');
   const normalized = current.map(n => ({ id: text(n.id), nodeKey: text(n.node_key ?? n.nodeKey),
     capability: text(n.capability) || null, output: object(n.output), dependsOn: strings(n.depends_on ?? n.dependsOn) }));
+  for (const node of input.nodes) {
+    if (!plan || (node.plan_id ?? node.planId) !== plan.id || node.state !== 'failed') continue;
+    const result = object(object(node.output).output);
+    if (result.failureStage === 'artifact_archive' && text(result.completedText)) {
+      delivery.answers.push({nodeKey:text(node.node_key ?? node.nodeKey),title:'智能体执行回报（文件归档失败）',body:text(result.completedText),format:'markdown'});
+    }
+  }
   const selected = selectDeliveryNodes(normalized);
   const titles: Record<string, string> = { 'document.analyze': '文件分析与用途说明', 'quality.define_and_verify': '文档分析与审阅结论',
     'presentation.create': '演示文稿', 'web.research': '资料研究', 'knowledge.retrieve': '知识检索结果' };

@@ -1,3 +1,4 @@
+import { archiveFailureMessage } from '../../../../packages/agent-protocol/src/delivery.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -29,6 +30,7 @@ export type NodeManagerLauncher = {
 
 export type SchedulerConfig = {
   workspaceRoot: string;
+  knowledge?:import('../knowledge/hub.js').KnowledgeHub;
   callbackBaseUrl: string;
   runtimeRoot?: string;
   leaseSeconds?: number;
@@ -144,7 +146,8 @@ export class TaskSchedulerService {
       return;
     }
     if (failed.some(n=>n.capability!=='research.web' && !n.nodeKey.startsWith('supplement-')) || (failed.length && !plan.plan.nodes.some(n=>n.id.startsWith('supplement-')))) {
-      await this.finishTask(task, 'failed', '有智能体节点执行失败，任务已停止。');
+      const reason = failed.map(n => archiveFailureMessage(n.output?.output)).find(Boolean);
+      await this.finishTask(task, 'failed', reason ?? '有智能体节点执行失败，任务已停止。');
       return;
     }
 
@@ -370,7 +373,7 @@ export class TaskSchedulerService {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
         ...(supportsWorkOrderContext ? { workOrderContext: assembled ? guideContext : workOrderContext } : {}),
-        input: executionInput, ...(native ? {originalGoal:task.goal} : {}),
+        input: executionInput, ...(native && this.config.knowledge && runtimeNativeScope(scopes,nativeRuntimeEnabled()) ? {knowledgeTools:true}:{}), ...(native ? {originalGoal:task.goal} : {}),
         ...(materialized.taskInputs.length ? { taskInputs: materialized.taskInputs } : {}), callback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/events` },
         resultCallback: { url: `${this.config.callbackBaseUrl}/internal/v1/instances/${instanceId}/result` }, deadlineAt,
         ...(materialized.artifactInputs.length && version?.features?.includes('verified_files') ? {artifactInputs:materialized.artifactInputs} : {}),
@@ -378,8 +381,9 @@ export class TaskSchedulerService {
       };
       const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope, task.revisionNumber, guideContext);
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
-      const datasetScope=scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
-      if(scopes.length&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
+      const primary=usesRagflow&&this.config.knowledge?(await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id):undefined;
+      const datasetScope=primary?primary.filter(id=>(task.datasetIds===null||task.datasetIds.includes(id))&&scopes.every(s=>s.config.datasetIds.includes(id))):scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
+      if((primary||scopes.length)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
       const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
         nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()));
       attemptId = randomUUID();
@@ -562,7 +566,7 @@ export class TaskSchedulerService {
       for (const key of ['RAGFLOW_BASE_URL', 'RAGFLOW_API_KEY', 'RAGFLOW_DATASET_IDS']) {
         if (this.config.environment?.[key] !== undefined) values[key] = this.config.environment[key];
       }
-      if (datasetScope) values.RAGFLOW_DATASET_IDS = (values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
+      if (datasetScope) values.RAGFLOW_DATASET_IDS = this.config.knowledge?datasetScope.join(','):(values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
     }
     const body = 'MG_NODE_JOB_ENVIRONMENT=' + quoteEnvironment(JSON.stringify(values)) + '\n';
     await writeFile(path, body, { encoding: 'utf8', mode: 0o600 });

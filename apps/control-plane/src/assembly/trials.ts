@@ -174,7 +174,7 @@ export class AssemblyTrials {
         prepared=true;
         await manager.query(`INSERT INTO tasks(id,goal,acceptance_mode,state,workspace_path,source_system,authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id)
           VALUES($1,$2,'platform_auto','assembly_preparing',$3,'qizhi_desktop',$4,$5,$6,$7::jsonb,$8,$9)`,
-          [taskId,goal,workspace.root,[trialCapability,...grants],grants,config.datasetIds,JSON.stringify(versions),config.mcpTools,transactionId]);
+          [taskId,goal,workspace.root,[trialCapability,...grants],grants,config.useRuntimeNative&&!config.datasetIds.length?null:config.datasetIds,JSON.stringify(versions),config.mcpTools,transactionId]);
         await manager.query(`INSERT INTO assembly_runs(id,candidate_id,task_id,package_digest,request_key,fingerprint) VALUES($1,$2,$3,$4,$5,$6)`,[runId,candidateId,taskId,candidate.package_digest,requestKey,digest]);
         await enqueue(manager,draftId,candidate.revision,'trial',runId,payload,{description:'',config,messages:[],taskId,candidateId,goal,inputIds,input,
           ...(inputOwner!==TASK_INPUT_OWNER && {inputOwner}),

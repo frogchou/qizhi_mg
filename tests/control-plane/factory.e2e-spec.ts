@@ -50,9 +50,11 @@ describe('authenticated factory projections', () => {
   afterAll(async () => { await app?.close(); if (db.isInitialized) await db.destroy(); });
 
   it('requires the operator token for every projection, validates paging and cursors', async () => {
-    for (const page of ['overview','tasks','agents','quality','assets','runtimes','sources','monitor','deliveries','changes']) {
+    for (const page of ['overview','tasks','agents','quality','assets','knowledge-systems','runtimes','sources','monitor','deliveries','changes']) {
       expect((await app.inject({ method: 'GET', url: '/v1/factory/' + page })).statusCode).toBe(401);
     }
+    expect((await app.inject({method:'POST',url:'/v1/factory/knowledge-systems',payload:{action:'refresh'}})).statusCode).toBe(401);
+    expect((await app.inject({method:'POST',url:'/internal/v1/instances/invalid/knowledge',payload:{leaseToken:'expired',tool:'knowledge_systems_list',args:{}}})).statusCode).toBe(403);
     for (const path of ['tasks?limit=-1','monitor?offset=0.5','changes?after=not-a-cursor','changes?waitMs=25001']) {
       expect((await app.inject({ method: 'GET', url: '/v1/factory/' + path, headers })).statusCode).toBe(400);
     }

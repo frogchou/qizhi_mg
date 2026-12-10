@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { DataSource } from 'typeorm';
-import { compatibleEnvironment, readSnapshot, verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
+import { compatibleEnvironment, verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 import { AssemblyService } from '../assembly/assembly.service.js';
 import { lockedRow } from '../assembly/resources.broker.js';
 import { AssemblyResourcesService } from '../assembly/resources.service.js';
@@ -75,9 +75,7 @@ export class PlatformReleases {
     try {
       const bundle=await extractCandidateArchive(archive,stage,digest);
       if(bundle.config.agentId!==ref.agentId || bundle.config.version!==ref.version) throw new BadRequestException('封存包身份与发布请求不一致。');
-      const files=await readSnapshot(stage,digest);
-      const inputSchema=JSON.parse(files.get('schemas/input.schema.json')!.toString('utf8'));
-      const resultSchema=JSON.parse(files.get('schemas/result.schema.json')!.toString('utf8'));
+      const {inputSchema,resultSchema}=bundle;
       assertSupportedCapabilitySchemas(inputSchema,resultSchema);
       const known=await this.db.query<ReleaseStatus[]>(externalReleaseView,[ref.agentId,ref.version]);
       if(!known.length) await checkPlatformPackageResources(bundle,this.resources,this.assemblies);

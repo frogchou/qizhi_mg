@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { Value } from '@sinclair/typebox/value';
-import { deliveryFileError } from '../../../../packages/agent-protocol/src/delivery.js';
+import { archiveFailureMessage, deliveryFileError } from '../../../../packages/agent-protocol/src/delivery.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -68,8 +68,9 @@ export class InstanceResultsService {
       if (!changed) throw new ConflictException('Attempt is no longer active.');
       await manager.query("UPDATE task_nodes SET state=$2, output=$3::jsonb, updated_at=now() WHERE id=$1", [row.nodeId, nodeState, JSON.stringify(result)]);
     });
-    await this.sessions.append(row.taskId, { kind: 'node_result_received', message: result.status === 'succeeded' ? '智能体已返回可验证结果。' : '智能体报告执行失败。', detail: { nodeId: row.nodeId, artifactCount: result.artifacts.length, riskCount: result.risks.length } });
-    await this.activities.append({ taskId: row.taskId, kind: 'agent_result', state: nodeState, message: result.status === 'succeeded' ? '智能体已返回可验证结果。' : '智能体报告执行失败。', detail: { instanceId, nodeId: row.nodeId, artifactCount: result.artifacts.length, riskCount: result.risks.length }, source: 'agent' });
+    const resultMessage = result.status === 'succeeded' ? '智能体已返回可验证结果。' : archiveFailureMessage(result.output) ?? '智能体报告执行失败。';
+    await this.sessions.append(row.taskId, { kind: 'node_result_received', message: resultMessage, detail: { nodeId: row.nodeId, artifactCount: result.artifacts.length, riskCount: result.risks.length } });
+    await this.activities.append({ taskId: row.taskId, kind: 'agent_result', state: nodeState, message: resultMessage, detail: { instanceId, nodeId: row.nodeId, artifactCount: result.artifacts.length, riskCount: result.risks.length }, source: 'agent' });
     this.logger.info('instance_result', 'accepted', { taskId: row.taskId, nodeId: row.nodeId, instanceId, detail: { state: nodeState, artifactCount: result.artifacts.length, riskCount: result.risks.length } });
     return { accepted: true, taskId: row.taskId };
   }

@@ -1,3 +1,4 @@
+import { maxCandidateArchiveBytes } from '../../../../packages/agent-protocol/src/candidate-assets.js';
 import { AgentManifestSchema } from '../../../../packages/agent-protocol/src/index.js';
 import { workOrderCapabilities } from '../../../../packages/agent-protocol/src/work-order-capabilities.js';
 import { workOrderDirectories } from '../../../../packages/agent-protocol/src/work-order-directories.js';
@@ -12,7 +13,7 @@ export function integrationContract<T>(options:T) {
   const roles=platformRoles();
   return {apiVersion:1,role:roles.includes('production')?'production':roles[0],...(roles.length>1 && {supportedRoles:roles}),options,
     agentRules:{manifestSchema:AgentManifestSchema,configSchema:Config,sdkDeclaration:sdkText,build,
-      archive:{format:'zip',encoding:'base64',maxBytes:11*1024*1024,digest:'seal.json#packageDigest'}},
+      archive:{format:'zip',encoding:'base64',maxBytes:maxCandidateArchiveBytes,digest:'seal.json#packageDigest'}},
     releases:{evidenceModes:['verified_trial','manual_review'],manualTestStates,initialStatus:'pending_review'},
     workspaces:workOrderDirectories,transactions:workOrderCapabilities};
 }

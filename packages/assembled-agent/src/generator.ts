@@ -157,7 +157,7 @@ export async function proposeConfig(input:{description:string;config?:unknown;me
     'criteria 用几句简短的话概括用户明确希望这个包做到什么。只保留当前委托承诺的结果；用途已说明期望时也可以填空数组。不引入额外行业规则、评分表、测试阶段或证明材料，不替运行时设计自检。',
     '信息足够时 kind=draft，question=null，config 填完整。displayName 是中文显示名。capability 是规划器使用的英文小写点分机器标识，如报价核对用 enterprise.quote.reconcile、库存比对用 enterprise.inventory.compare。该字段不得使用中文、空格或自然语言。每段以英文小写字母开头，可含数字或下划线，至少两段，不能以 platform. 开头。根据本次实际工作取名。',
     'agentId 用英文小写字母开头，以小写字母、数字和单个连字符组成，如 inventory-check。不要使用平台保留的 mg- 前缀。version 为不带前导零的三段数字，如 1.0.0。capabilities 是可选子能力，不得包含自身 capability。',
-    'resources 相关字段只能建议候选目录中存在的精确标识（精选资源 id@version）；未选知识库数组为空。保留已有手工决定。工作流程应说明需要的输入、工作步骤和预期交付。',
+    'resources 相关字段只能建议候选目录中存在的精确标识（精选资源 id@version）；原生会话默认使用运行时可用的知识库工具，自主选库、多次检索和核对来源；仅当用户明确限制范围时填写 datasetIds，未选知识库数组为空。保留已有手工决定。工作流程应说明需要的输入、工作步骤和预期交付。',
     '用户明确要求在智能体包中内置脚本时，将每个要求的实际文件列入 config.bundledScriptPaths，放在 scripts/ 下。尊重指定的文件名；未命名时按用途命名。仅在工单中临时写代码的能力不要求随包交付脚本。',
     '需要在工单工作步骤中运行的随包脚本也列入 workOrderScriptPaths。仅随包交付文件时此数组为空。用户明确要求运行而当前工作模式或指定格式不支持时，请在答复中说明缺少的条件。',
     '保持用户原定的职责分工。用户只提供内容、由智能体据此分析或创作时，分析所得的题材、意境、结构及其他中间产物属于智能体的工作。不要把这些内容或可选偏好写成用户的必填输入。对没有指定的可选项采用原定默认值。',

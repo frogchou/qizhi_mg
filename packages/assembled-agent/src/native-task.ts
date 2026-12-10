@@ -126,7 +126,7 @@ async function nativeInputs(root:string,granted:FileData[],history:Round[]) {
   });
   return files;
 }
-export async function runNativeRound(input:{root:string;scope:string;history:Round[];config:AssemblyConfig;instructions?:string;originalGoal?:string;packageScripts?:NativePackageScript[];transactionFiles?:NativeTransactionFiles;
+export async function runNativeRound(input:{root:string;scope:string;history:Round[];config:AssemblyConfig;instructions?:string;originalGoal?:string;packageScripts?:NativePackageScript[];skillAssets?:ReadonlyMap<string,Buffer>;transactionFiles?:NativeTransactionFiles;
   transactionWork?:TransactionWorkClient;
   workOrderContext?:TaskEnvelope['workOrderContext'];noteTools?:NativeTaskTool[];
   job:Job;locked:AssemblyResources;broker?:ResourceBroker;allowImage:boolean;run:NativeTaskRunner;signal?:AbortSignal;
@@ -136,6 +136,7 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
   const assignment={role:config.displayName,description:config.description,workflow:config.workflow,criteria:config.criteria,
     ...(config.workOrderScriptPaths?.length?{workOrderScriptPaths:config.workOrderScriptPaths}:{})};
   const materials={handoff:input.instructions,originalGoal:input.originalGoal??job.input.brief,nodeInput:job.input,
+    ...(input.skillAssets?.size?{skillAssetDirectory:'skill-assets/',skillAssetInstructions:'原始随包文件按目录层级放在本轮工作目录的 skill-assets/ 下，脚本可从工作目录按原相对路径读取所需资源。'}:{}),
     ...(input.packageScripts?.length?{packageScripts:input.packageScripts.map(({path,sha256})=>({path,sha256})),
       scriptInstructions:'工作步骤需要内置脚本时，通过 middleground.run_package_script 以清单路径调用。原文件只读，位于 /work/inputs/package/ 下。按实际退出状态报告。'}:{}),
     files:files.map(({path,name,binding,target,mediaType})=>({path:'inputs/'+path,name,binding,target,mediaType})),
@@ -219,7 +220,7 @@ export async function runNativeRound(input:{root:string;scope:string;history:Rou
   if(!possible.length)throw mismatch();
   const bridge=await nativeBridge({root,directory,requestSha256:possible[0].requestSha256,resources:job.resources,pins:input.locked.mcpTools,
     files,broker:input.broker,trial:job.trial,onAudit:input.onAudit});
-  const runtime={workspacePath,allowImage:input.allowImage,files:files.map(({path,bytes})=>({path,bytes})),skills:input.locked.skills,packageScripts:input.packageScripts,transactionFiles:input.transactionFiles,transactionWork:input.transactionWork,
+  const runtime={workspacePath,allowImage:input.allowImage,files:files.map(({path,bytes})=>({path,bytes})),skills:input.locked.skills,packageScripts:input.packageScripts,skillAssets:input.skillAssets,transactionFiles:input.transactionFiles,transactionWork:input.transactionWork,
     tools:[...bridge.tools,...(input.noteTools??[])],signal:input.signal,onEvent:input.onEvent};
   // Only a completed, previously submitted request may use an older tool description on replay.
   const version=claim?possible.find(v=>requestDigest({...runtime,prompt:v.prompt})===claim.digest ||

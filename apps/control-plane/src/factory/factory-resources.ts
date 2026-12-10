@@ -1,13 +1,22 @@
 import { readFile } from 'node:fs/promises';
 import type { TaskRuntimeConfig } from '../tasks/tasks.service.js';
 
-type DatasetConfig = Pick<TaskRuntimeConfig, 'ragflowBaseUrl' | 'ragflowApiKey' | 'datasetIds'>;
-type Dataset = { id: string; name: string; description?:string; configured: true; documentCount: number | null; chunkCount: number | null };
+type DatasetConfig = Pick<TaskRuntimeConfig, 'ragflowBaseUrl' | 'ragflowApiKey' | 'datasetIds' | 'knowledge'>;
+type Dataset = { systemId?:string; id: string; name: string; description?:string; configured: true; documentCount: number | null; chunkCount: number | null };
 type Connection = {
   status: 'connected' | 'unavailable' | 'unconfigured'; scope: 'configured'; message: string;
   observedAt: string; configuredCount: number; visibleCount: number | null; missingDatasetIds: string[];
 };
-type Catalog = { connection: Connection; items: Dataset[] };
+type Catalog = { systems?:Awaited<ReturnType<NonNullable<TaskRuntimeConfig['knowledge']>['snapshot']>>['systems']; connection: Connection; items: Dataset[] };
+
+/** These are authorization choices only. Never count them as physical datasets. */
+export function datasetChoices(catalog:Catalog):Dataset[]{
+  const choices=(catalog.systems??[]).filter(s=>s.status==='connected').map(s=>({
+    id:'system:'+s.id,systemId:s.id,name:s.name+' · 全部知识库（含后续新增）',description:'原生智能体按系统授权，自动包含后来新增的库。',
+    documentCount:null,chunkCount:null,configured:true as const
+  }));
+  return [...choices,...catalog.items];
+}
 
 /** The token can see more datasets than the factory is authorized to use. */
 export class FactoryDatasets {
@@ -22,6 +31,7 @@ export class FactoryDatasets {
   }
 
   snapshot(): Promise<Catalog> {
+    if(this.config.knowledge)return this.config.knowledge.snapshot();
     if (this.cached && Date.now() < this.cached.until) return Promise.resolve(this.cached.catalog);
     return this.inFlight ??= this.readCatalog().then(catalog => {
       this.cached = { until: Date.now() + 15_000, catalog };

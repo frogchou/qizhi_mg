@@ -1,3 +1,4 @@
+import {KnowledgeAdminController,KnowledgeController} from './knowledge/controllers.js';
 import { DynamicModule, Module } from '@nestjs/common';
 import { dirname, join } from 'node:path';
 import { AssemblyService } from './assembly/assembly.service.js';
@@ -56,7 +57,7 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+      controllers: [KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
         TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
         AssemblyPlatformAuthGuard,
@@ -78,7 +79,7 @@ export class AppModule {
         { provide: TaskArtifactService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService) => new TaskArtifactService(dataSource, workspaces), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService] },
         { provide: TaskSessionService, useFactory: (workspaces: TaskWorkspaceService) => new TaskSessionService(workspaces), inject: [TaskWorkspaceService] },
         { provide: TaskInteractionService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, activities: TaskActivityService, inputs: TaskInputService) => new TaskInteractionService(dataSource, workspaces, sessions, activities, inputs), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TaskActivityService, TaskInputService] },
-        { provide: TaskSchedulerService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, config: TaskRuntimeConfig, activities: TaskActivityService, interactions: TaskInteractionService) => new TaskSchedulerService(dataSource, workspaces, sessions, options.nodeManager as unknown as NodeManagerLauncher, { workspaceRoot: config.workspaceRoot, callbackBaseUrl: config.callbackBaseUrl ?? 'http://127.0.0.1:3010', runtimeRoot: config.instanceRuntimeRoot, environment: { RAGFLOW_BASE_URL: config.ragflowBaseUrl, RAGFLOW_API_KEY: config.ragflowApiKey, RAGFLOW_DATASET_IDS: config.datasetIds.join(',') } }, activities, interactions, options.acceptanceRunner), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TASK_RUNTIME_CONFIG, TaskActivityService, TaskInteractionService] },
+        { provide: TaskSchedulerService, useFactory: (dataSource: DataSource, workspaces: TaskWorkspaceService, sessions: TaskSessionService, config: TaskRuntimeConfig, activities: TaskActivityService, interactions: TaskInteractionService) => new TaskSchedulerService(dataSource, workspaces, sessions, options.nodeManager as unknown as NodeManagerLauncher, { workspaceRoot: config.workspaceRoot, callbackBaseUrl: config.callbackBaseUrl ?? 'http://127.0.0.1:3010', runtimeRoot: config.instanceRuntimeRoot, knowledge:config.knowledge, environment: { RAGFLOW_BASE_URL: config.ragflowBaseUrl, RAGFLOW_API_KEY: config.ragflowApiKey, RAGFLOW_DATASET_IDS: config.datasetIds.join(',') } }, activities, interactions, options.acceptanceRunner), inject: [CONTROL_PLANE_DATA_SOURCE, TaskWorkspaceService, TaskSessionService, TASK_RUNTIME_CONFIG, TaskActivityService, TaskInteractionService] },
         { provide: CODEX_RUNNER, useFactory: () => new CodexCliRunner(), inject: [] },
         { provide: TransactionsService, useFactory: (db:DataSource,w:TaskWorkspaceService,a:TaskArtifactService,runner:CodexRunner,logger:OperationalLogger) =>
           new TransactionsService(db,w,a,options.transactionRunner ?? runner,logger),

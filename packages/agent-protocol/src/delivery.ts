@@ -32,3 +32,12 @@ export function deliveryFileError(delivery: AgentDelivery | undefined, artifactP
     selected.add(item.path);
   }
 }
+/** Conventional dot-prefixed names that occur in delivered source trees. */
+export function sourceDotName(name: string): boolean {
+  return /^(?:\.github|\.gitlab|\.circleci|\.vscode|\.config|\.gitignore|\.gitattributes|\.gitmodules|\.gitkeep|\.dockerignore|\.editorconfig|\.prettierignore|\.npmignore|\.nvmrc|\.prettierrc(?:\.(?:json|ya?ml|js|cjs|toml))?|\.env\.(?:example|sample|template))$/i.test(name);
+}
+export function archiveFailureMessage(resultOutput: unknown): string | undefined {
+  if (!resultOutput || typeof resultOutput !== 'object') return;
+  const fields = resultOutput as Record<string, unknown>;
+  if (fields.failureStage === 'artifact_archive' && typeof fields.message === 'string') return fields.message.slice(0,800);
+}

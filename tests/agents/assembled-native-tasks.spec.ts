@@ -1,3 +1,5 @@
+import { NativeTaskArchiveError } from '../../packages/codex-runtime/src/native-task-types.js';
+import { artifactPath, collectOutputs } from '../../packages/codex-runtime/src/native-task-store.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,12 +47,14 @@ async function build(settings=config,generated=candidate,resources:AssemblyResou
 
 it('starts with the complete original commission and only the granted bytes, returns text evidence and reuses a completed turn across leases',async()=>{
   const opts=await build(),blob=Buffer.from([1,0,29]);
+  opts.envelope.knowledgeTools=true;
   opts.envelope.originalGoal='请为客户编写月度汇总，保留各项明细';
   await mkdir(join(workspacePath,'input'));await writeFile(join(workspacePath,'input','items.bin'),blob);
   await writeFile(join(workspacePath,'input','private.txt'),'ungranted document');
   opts.envelope.taskInputs=[{id:'file-1',displayName:'附件.bin',sourceType:'upload',mediaType:'application/octet-stream',
     sizeBytes:blob.length,path:'input/items.bin',sha256:hash(blob)}];
   const nativeTask=vi.fn<NonNullable<RunEnvelopeInput['nativeTask']>>(async request=>{
+    expect(request.tools?.map(t=>t.name)).toEqual(expect.arrayContaining(['knowledge_search','knowledge_document_read']));
     expect(request.prompt).toContain(opts.envelope.originalGoal);expect(request.prompt).toContain(opts.envelope.input.brief);expect(request.prompt).toContain(config.workflow);
     expect(request.prompt).toContain(config.criteria[1]);expect(request.prompt).toContain('附件.bin');
     expect(request.prompt).toContain('outputs/final/');
@@ -72,6 +76,7 @@ it('starts with the complete original commission and only the granted bytes, ret
 
 it.each([
   {label:'final directory',text:'交付已完成。',files:['final/汇总.csv','final/附件/测量.raw','scratch/临时草稿.txt'],expected:['汇总.csv','测量.raw']},
+  {label:'source configuration',text:'交付已完成。',files:['final/.github/workflows/windows.yml','final/.gitignore'],expected:['windows.yml','.gitignore']},
   {label:'legacy link',text:'[下载清单](/work/outputs/汇总.csv)',files:['汇总.csv','临时草稿.txt'],expected:['汇总.csv']},
 ])('publishes verified files for a text-only package using the $label',async({text,files,expected})=>{
   const opts=await build(config,{...candidate,source:`export function run(job){
@@ -354,4 +359,19 @@ it('privately diagnoses an old native handoff and accepts a reviewed change to t
     return {lastMessage:JSON.stringify({...candidate,nativeInstructions:revised,cases:[test]})};
   }}});
   expect(sealed.packageDigest).toMatch(/^[a-f0-9]{64}$/);
+});
+it('collects source configurations and reports the exact invalid output path',async()=>{
+  const outputs=join(workspacePath,'outputs');
+  await mkdir(join(outputs,'.github','workflows'),{recursive:true});
+  await writeFile(join(outputs,'.github','workflows','windows.yml'),'name: Windows');
+  expect((await collectOutputs(workspacePath,root,'thread','turn',[],0)).outputNames).toEqual(['.github/workflows/windows.yml']);
+  await mkdir(join(outputs,'.git'));
+  await expect(collectOutputs(workspacePath,root,'thread','turn',[],0)).rejects.toThrow('outputs/.git');
+  for (const path of ['../outside','bad//path','a/CON','a/.native-task-receipt.json']) expect(()=>artifactPath(path)).toThrow();
+});
+
+it('preserves the completed business reply on output collection failure',async()=>{
+  const opts=await build();
+  const result=await runEnvelope({...opts,nativeTask:async()=>{throw new NativeTaskArchiveError('outputs/.git 无效。','发布回执 https://example.org/release');}});
+  expect(result).toMatchObject({status:'failed',artifacts:[],output:{failureStage:'artifact_archive',message:expect.stringContaining('outputs/.git'),completedText:'发布回执 https://example.org/release'}});
 });

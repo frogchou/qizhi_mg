@@ -81,3 +81,11 @@ it('shows only the active question files, including non-image files, without mar
   expect(buildTaskDelivery({...base,interactions:[question]}).artifactIds).toEqual(['preview']);
   expect(buildTaskDelivery({...base,interactions:[{...question,state:'answered'}]}).artifactIds).toEqual([]);
 });
+it('shows the retained reply for a failed archive only on the affected plan',()=>{
+  const release='https://example.org/releases/v1';
+  const failed={id:'node-a',plan_id:'p1',node_key:'publish',state:'failed',output:{status:'failed',output:{failureStage:'artifact_archive',completedText:release}}};
+  const delivery=buildTaskDelivery({task:{current_plan_version:1,state:'failed'},plans:[{id:'p1',version:1}],artifacts:[],
+    nodes:[failed,{...failed,id:'older',plan_id:'old'},{...failed,id:'other',output:{status:'failed',output:{message:'failure'}}}]});
+  expect(delivery.answers).toEqual([{nodeKey:'publish',title:'智能体执行回报（文件归档失败）',body:release,format:'markdown'}]);
+  expect(delivery.artifactIds).toEqual([]);
+});

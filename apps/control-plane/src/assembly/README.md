@@ -98,7 +98,7 @@
 | POST /:id/publish | 使用 candidateId、runId、requestId 将同一快照登记为待审批版本 |
 | GET /:id | 含 operations、candidates、runs，每次试跑的自动断言、验收发现、工具回执和正式任务号。reviewId、reviewRound、reviewDecision、reviewDecidedAt 取本次工单当前修订的最新验收轮次。businessReview 的 status 和 criteriaIds 给出样例条件结论及所涉及的必需项。optimizationNeedsFeedback 指示是否需要补充意见，optimizations 列出该测试产生的作业、意见、时间和目标草稿。目标草稿的 operations[].optimizationSource 给出来源草稿、候选、摘要和试跑编号 |
 
-正式需求继续发送到 `POST /v1/tasks`。`authorizedCapabilities` 应包括完成主工作的能力和可能委托的能力；`authorizedDatasetIds` 指定本工单可读库；执行外部写入的 MCP 需要 `authorizedMcpTools` 精确指定 `工具标识@版本`。生成版本可访问的知识库是工厂允许、版本选择、任务授权以及上层装配智能体授权的交集。新装配智能体在本工单未授予知识库时，可读集合为空。
+正式需求继续发送到 `POST /v1/tasks`。`authorizedCapabilities` 应包括完成主工作的能力和可能委托的能力；`authorizedDatasetIds` 指定本工单可读库；执行外部写入的 MCP 需要 `authorizedMcpTools` 精确指定 `工具标识@版本`。生成版本可访问的知识库是工厂允许、版本选择、任务授权以及上层装配智能体授权的交集。原生会话的版本没有选库时沿用工单范围。工单省略 authorizedDatasetIds 时沿用系统范围，显式传空数组表示禁用。参见[知识库工具](../knowledge/README.md)。
 
 同一编辑记录重新生成时，中台核对上次失败所用的修订、源码、资料、资源和委托。冻结输入一致时可重新检验先前程序及其用例。业务条件已修改时，新候选采用新修订；同源且授权范围相同的节点限制可作为修复参考。原始报错及实单内容保存在原记录。显式选择新主版本并更新验收约定后，可按新约定重新定义接口。历史版本和验收仍可查询。
 

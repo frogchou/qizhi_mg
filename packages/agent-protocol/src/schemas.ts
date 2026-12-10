@@ -197,6 +197,7 @@ export const TaskEnvelopeSchema = Type.Object({
   taskRoot: Type.Optional(Type.String({ minLength: 1 })),
   nodeWorkspacePath: Type.Optional(Type.String({ minLength: 1 })),
   /** Original user request for a version using a native runtime. input holds this node's assignment. */
+  knowledgeTools: Type.Optional(Type.Boolean()),
   originalGoal: Type.Optional(Type.String({minLength:1})),
   workOrderContext: Type.Optional(Type.Object({
     kind:Type.Union([Type.Literal('transaction'),Type.Literal('assembly_trial'),Type.Literal('standalone')]),

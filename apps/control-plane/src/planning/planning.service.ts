@@ -94,7 +94,8 @@ export class PlanningService {
 
     const error = failure ?? new Error('未知规划错误。');
     await this.dataSource.query(`UPDATE tasks SET state='planning_failed', updated_at=now() WHERE id=$1 AND state IN ('received','planning')`, [taskId]);
-    await this.sessions.append(taskId, { kind: 'planning_failed', message: `规划失败：${publicError(error)}`, detail: { attempts: 2 } });
+    const label = task.revisionNumber ? `第 ${task.revisionNumber} 次修订规划失败` : '规划失败';
+    await this.sessions.append(taskId, { kind: 'planning_failed', message: `${label}：${publicError(error)}`, detail: { attempts: 2, revisionNumber: task.revisionNumber } });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'planning_failed', message: publicError(error) });
     throw error;
   }
@@ -132,10 +133,12 @@ export class PlanningService {
     `, [taskId]);
     if (!rows[0]) throw new NotFoundException('Task not found.');
     if(rows[0].assemblyTrial && rows[0].revisionNumber>0) return rows[0];
-    const inputs = await this.dataSource.query<Array<{ id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; previousArtifact:boolean }>>(`
+    const inputs = await this.dataSource.query<Array<{ id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number | string; sha256: string; artifactSourceNodeId: string | null; previousArtifact:boolean }>>(`
       SELECT id, display_name AS "displayName", source_type AS "sourceType", media_type AS "mediaType", size_bytes AS "sizeBytes", sha256,
         (provenance->>'submissionPosition')::int AS "submissionPosition",
-        (source_type='agent_artifact' AND provenance ? 'artifactId') AS "previousArtifact"
+        (source_type='agent_artifact' AND provenance ? 'artifactId') AS "previousArtifact",
+        (SELECT a.task_node_id FROM task_artifacts a WHERE a.task_id=i.task_id AND a.id=i.provenance->>'artifactId'
+          AND a.sha256=i.sha256 AND a.size_bytes=i.size_bytes) AS "artifactSourceNodeId"
       FROM task_inputs i WHERE task_id=$1 AND NOT(provenance ? 'resultPath') AND (NOT(source_type='agent_artifact' AND provenance ? 'artifactId') OR EXISTS(
         SELECT 1 FROM task_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.previous_delivery->'artifacts') a
         WHERE r.task_id=i.task_id AND r.revision_number=$2 AND a->>'inputId'=i.id)) ORDER BY created_at, (provenance->>'submissionPosition')::int NULLS LAST, id
@@ -189,11 +192,20 @@ function ensureRevisionSources(plan:CompiledTaskPlan, materials:NonNullable<Plan
   const prior=materials.filter(i=>i.previousArtifact);
   const nodes=plan.nodes.filter(n=>n.type==='agent_call');
   const bound=new Set(nodes.flatMap(n=>(n.taskInputBindings??[]).map(b=>b.inputId)));
-  const binary=prior.filter(i=>!/^text\//.test(i.mediaType)&&! /\.(txt|md|markdown|json|jsonl|csv|tsv|xml|html?|ya?ml)$/i.test(i.displayName));
-  if(binary.some(i=>!bound.has(i.id))) throw new Error('修订上一版文件需要把原始归档制品绑定到支持其格式的制作节点。');
+  const missing = missingRevisionFiles(prior, bound);
+  if (missing.length) throw new Error(`修订上一版文件需要把原始归档制品绑定到支持其格式的制作节点。缺少绑定的文件：${missing.join('、')}`);
   const canBind=nodes.some(n=>Object.values(catalog.find(cap=>cap.capability===n.capability)?.inputSchema.properties??{})
     .some(schema=>schema&&typeof schema==='object'&&'type' in schema&&schema.type==='array'));
   if(canBind && !prior.some(i=>bound.has(i.id))) throw new Error('请显式绑定上一版相关归档文件，让制作节点取得真实内容。');
+}
+
+export function missingRevisionFiles(prior: NonNullable<PlanningTask['inputs']>, bound: ReadonlySet<string>): string[] {
+  const binary=prior.filter(i=>!/^text\//.test(i.mediaType)&&! /\.(txt|md|markdown|json|jsonl|csv|tsv|xml|html?|ya?ml)$/i.test(i.displayName));
+  const sourceKey = (i: typeof prior[number]) => i.artifactSourceNodeId && i.sha256
+    ? JSON.stringify([i.artifactSourceNodeId, i.sha256, i.sizeBytes]) : JSON.stringify([i.id]);
+  const boundSources = new Set(prior.filter(i => bound.has(i.id)).map(sourceKey));
+  const missing = new Map(binary.filter(i => !boundSources.has(sourceKey(i))).map(i => [sourceKey(i), i.displayName]));
+  return [...missing.values()];
 }
 
 // Only whole, unambiguous catalog questions can bypass semantic planning.

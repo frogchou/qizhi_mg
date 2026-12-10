@@ -10,7 +10,7 @@ import { checkedOperatorSource, matchesSourceSelection, type OperatorSource } fr
 import { historicalGenerationMessage } from '../../../../packages/assembled-agent/src/generation-feedback.js';
 import { readSnapshot, sourceFiles, verifyCandidate, compatibleEnvironment } from '../../../../packages/assembled-agent/src/package.js';
 import type { CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
-import { FactoryDatasets } from '../factory/factory-resources.js';
+import { FactoryDatasets, datasetChoices } from '../factory/factory-resources.js';
 import type { TaskRuntimeConfig } from '../tasks/tasks.service.js';
 import { CapabilityCatalogService } from '../planning/capability-catalog.service.js';
 import type { NodeManagerClient, RegistryService } from '../registry/registry.service.js';
@@ -57,8 +57,8 @@ export class AssemblyService {
   start(){this.jobs.start();void this.recoverReleases().catch(e=>console.error('[assembly] release recovery',e.message));}
   onModuleDestroy(){return this.jobs.close();}
   async knowledgeDirectory(){
-    const {items,connection}=await this.datasets.snapshot();
-    return {items:items.map(d=>({id:d.id,token:d.id,kind:'knowledge-base',name:d.name,label:d.name,description:d.description??'',
+    const {items,connection,systems}=await this.datasets.snapshot();
+    return {items:datasetChoices({items,connection,systems}).map(d=>({id:d.id,token:d.id,kind:'knowledge-base',name:d.name,label:!d.id.startsWith('system:')&&systems?.length&&systems.length>1?(systems.find(s=>s.id===d.systemId)?.name??d.systemId)+' / '+d.name:d.name,description:d.description??'',
       version:null,state:'active',available:true,documentCount:d.documentCount,chunkCount:d.chunkCount})),
       connection:{status:connection.status,configuredCount:connection.configuredCount,visibleCount:connection.visibleCount}};
   }
@@ -67,7 +67,7 @@ export class AssemblyService {
     return {...chosen,supportsPartialResourceSelections:true,nativeSkills,runtimeNative,capabilities:catalog.map(c=>({
       id:c.capability,label:c.displayName,description:c.description??'',version:c.version,effect:c.effect,
       ...(includeCapabilitySchemas && {agentId:c.agentId,inputSchema:c.inputSchema,resultSchema:c.resultSchema}),
-    })),datasets:datasets.items,connection:datasets.connection};
+    })),datasets:datasetChoices(datasets),connection:datasets.connection};
   }
   async list(){return {items:await this.db.query('SELECT '+draftFields+' FROM assembly_drafts WHERE deleted_at IS NULL AND external_package_digest IS NULL ORDER BY updated_at DESC')};}
   async create(raw:unknown){

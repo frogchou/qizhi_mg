@@ -20,9 +20,14 @@ export function loadControlPlaneEnv(source: EnvironmentSource): ControlPlaneEnv 
   const adminTokenHash = required(source, 'MG_ADMIN_TOKEN_HASH');
   const nodeManagerUrl = requiredUrl(source, 'MG_NODE_MANAGER_URL');
   const nodeManagerInternalToken = required(source, 'MG_NODE_INTERNAL_TOKEN');
-  const ragflowBaseUrl = requiredUrl(source, 'RAGFLOW_BASE_URL');
-
-  required(source, 'RAGFLOW_API_KEY');
+  const primary=!!(source.RAGFLOW_BASE_URL || source.RAGFLOW_API_KEY || source.RAGFLOW_DATASET_IDS);
+  const ragflowBaseUrl = primary ? requiredUrl(source, 'RAGFLOW_BASE_URL') : '';
+  if(primary){
+    required(source, 'RAGFLOW_API_KEY');
+    const url=new URL(ragflowBaseUrl);
+    if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash)
+      throw new Error('RAGFLOW_BASE_URL must be an HTTP(S) service address without credentials or query parameters');
+  }
 
   if (!/^[a-f0-9]{64}$/i.test(adminTokenHash)) {
     throw new Error('MG_ADMIN_TOKEN_HASH must be a SHA-256 hexadecimal hash');

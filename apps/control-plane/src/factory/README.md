@@ -40,7 +40,7 @@
 | /tasks | 每张工单的 `id,taskId,goal,state,acceptanceMode,sourceSystem,planVersion,planMode,planSummary,createdAt,updatedAt` | `taskId,state,sourceSystem,agentId,version`，`area=intake\|control\|line`。intake 为全部，control 为所有在办工单，line 为当前计划中实际正在执行的节点所属工单。可单独按 state 选择已验收或执行中的工单 |
 | /agents | 每个注册版本的 `id,agentId,displayName,version,status,protocolVersion,runtime,capabilities,createdAt,approvedAt,runningCount`。装配版本的 `assembly` 含 draftId、candidateId、runId 和 packageDigest，其他版本为 null。包内容与发布摘要不一致时，`integrityIssue` 对装配版本取 `assembly_digest_mismatch`，对安装包版本取 `package_digest_mismatch` | `agentId,version,status,search,runtime`。working 匹配仍有租约的版本。pending_review、self_checking、self_check_failed、ready、offline 匹配对应注册状态 |
 | /quality | 每张相关工单最新一轮或实际质检记录。含 `taskId,goal,state,status,acceptanceMode,reviewId,round,decision,acceptedBy,verdict,reviewRequired,missingCount,uncertainCount,reportedGaps,updatedAt` | `taskId,status`。状态有 pending_review、checking、supplement、rework、accepted、assessed。额外可传 automatic_passed 或 failed |
-| /assets | 本工厂已配置且本次服务凭据能读取的 RAGFlow 数据集。`{id,name,configured,documentCount,chunkCount}` | 列表分页。响应另含 `connection` 与 `metrics.inputCount,artifactCount,sessionCount` |
+| /assets | 可用系统的知识库。`{id,systemId,name,configured,documentCount,chunkCount}`，可传 `area` 按系统筛选。响应包含系统状态 `systems`。 | 列表分页。响应另含 `connection` 与 `metrics.inputCount,artifactCount,sessionCount` |
 | /runtimes | 每次执行尝试的 `id,instanceId,taskId,goal,nodeKey,capability,agentId,agentVersion,runtime,state,unitName,attemptNumber,createdAt,updatedAt,lastHeartbeatAt,metrics` | `taskId,agentId,version,runtime,state`。active 包含 leased 和 stopping。另返回全厂 `inventory`，含运行时 id、name、readyVersionCount、activeCount、attemptCount、planningCount |
 | /sources | 每个入口的 `id,displayName,status,taskCount,lastReceivedAt` | `sourceSystem`。available 表示该产品接单路径已实现。unknown 单列历史缺失来源。not_connected 表示相应工具没有专用接单连接器 |
 | /monitor | 按 ID 倒序的工单活动，与变更接口的活动字段相同 | `taskId,kind,source`。例如 agent_heartbeat、agent_liveness_lost、planning_failed，source 通常为 control_plane、node_manager 或 agent |
@@ -53,3 +53,5 @@
 知识库状态为 connected、unconfigured 或 unavailable。连接检查只使用带服务端凭据的只读数据集请求，总超时 3.5 秒，结果缓存 15 秒。配置了多个库时校验每个返回 ID；凭据可见的其他库不会出现在列表。visibleCount 和 /assets 的 total 在访问失败时为 null。连接成功但缺少某些配置库时，missingDatasetIds 给出相应 ID。接口仅在上游提供有效计数时展示文档数和分块数。
 
 运行时资源取自与实例 ID 完全匹配的本机 systemd 服务 cgroup v2。cpuUsageUsec 是该服务累计 CPU 微秒数，memoryBytes 是本次读取的当前内存，pidsCurrent 是该控制组中的任务数。source 为 cgroup_v2。未启动、已完成、单元不匹配或无读取权限时用 null 和 reason 表示。资源采样和外部知识库访问均在数据库事务外进行。运行时库存保留已配置的 Codex 规划器，planningCount 仅计入已见规划器状态回报且仍在规划的工单。
+
+管理员可通过 `/v1/factory/knowledge-systems` 管理连接。见[知识库工具与系统接入](../knowledge/README.md)。

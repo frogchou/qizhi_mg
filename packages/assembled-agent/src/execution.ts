@@ -1,10 +1,11 @@
+import {knowledgeTools} from './knowledge-tools.js';
 import { basename, isAbsolute, relative, sep } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import { deliveryFileError } from '../../agent-protocol/src/delivery.js';
 import { CapabilityRequestSchema, type AgentEvent, type AgentResult, type Evidence, type InteractionCheckpoint, type TaskEnvelope } from '../../agent-protocol/src/index.js';
 import type { CodexRunner } from '../../codex-runtime/src/index.js';
 import { runNativeImage, type NativeImageEvent } from '../../codex-runtime/src/native-image-session.js';
-import type { NativeTaskEvent } from '../../codex-runtime/src/native-task-types.js';
+import { NativeTaskArchiveError, type NativeTaskEvent } from '../../codex-runtime/src/native-task-types.js';
 import { leaseBroker } from './broker.js';
 import { businessWorkOrderContext, workNoteReply, workNoteTools } from './work-notes.js';
 import { runtimeInputQuestionIssue } from './runtime-requirements.js';
@@ -187,10 +188,10 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
       let completedRound=false;
       if(!history.length || trace.nativeWaiting){
         if(trace.steps>=48)throw new Error('本次委托超过 48 个业务步骤。');
-        const result=await runNativeRound({root,scope:images.scope,history,config:snapshot.config,instructions:snapshot.nativeInstructions,originalGoal:envelope.originalGoal,packageScripts:snapshot.scripts,
+        const result=await runNativeRound({root,scope:images.scope,history,config:snapshot.config,instructions:snapshot.nativeInstructions,originalGoal:envelope.originalGoal,packageScripts:snapshot.scripts,skillAssets:snapshot.skillAssets,
           transactionFiles:transactionId?transactionFileClient(envelope,transactionId,input.signal):undefined,
           transactionWork:transactionId&&envelope.workOrderContext?.workFiles?transactionWorkClient(envelope,input.signal):undefined,
-          workOrderContext:envelope.workOrderContext,noteTools:workNoteTools(envelope,input.signal),
+          workOrderContext:envelope.workOrderContext,noteTools:[...workNoteTools(envelope,input.signal),...knowledgeTools(envelope,input.signal)],
           job,locked:snapshot.resources,broker,allowImage:imageGranted,signal:input.signal,
           run:input.nativeTask??(await import('../../codex-runtime/src/native-task-session.js')).runNativeTask,
           onEvent:nativeTaskEvent,
@@ -207,6 +208,11 @@ export async function runEnvelope(input:RunEnvelopeInput):Promise<AgentResult> {
       if(completedRound)job.reply=job.native;
     }catch(error){
       input.signal?.throwIfAborted();
+      if (error instanceof NativeTaskArchiveError) {
+        const message=error.message.slice(0,800);
+        await nativeTaskEvent({stage:'archive_failed',message});
+        return {...failed(message),output:{message,failureStage:'artifact_archive',completedText:error.completedText}};
+      }
       const message='原生会话未完成：'+(error instanceof Error?error.message:'未取得有效回执。').slice(0,800);
       await nativeTaskEvent({stage:'failed',message});
       return failed(message);

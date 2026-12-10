@@ -61,7 +61,7 @@ export function tasks(db: EntityManager, query: FactoryQuery, paging: Page) {
     c.terms.push('EXISTS(SELECT 1 FROM task_plans p JOIN task_nodes n ON n.plan_id=p.id WHERE ' + conditions.join(' AND ') + ')');
   }
   return readPage(db, `t.id,t.id AS "taskId",t.goal,t.state,t.acceptance_mode AS "acceptanceMode",coalesce(t.source_system,'unknown') AS "sourceSystem",
-    t.current_plan_version AS "planVersion",t.planner_summary->>'mode' AS "planMode",t.planner_summary->>'summary' AS "planSummary",
+    t.current_plan_version AS "planVersion",t.revision_number AS "revisionNumber",t.planner_summary->>'mode' AS "planMode",t.planner_summary->>'summary' AS "planSummary",
     t.created_at AS "createdAt",t.updated_at AS "updatedAt"`, 'FROM tasks t', 't.created_at DESC,t.id DESC', c, paging);
 }
 

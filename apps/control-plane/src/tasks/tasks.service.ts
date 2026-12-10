@@ -24,6 +24,7 @@ import { authorizeIntake, lockAuthorizedPins, type TaskAuthorization } from './c
 export const TASK_RUNTIME_CONFIG = Symbol('TASK_RUNTIME_CONFIG');
 export type IntakeSource = 'api' | 'console' | 'qizhi_desktop';
 export type TaskRuntimeConfig = {
+  knowledge?: import('../knowledge/hub.js').KnowledgeHub;
   ragflowBaseUrl: string;
   ragflowApiKey: string;
   datasetIds: readonly string[];

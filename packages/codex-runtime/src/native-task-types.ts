@@ -21,6 +21,7 @@ export type NativeTaskInput = {
   workspacePath: string; prompt: string; allowImage?: boolean; signal?: AbortSignal;
   files?: {path: string; bytes: Buffer}[];
   packageScripts?: NativePackageScript[];
+  skillAssets?: ReadonlyMap<string,Buffer>;
   transactionFiles?:NativeTransactionFiles;
   transactionWork?:TransactionWorkClient;
   skills?: {id: string; version: string; content: string; files?: {path: string; sha256: string; contentBase64: string}[]}[];
@@ -42,4 +43,10 @@ export class NativeTaskError extends Error {
 }
 export function checkSignal(signal?: AbortSignal) {
   if (signal?.aborted) throw new TaskFault('原生任务已取消。');
+}
+/** The provider turn completed before the local output collector failed. */
+export class NativeTaskArchiveError extends NativeTaskError {
+  constructor(reason: string, readonly completedText: string) {
+    super('交付文件归档失败：' + reason, false);
+  }
 }

@@ -35,8 +35,9 @@ export class FactoryService {
   async assets(query: FactoryQuery) {
     const paging = page(query);
     const [catalog, assets] = await Promise.all([this.datasets.snapshot(),localAssetCounts(this.db.manager)]);
-    return { items: catalog.items.slice(paging.offset, paging.offset+paging.limit), total: catalog.connection.visibleCount,
-      ...paging, connection: catalog.connection, metrics: { inputCount: assets.inputs, artifactCount: assets.artifacts, sessionCount: assets.sessions },
+    const items=query.area&&catalog.systems?catalog.items.filter(item=>item.systemId===query.area):catalog.items;
+    return { items: items.slice(paging.offset, paging.offset+paging.limit), total: query.area&&catalog.systems?items.length:catalog.connection.visibleCount,
+      ...paging, ...(catalog.systems&&{systems:catalog.systems}), connection: catalog.connection, metrics: { inputCount: assets.inputs, artifactCount: assets.artifacts, sessionCount: assets.sessions },
       observedAt: catalog.connection.observedAt };
   }
 

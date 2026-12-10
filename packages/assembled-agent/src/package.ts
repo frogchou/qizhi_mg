@@ -7,6 +7,7 @@ import ts from 'typescript';
 import { stringify } from 'yaml';
 import { AgentManifestSchema, type AgentManifest } from '../../agent-protocol/src/index.js';
 import { toTypeBoxSchema } from '../../../apps/control-plane/src/planning/capability-schema.js';
+import { assetManifest, assetPrefix, describeAssets, maxCandidateBytes } from '../../agent-protocol/src/candidate-assets.js';
 import { skillBundleDigest } from '../../codex-runtime/src/assembly-resources-skill.js';
 import { publicCapabilityCatalog } from './capability-contracts.js';
 import { candidateContracts } from './business-contracts.js';
@@ -23,7 +24,7 @@ export const sdkText = readFileSync(join(__dirname,'sdk.d.ts'),'utf8');
 const compilerDigest = hash(readFileSync(require.resolve('typescript')));
 const files = ['agent.yaml','assembly.json','build.json','dist/business.mjs','resources.lock.json','schemas/input.schema.json',
   'schemas/result.schema.json','sdk.d.ts','src/business.ts','tests/cases.json'].sort();
-const maxSnapshot = 10 * 1024 * 1024;
+const maxCoreBytes = 10 * 1024 * 1024;
 const sdkDigest=hash(sdkText);
 const lfSdk=sdkText.replace(/\r\n/g,'\n');
 const currentSdkDigests=new Set([sdkDigest,hash(lfSdk),hash(lfSdk.replace(/\n/g,'\r\n')),
@@ -162,7 +163,8 @@ export function trustedCommand() {
 }
 export async function seal(packagePath:string,config:AssemblyConfig,resources:AssemblyResources|ResourceReferences,generated:GeneratedAgency,code:string,
   signal?:AbortSignal,capabilityCatalog:Job['resources']['catalog']=[],contracts=candidateContracts(generated),generality?:GeneralityAudit,
-  nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>) {
+  nativeLegacyCases:ReadonlySet<string>=new Set(),legacyCaseGrants?:Record<string,string[]>,
+  _uploaded:readonly {path:string;content:string}[]=[],skillAssets:ReadonlyMap<string,Buffer>=new Map()) {
   const env = buildEnvironment();
   const command = trustedCommand();
   const manifest:AgentManifest = {protocolVersion:'v1',agentId:config.agentId,displayName:config.displayName,version:config.version,
@@ -172,15 +174,18 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   if (!Value.Check(AgentManifestSchema,manifest)) throw new Error('候选声明与平台协议不兼容：'+Value.Errors(AgentManifestSchema,manifest).First()?.path);
   const {inputSchema,resultSchema}=contracts;
   const scripts=checkedScripts(generated.scripts??[],config.bundledScriptPaths);
-  const packageFiles=[...files,...scripts.map(s=>s.path)];
-  const contents:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
+  const assets=describeAssets(skillAssets);
+  const textFiles:Record<string,string> = {'agent.yaml':stringify(manifest),'assembly.json':json(config),'resources.lock.json':json(resources),
     ...Object.fromEntries(scripts.map(s=>[s.path,s.content])),
     'build.json':json({...env,generator:'Codex CLI',target:'ES2022',language:'TypeScript',capabilityCatalog,generality,
+      ...(assets.length?{skillAssets:assets}:{}),
       ...(scripts.length?{scripts:scripts.map(({path,sha256})=>({path,sha256}))}:{}),
       ...(config.useRuntimeNative&&generated.nativeInstructions?{nativeInstructions:generated.nativeInstructions}:{}),
       ...(config.useRuntimeNative&&nativeLegacyCases.size?{nativeLegacyCases:[...nativeLegacyCases],legacyCaseGrants}:{}),locks:{
       compilerSha256:compilerDigest,sdkSha256:hash(sdkText),nodeImage:env.image,externalPackages:[]}}),'sdk.d.ts':sdkText,'src/business.ts':generated.source,
     'dist/business.mjs':code,'schemas/input.schema.json':json(inputSchema),'schemas/result.schema.json':json(resultSchema),'tests/cases.json':json(generated.cases)};
+  const contents=new Map<string,Buffer>(Object.entries(textFiles).map(([path,text])=>[path,Buffer.from(text)] as const));
+  for (const {path} of assets) contents.set(path,skillAssets.get(path)!);
   const dest = resolve(packagePath);
   await mkdir(dirname(dest),{recursive:true,mode:0o700});
   const base = await canonicalDirectory(dirname(dest));
@@ -188,12 +193,12 @@ export async function seal(packagePath:string,config:AssemblyConfig,resources:As
   if (exists) throw new Error('候选快照目录已存在。');
   const staging = await mkdtemp(join(base,'.assembly-'));
   try {
-    for (const name of packageFiles) {
+    for (const [name,bytes] of contents) {
       signal?.throwIfAborted();
       await mkdir(dirname(join(staging,name)),{recursive:true,mode:0o700});
-      await writeFile(join(staging,name),contents[name],{flag:'wx',mode:0o600});
+      await writeFile(join(staging,name),bytes,{flag:'wx',mode:0o600});
     }
-    const packageDigest = digestFiles(new Map(packageFiles.map(name=>[name,Buffer.from(contents[name])])));
+    const packageDigest = digestFiles(contents);
     await writeFile(join(staging,'seal.json'),json({packageDigest}),{flag:'wx',mode:0o600});
     await verifyCandidate(staging,packageDigest);
     signal?.throwIfAborted();
@@ -219,21 +224,34 @@ async function scan(root:string,dir:string,found:string[],allowed:readonly strin
 /** Verification and execution use the very same read buffers, avoiding a verify-then-reopen race. */
 export async function readSnapshot(packagePath:string,expectedDigest?:string) {
   const root = await canonicalDirectory(packagePath);
-  const build=await readRegular(root,'build.json',maxSnapshot);
-  const scripts=scriptManifest(JSON.parse(build.toString('utf8')));
-  const packageFiles=[...files,...scripts.map(s=>s.path)];
+  const build=await readRegular(root,'build.json',maxCoreBytes);
+  const metadata=JSON.parse(build.toString('utf8'));
+  const scripts=scriptManifest(metadata), assets=assetManifest(metadata);
+  const packageFiles=[...files,...scripts.map(s=>s.path),...assets.map(a=>a.path)];
   const found:string[]=[];
   await scan(root,'',found,packageFiles);
   if (found.length!==packageFiles.length+1) throw new Error('候选快照不完整。');
-  const seal = JSON.parse((await readRegular(root,'seal.json',256)).toString('utf8'));
+  const sealBytes = await readRegular(root,'seal.json',256);
+  const seal = JSON.parse(sealBytes.toString('utf8'));
   if (!seal || typeof seal.packageDigest!=='string' || !/^[a-f0-9]{64}$/.test(seal.packageDigest) ||
     Object.keys(seal).length!==1 || expectedDigest!==undefined && expectedDigest!==seal.packageDigest) throw new Error('候选封存摘要与指定版本不一致。');
   const contents=new Map<string,Buffer>();
-  let remaining=maxSnapshot-build.length;
+  const assetEntries=new Map(assets.map(entry=>[entry.path,entry]));
+  const assetBytes=assets.reduce((sum,entry)=>sum+entry.sizeBytes,0);
+  // Keep the established bound for packages without an asset tree.
+  let remaining=(assets.length ? Math.min(16*1024*1024,maxCandidateBytes-sealBytes.length-assetBytes) : maxCoreBytes)-build.length;
+  if (remaining<0) throw new Error('候选快照超过大小限制。');
   for (const name of packageFiles) {
-    const bytes=name==='build.json'?build:await readRegular(root,name,name.startsWith('scripts/')?Math.min(maxScriptBytes,remaining):remaining);
-    contents.set(name,bytes);
-    if(name!=='build.json') remaining-=bytes.length;
+    const asset=assetEntries.get(name);
+    if (asset) {
+      const bytes=await readRegular(root,name,asset.sizeBytes);
+      if (bytes.length!==asset.sizeBytes || hash(bytes)!==asset.sha256) throw new Error('随包资源的实际大小或摘要与封存清单不符。');
+      contents.set(name,bytes);
+    } else {
+      const bytes=name==='build.json'?build:await readRegular(root,name,name.startsWith('scripts/')?Math.min(maxScriptBytes,remaining):remaining);
+      contents.set(name,bytes);
+      if(name!=='build.json') remaining-=bytes.length;
+    }
   }
   if (digestFiles(contents)!==seal.packageDigest) throw new Error('候选快照内容或文件名与已核准的摘要不一致。');
   for(const {path,sha256} of scripts) if(hash(contents.get(path)!)!==sha256) throw new Error('封存清单中的脚本摘要与实际文件不一致。');
@@ -244,12 +262,25 @@ export async function verifyCandidate(packagePath:string,expectedDigest:string):
   await readSnapshot(packagePath,expectedDigest);
 }
 export async function sourceFiles(packagePath:string,expectedDigest?:string) {
-  return [...await readSnapshot(packagePath,expectedDigest)].map(([path,bytes])=>({path,content:bytes.toString('utf8')}));
+  return [...await readSnapshot(packagePath,expectedDigest)].filter(([path])=>!path.startsWith(assetPrefix)).map(([path,bytes])=>({path,content:bytes.toString('utf8')}));
 }
 export async function readPackageSnapshot<T>(packagePath:string,expectedDigest:string,
   parseResources:(config:AssemblyConfig,raw:unknown)=>T|Promise<T>) {
   if (!/^[a-f0-9]{64}$/.test(expectedDigest)) throw new Error('未提供可信的候选摘要。');
+  return parseSnapshot(await readSnapshot(packagePath,expectedDigest),parseResources);
+}
+
+/** Derive admission and execution metadata from the same verified set of bytes. */
+export async function admissionSnapshot(packagePath:string,expectedDigest:string) {
+  if (!/^[a-f0-9]{64}$/.test(expectedDigest)) throw new Error('未提供可信的候选摘要。');
   const data=await readSnapshot(packagePath,expectedDigest);
+  const {config,resources}=await parseSnapshot(data,checkedPackageResources);
+  const parse=(name:string)=>JSON.parse(data.get(name)!.toString('utf8'));
+  return {config,resources,manifestYaml:data.get('agent.yaml')!.toString('utf8'),buildEnvironment:parse('build.json').id as string,
+    inputSchema:parse('schemas/input.schema.json'),resultSchema:parse('schemas/result.schema.json')};
+}
+
+async function parseSnapshot<T>(data:Map<string,Buffer>,parseResources:(config:AssemblyConfig,raw:unknown)=>T|Promise<T>) {
   const parse=(name:string)=>JSON.parse(data.get(name)!.toString('utf8'));
   const env=buildEnvironment();
   const build=parse('build.json');
@@ -266,6 +297,7 @@ export async function readPackageSnapshot<T>(packagePath:string,expectedDigest:s
   const migrations=(build.generality?.caseMigrations??[]) as NonNullable<GeneralityAudit['caseMigrations']>;
   const comparisons=migrations.filter(m=>m.requiresArtifact||m.original.expect.some(a=>a.path.startsWith('/artifacts/'))).map(m=>({name:m.caseName,peer:m.comparisonCase}));
   return {image:env.image,isolated:lockedDockerTurn(worker),code:data.get('dist/business.mjs')!.toString('utf8'),config,resources,comparisons,cases:parse('tests/cases.json') as GeneratedAgency['cases'],
+    skillAssets:new Map([...data].filter(([path])=>path.startsWith(assetPrefix))),
     scripts:scriptManifest(build).map(entry=>({...entry,content:data.get(entry.path)!.toString('utf8')})),
     nativeInstructions:config.useRuntimeNative&&typeof build.nativeInstructions==='string'?build.nativeInstructions:undefined,
     nativeLegacyCases:new Set<string>(config.useRuntimeNative&&Array.isArray(build.nativeLegacyCases)?build.nativeLegacyCases:[]),

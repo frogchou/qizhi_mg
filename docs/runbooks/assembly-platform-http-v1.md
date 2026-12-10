@@ -50,7 +50,7 @@ MCP 目录可选的 `resultContract` 描述 SDK 的 `job.reply.value`（中台�
 }
 ```
 
-ZIP 根目录直接包含 agent.yaml、assembly.json、seal.json 等封存文件，支持 Stored/Deflate。包摘要按封存文件名和内容计算，ZIP 压缩方式和时间戳可以不同。压缩包上限 11 MiB。不同候选允许复用尚在开发的业务版本。standalone 产生独立工单，test_transaction 由中台为同一候选绑定专用测试事务，调用方不能指定正式事务 ID。相同 requestId 和相同内容返回原试跑。改变候选或试跑参数时使用新的 requestId。
+ZIP 根目录直接包含 agent.yaml、assembly.json、seal.json 等封存文件，支持 Stored/Deflate。包摘要按封存文件名和内容计算，ZIP 压缩方式和时间戳可以不同。压缩包上限 145 MiB，展开后的候选包上限 144 MiB。可选的 `skill-assets/` 保存上传文件的原始相对路径和字节，最多 512 个文件、合计 128 MiB。`build.json` 的 `skillAssets` 逐项记录 `path`、`sizeBytes` 和 `sha256`。原生会话和随包脚本可从当前工作目录的 `skill-assets/` 读取这些文件。不同候选允许复用尚在开发的业务版本。standalone 产生独立工单，test_transaction 由中台为同一候选绑定专用测试事务，调用方不能指定正式事务 ID。相同 requestId 和相同内容返回原试跑。改变候选或试跑参数时使用新的 requestId。
 
 正式推送的公共字段为 `agentId`、`version`、`packageDigest`、`archiveBase64`，另传一项提审依据。正式中台对两条路径使用同一套身份、封包、Schema、资源绑定、构建环境和版本检查。
 

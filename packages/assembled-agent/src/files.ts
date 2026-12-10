@@ -1,3 +1,4 @@
+import { sourceDotName } from '../../agent-protocol/src/delivery.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -22,7 +23,7 @@ export function localPath(path:string) {
   return parts.join('/');
 }
 export function fileName(name:string) {
-  if (typeof name!=='string' || !name.trim() || name.length>180 || /^[. ]|[. ]$|[<>:"/\\|?*\x00-\x1f]/.test(name)
+  if (typeof name!=='string' || !name.trim() || name.length>180 || (name.startsWith('.') && !sourceDotName(name)) || /^ |[. ]$|[<>:"/\\|?*\x00-\x1f]/.test(name)
     || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.]|$)/i.test(name)) throw new Error('制品或样例文件名无效。');
   return name;
 }

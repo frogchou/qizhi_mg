@@ -1,9 +1,11 @@
+import { sourceDotName } from '../../agent-protocol/src/delivery.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { skillBundleDigest } from './assembly-resources-skill.js';
+import { describeAssets } from '../../agent-protocol/src/candidate-assets.js';
 import { scriptToolName, temporaryInputToolName, validatedPackageScripts } from './native-package-scripts.js';
 import { invocationRoot, nativeImageByteLimit, readNativePng, safeId, samePath, sha256 } from './native-image-store.js';
 import { pngDimensions } from './png.js';
@@ -26,7 +28,7 @@ const mime: Record<string, string> = {
 function mediaType(name: string) { return mime[extname(name).slice(1).toLowerCase()] ?? 'application/octet-stream'; }
 export function artifactPath(path: unknown, input = false): string {
   if (typeof path !== 'string' || !path || path.length > 512 || /[<>:"\\|?*\x00-\x1f\x7f]/.test(path) ||
-      path.split('/').some(part => !part || part === '.' || part === '..' || (!input && part.startsWith('.')) || part.trim() !== part || part.endsWith('.') ||
+      path.split('/').some(part => !part || part === '.' || part === '..' || (!input && part.startsWith('.') && !sourceDotName(part)) || part.trim() !== part || part.endsWith('.') ||
         Buffer.byteLength(part) > 200 || /^(?:con|prn|nul|aux|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)) ||
       path.split('/').length > 12) throw new TaskFault('原生任务文件需要有效的相对路径。');
   return path;
@@ -67,6 +69,7 @@ export function requestDigest(input: NativeTaskInput) {
     version: 1, prompt: input.prompt, allowImage: input.allowImage !== false,
     ...(input.transactionFiles?{transactionLibrary:input.transactionFiles.transactionId}:{}),
     ...(input.transactionWork?{transactionWork:input.transactionWork.transactionId}:{}),
+    ...(input.skillAssets?.size?{skillAssets:describeAssets(input.skillAssets)}:{}),
     ...(scripts.length?{packageScripts:scripts.map(s=>[s.path,s.sha256]).sort(byName)}:{}),
     files: files.map(f => [f.path, sha256(f.bytes)]).sort(byName),
     skills: skills.map(s => [s.id, s.version, skillBundleDigest(s.content, s.files)]).sort(byName),
@@ -75,11 +78,18 @@ export function requestDigest(input: NativeTaskInput) {
 }
 
 /** Only the materialized inputs and deliverables belong to this attempt. The user's profile is never staged or cleaned. */
-export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'>, run: (work: string) => Promise<T>) {
+export async function inTaskArea<T>(root: string, input: Pick<NativeTaskInput,'files'|'skills'|'packageScripts'|'skillAssets'>, run: (work: string) => Promise<T>) {
   const work = await mkdtemp(join(root, 'materials-'));
   try {
     await Promise.all([mkdir(join(work,'inputs'), {recursive:true}), mkdir(join(work,'outputs','final'), {recursive:true}),
       mkdir(join(work,'.agents','skills'), {recursive:true})]);
+    if (input.skillAssets?.size) {
+      for (const {path} of describeAssets(input.skillAssets)) {
+        const target=join(work,path);
+        await mkdir(dirname(target),{recursive:true});
+        await writeFile(target,input.skillAssets.get(path)!,{flag:'wx',mode:0o444});
+      }
+    }
     for(const script of validatedPackageScripts(input.packageScripts??[])){
       const path=join(work,'inputs','package',artifactPath(script.path));
       await mkdir(dirname(path),{recursive:true});
@@ -145,11 +155,23 @@ export async function collectOutputs(work: string, home: string, threadId: strin
   let total = 0, entries = 0;
   async function visit(folder: string, prefix: string) {
     for await (const entry of await opendir(folder)) {
-      if (++entries > 256) throw new TaskFault('原生任务交付目录内项目过多。');
-      const name = artifactPath(prefix+entry.name), path = join(folder,entry.name);
+      const name = prefix + entry.name, path = join(folder,entry.name);
+      const label = 'outputs/' + name.replace(/[\x00-\x1f\x7f]/g, '�').slice(0, 520);
+      if (++entries > 256) throw new TaskFault(`交付目录超过 256 项（${label}）。`);
+      try { artifactPath(name); }
+      catch {
+        const reason = entry.name.startsWith('.') && !sourceDotName(entry.name) ? '该隐藏文件或目录不是受支持的源码配置' :
+          name.split('/').length > 12 ? '路径超过 12 层' :
+          name.length > 512 || Buffer.byteLength(entry.name) > 200 ? '路径或文件名过长' : '文件名包含保留名、特殊字符或无效的首尾字符';
+        throw new TaskFault(`交付路径无效（${label}）：${reason}。`);
+      }
       if (entry.isDirectory()) { await visit(path, name+'/'); continue; }
-      if (!entry.isFile() || files.length >= countLimit) throw new TaskFault('原生任务产物需要为允许数量的普通文件。');
-      const bytes = await readOrdinary(path, Math.min(fileLimit, totalLimit-total));
+      if (!entry.isFile()) throw new TaskFault(`交付文件不是普通文件（${label}）。`);
+      if (files.length >= countLimit) throw new TaskFault(`交付文件超过 ${countLimit} 个（${label}）。`);
+      if (files.some(file => nameKey(file.name) === nameKey(name))) throw new TaskFault(`交付文件重名（${label}）。`);
+      let bytes: Buffer;
+      try { bytes = await readOrdinary(path, Math.min(fileLimit, totalLimit-total)); }
+      catch (error) { throw new TaskFault(`${label}：${error instanceof TaskFault ? error.message : '无法读取交付文件。'}`); }
       files.push({name,bytes,mediaType:mediaType(name)}); total += bytes.length;
     }
   }
