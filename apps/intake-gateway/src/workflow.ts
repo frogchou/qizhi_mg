@@ -17,6 +17,20 @@ export const terminal = (s: string) => ['accepted', 'planning_failed', 'failed',
 export const stateLabel = (s: string) => states[s] || '处理中';
 export const commandKey = (chat: Actor, kind: string, source: string) => digest([roomKey(chat), chat.openId, kind, source]);
 const compact = (s: string, size = 120) => s.length > size ? s.slice(0, size - 1) + '…' : s;
+export function reviewPreview(status: TaskStatus): Pick<ChannelCard,'lines'|'markdownAt'> {
+  const lines = [`工单 ${status.taskId} · 第 ${status.revision} 版`];
+  if (!status.preview) return {lines:[...lines,'请发起人在栖知查看本版交付内容。'],markdownAt:undefined};
+  if (status.preview.length <= 3000) return {lines:[...lines,status.preview],markdownAt:1};
+  const excerpt = status.preview.slice(0,3000).replace(/[\uD800-\uDBFF]$/u,'');
+  const lineEnd = status.preview.lastIndexOf('\n',excerpt.length);
+  if (lineEnd > 0) {
+    lines.push(excerpt.slice(0,lineEnd));
+    // Preserve a long paragraph after a short heading without interpreting a cut-off link or tag.
+    if (lineEnd < excerpt.length / 2) lines.push(excerpt.slice(lineEnd+1));
+  } else lines.push(excerpt);
+  lines.push('此处展示节选，完整内容可在栖知「交付成果」查看。');
+  return {lines,markdownAt:lineEnd > 0 ? 1 : undefined};
+}
 const preview = (m: IncomingMessage) => [m.text, ...m.attachments.map(a => a.filename), ...m.documentUrls.filter(u => !m.text.includes(u))].filter(Boolean).join(' ');
 const progress = /^(?:查询?进度|查看进度|工单进度|查状态|进度)(?:\s+([\w-]+))?[?？。！!]?$/u;
 const materialCue = /^(?:补(?:交|充|料)|提供(?:资料|材料)|资料[：:]|材料[：:]|回答\s)/u;
@@ -564,8 +578,8 @@ export class Workflow {
         await this.button(actor, anchor, actor.chatType === 'group' ? '验收并交付到本群' : '验收并接收', { ...a, decision: 'accept' }, actor.openId, 'primary'),
         await this.button(actor, anchor, '要求修改', { ...a, decision: 'revise' }, actor.openId),
       ];
-      await this.db.enqueue(anchor + '/' + digest(status.preview ?? null), { actor, anchor, target: task, card: { title: '工单待验收',
-        lines: [`工单 ${status.taskId} · 第 ${status.revision} 版`, status.preview ? compact(status.preview, 3000) : '请发起人在栖知查看本版交付内容。'],
+      await this.db.enqueue(anchor + '/markdown/' + digest(status.preview ?? null), { actor, anchor, target: task, card: { title: '工单待验收',
+        ...reviewPreview(status),
         buttons, inputLabel: '修改意见' }, gate: { kind: 'state', state: status.state, revision: status.revision, reviewId: status.reviewId } });
       for (const file of status.previewFiles || []) {
         const key = `${anchor}/preview/${file.id}`;

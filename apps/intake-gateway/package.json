@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.77.0",
+    "markdown-it": "15.0.3",
     "pg": "^8.14.1"
   },
   "devDependencies": {

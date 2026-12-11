@@ -1,4 +1,5 @@
 import type { Attachment, ChannelCard, Conversation, IncomingEvent, IncomingMessage, QuestionField, UnscopedRecall } from './ports.js';
+import { markdownElements } from './card-markdown.js';
 
 type Fields = Record<string, unknown>;
 export function fields(value: unknown): Fields {
@@ -152,7 +153,13 @@ export function renderQuestionField(field: QuestionField): Fields[] {
 
 export function renderCard(card: ChannelCard, marker?: string) {
   const elements: Fields[] = [];
-  if (card.lines.length || marker) elements.push({tag: 'div', ...(marker ? {element_id: marker} : {}), text: plain(card.lines.join('\n') || card.title)});
+  const body = card.markdownAt;
+  if (body !== undefined && card.lines[body]) {
+    if (body > 0) elements.push({tag:'div',text:plain(card.lines.slice(0,body).join('\n'))});
+    elements.push(...markdownElements(card.lines[body]));
+    if (body+1 < card.lines.length) elements.push({tag:'div',text:plain(card.lines.slice(body+1).join('\n'))});
+  } else if (card.lines.length || marker) elements.push({tag:'div',text:plain(card.lines.join('\n') || card.title)});
+  if (marker && elements.length) elements[0].element_id = marker;
   for (const [index, form] of (card.forms ?? []).entries()) {
     elements.push({tag:'form', name:'question_' + index, elements:[
       ...form.fields.flatMap(renderQuestionField), renderButton(form.button,'submit_' + index,true)]});

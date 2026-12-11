@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { ChannelApiError, HttpChannelApi, type ChannelApi, type GroupCapability, type TaskStatus } from './control-plane.js';
 import { FeishuResourceError, type Actor, type Conversation, type FeishuTransport, type Gateway, type GatewayOptions, type IncomingEvent, type UnscopedRecall } from './ports.js';
 import { accountKey, actorOf, digest, GatewayStore, roomKey, type OutboxRow, type StoredEvent, type TaskRow } from './store.js';
-import { rejected, terminal, Workflow } from './workflow.js';
+import { rejected, reviewPreview, terminal, Workflow } from './workflow.js';
 import { cardEditWindowClosed } from './feishu.js';
 
 function errorClass(error: unknown) {
@@ -337,8 +337,7 @@ export class IntakeGateway implements Gateway {
       p.card.lines = this.workflow.progressLines(auth.status,p.actor);
     }
     if (p.card && auth.status && p.gate?.kind === 'state' && p.gate.state === 'awaiting_review') {
-      p.card.lines = [`工单 ${auth.status.taskId} · 第 ${auth.status.revision} 版`,
-        auth.status.preview?.slice(0, 3000) || '请发起人在栖知查看本版交付内容。'];
+      Object.assign(p.card,reviewPreview(auth.status));
     }
     if (anchorMessage && p.card) {
       try {
@@ -353,7 +352,8 @@ export class IntakeGateway implements Gateway {
             WHERE scope=$1 AND message_id=$2 AND anchor=$3`, [roomKey(p.actor),anchorMessage,p.anchor]);
           return this.store.finishOut(row.operation,'stale');
         }
-        if (p.gate?.kind !== 'interaction') throw error;
+        const review = p.gate?.kind === 'state' && p.gate.state === 'awaiting_review' && p.anchor.startsWith('review/');
+        if (p.gate?.kind !== 'interaction' && !review) throw error;
         // An uneditable card keeps its reply target; only the replacement may run its buttons.
         await this.store.rows('UPDATE intake_gateway.messages SET anchor=NULL WHERE scope=$1 AND message_id=$2 AND anchor=$3',
           [roomKey(p.actor),anchorMessage,p.anchor]);
@@ -378,7 +378,7 @@ export class IntakeGateway implements Gateway {
         id = await this.transport.sendFile(p.actor, file, row.uuid, beforeSend);
       } else {
         const text = delivery.text || '';
-        if (Buffer.byteLength(text) <= 8_000) id = await this.transport.sendCard(p.actor, { title: '已验收的交付内容', lines: [text] }, row.uuid);
+        if (Buffer.byteLength(text) <= 8_000) id = await this.transport.sendCard(p.actor, { title: '已验收的交付内容', lines: [text], markdownAt:0 }, row.uuid);
         else {
           const bytes = Buffer.from(text);
           id = await this.transport.sendFile(p.actor, { filename: '工单交付.txt', mimeType: 'text/plain', size: bytes.length, body: Readable.from([bytes]) }, row.uuid, beforeSend);

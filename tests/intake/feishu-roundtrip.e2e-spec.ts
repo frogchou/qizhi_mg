@@ -354,12 +354,16 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
 
   it('单聊发起人在验收表单点验收并接收会生成交付回执', async () => {
     const taskId = await openPrivateOrder();
+    const summary = '本版清单\n\n| 智能体 | 用途 |\n| --- | --- |\n| 定格动画制作 | 生成短片 |';
     await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2 WHERE id=$1",
-      [taskId,JSON.stringify({mode:'direct_answer',summary:'测试报告定稿'})]);
+      [taskId,JSON.stringify({mode:'direct_answer',summary})]);
     await settle(()=>Boolean(cardWith('验收并接收')));
+    expect(renderCard(cardWith('验收并接收')![1]).body.elements).toContainEqual({tag:'markdown',content:summary});
     await click(privateOwner,'验收并接收','通过');
     await settle(async ()=>(await db.query('SELECT 1 FROM feishu_delivery_items WHERE task_id=$1 AND receipt_id IS NOT NULL',[taskId])).length>0);
     expect(await db.query('SELECT state FROM tasks WHERE id=$1',[taskId])).toEqual([{state:'accepted'}]);
     expect(await db.query('SELECT 1 FROM feishu_review_decisions WHERE task_id=$1',[taskId])).toHaveLength(1);
+    const delivered=[...sent.values()].find(c=>c.title==='已验收的交付内容')!;
+    expect(renderCard(delivered).body.elements).toContainEqual({tag:'markdown',content:summary});
   },40_000);
 });

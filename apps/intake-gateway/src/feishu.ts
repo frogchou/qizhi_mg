@@ -24,7 +24,11 @@ export function cardEditWindowClosed(error: unknown): boolean {
   return [230011,230031,230072,230110].includes(code);
 }
 function cardContent(card: ChannelCard, marker?: string) {
-  const json = JSON.stringify(renderCard(card, marker));
+  let json = JSON.stringify(renderCard(card, marker));
+  if (card.markdownAt !== undefined && (Buffer.byteLength(json) > 30 * 1024 || (json.match(/"tag":/g) ?? []).length > 200)) {
+    // Preserve the original body and form when mixed content needs too many separate components.
+    json = JSON.stringify(renderCard({...card,markdownAt:undefined},marker));
+  }
   if (Buffer.byteLength(json) > 30 * 1024) throw new FeishuResourceError('too_large');
   return json;
 }

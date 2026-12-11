@@ -111,7 +111,10 @@ export class QuestionWorkflow {
     } else {
       const files = i.reviewFiles ?? [];
       const prompt = files.length ? i.prompt?.replace(/^请在「交付成果」查看本轮待确认文件（[1-9]\d* 份）。\n\n/u,'') : i.prompt;
-      if (prompt && prompt !== i.title) card.lines.push(prompt);
+      if (prompt && prompt !== i.title) {
+        card.markdownAt = card.lines.length;
+        card.lines.push(prompt);
+      }
       if (files.length) {
         const names = files.slice(0,3).map(f=>[...f.filename].length>60 ? [...f.filename].slice(0,59).join('')+'…' : f.filename);
         card.lines.push(`本轮待确认文件（${files.length} 份）：${names.join('、')}${files.length>names.length ? '等' : ''}。请查看本会话中对应的文件。`);
@@ -142,7 +145,7 @@ export class QuestionWorkflow {
     // v2 upgrades already-delivered text-only cards in place exactly once per projected view.
     const projection = `/form-v2/${revision}/${digest([version,target.privateRef ?? null])}`;
     const replaceMessageId = await this.db.questionCardToReplace(actor,anchor);
-    const key = anchor+projection+(replaceMessageId ? '/renew/'+replaceMessageId : '');
+    const key = anchor+projection+(card.markdownAt === undefined ? '' : '/markdown')+(replaceMessageId ? '/renew/'+replaceMessageId : '');
     await this.db.enqueue(key,{actor,anchor,target,card,revision,gate,replaceMessageId});
     if (!privateGroupQuestion(actor,i)) {
       for (const file of i.reviewFiles ?? []) {

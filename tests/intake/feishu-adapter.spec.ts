@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { documentRef, historyMessage, normalizeCallback, normalizeMembership, normalizeMessage, renderCard } from '../../apps/intake-gateway/src/feishu-events';
 import { FeishuApi, markerFor } from '../../apps/intake-gateway/src/feishu';
 import { bindEvents } from '../../apps/intake-gateway/src/main';
+import { reviewPreview } from '../../apps/intake-gateway/src/workflow';
 
 const app = {appId:'cli_test',tenantKey:'tenant-a',botOpenId:'ou_bot'};
 const chat = {appId:app.appId,tenantKey:app.tenantKey,chatType:'group' as const,chatId:'oc_a'};
@@ -14,6 +15,42 @@ const event = {...header,message:msg,sender:{sender_type:'user',sender_id:{open_
 const client = (mock: object) => mock as ConstructorParameters<typeof FeishuApi>[0];
 
 describe('飞书 SDK 消息、会话与文档适配', () => {
+  it('截取较长验收正文时仍给出标题下的段落，并保留完整字符', () => {
+    const start='### 核查结果\n\n';
+    const first=start+'资'.repeat(2999-start.length);
+    const status={taskId:'order',state:'awaiting_review',revision:0,reviewId:'review',interactions:[],deliveries:[],preview:first+'🔎后续说明'};
+    const preview=reviewPreview(status);
+    expect(preview.lines.slice(1,-1).join('\n')).toBe(first);
+    expect(preview.lines.at(-1)).toContain('交付成果');
+    expect(preview.markdownAt).toBe(1);
+  });
+  it('把完整的模型表格交给原生富文本，保留工单号、表单及回调', () => {
+    const table = ['| 智能体名称 | 功能 | 用途 |','| --- | --- | --- |',
+      ...Array.from({length:12},(_,i)=>`| 第 ${i+1} 项 | **功能** | [资料](https://example.org/source) |`)].join('\n');
+    const body = '以下是完整清单。\n\n'+table;
+    const card = renderCard({title:'工单待验收',lines:['工单 order · 第 0 版',body],markdownAt:1,
+      inputLabel:'修改意见',buttons:[{label:'验收并接收',ref:'accept'}]},'delivery_marker');
+    expect(card.body.elements).toMatchObject([
+      {tag:'div',element_id:'delivery_marker',text:{tag:'plain_text',content:'工单 order · 第 0 版'}},
+      {tag:'markdown',content:body},
+      {tag:'form',elements:[{name:'answer'},{behaviors:[{type:'callback',value:{ref:'accept'}}]}]},
+    ]);
+  });
+  it('长卡片按飞书每个富文本组件四张表的上限分段，保留代码中的表格示例', () => {
+    const tables=Array.from({length:5},(_,i)=>`| 标题 |\n| --- |\n| 第 ${i+1} 张 |`);
+    const code=['```text','| 代码示例 |','| --- |','```'].join('\n');
+    const source=[code,...tables].join('\n\n');
+    const elements=renderCard({title:'交付',lines:[source],markdownAt:0},'receipt').body.elements;
+    expect(elements.map(e=>e.tag)).toEqual(['markdown','markdown']);
+    expect(elements[0]).toMatchObject({element_id:'receipt',content:expect.stringContaining(code)});
+    expect(String(elements[0].content)).toContain('第 4 张');
+    expect(String(elements[1].content)).toContain('第 5 张');
+  });
+  it('模型文本中的飞书人员标签保持为字面文字，旁边的普通段落仍可排版', () => {
+    const src='**说明**\n\n这是用户引用的 <at id=all></at>。';
+    const els=renderCard({title:'报告',lines:[src],markdownAt:0}).body.elements;
+    expect(els).toMatchObject([{tag:'markdown',content:'**说明**'},{tag:'div',text:{tag:'plain_text',content:'这是用户引用的 <at id=all></at>。'}}]);
+  });
   it('从真实发送人及 mentions 识别群需求，对其他应用、租户和机器人消息停止处理', () => {
     expect(normalizeMessage(event,app)).toMatchObject({...actor,messageId:msg.message_id,text:'做一张简报',mentionsBot:true});
     expect(normalizeMessage({...event,message:{...msg,mentions:[]}},app)?.mentionsBot).toBe(false);

@@ -53,6 +53,8 @@ export interface QuestionForm {
 export interface ChannelCard {
   title: string;
   lines: string[];
+  /** Position of the model's authorized Markdown body among the literal labels and instructions. */
+  markdownAt?: number;
   buttons?: Array<{ label: string; ref: string; style?: 'primary' | 'danger'; confirm?: {title: string; text: string} }>;
   forms?: QuestionForm[];
   /** A Feishu form text input submitted by a button, if supplied. */
