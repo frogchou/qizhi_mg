@@ -13,7 +13,7 @@ export function nodeWorkspaceGuide(context:WorkOrderContext,materials:Pick<TaskE
     description:inTransaction && context.isAssemblyTrial?'本单为候选包的测试事务工单，可复用同一候选在该测试事务中已归档的笔记和成果。':inTransaction?'本工单属于持续事务；可以引用该事务已发布的资料。':context.kind==='assembly_trial'?
       '本次为独立装配试跑，未绑定事务。试跑资料和笔记归此测试工单。':'本次为独立工单，资料和笔记归本单。',
     pathBase:'节点资料和交付路径相对于本节点工作目录。',directories:workOrderDirectories.node,
-    ...(inTransaction && memoryPath ? {memoryPath} : {}),
+    ...(memoryPath ? {memoryPath} : {}),
     ...(workFiles?{workFiles:{...workFiles,transactionId:context.transactionId,
       description:'工作文件属于本事务。原生会话可在该位置读写事务文件，成功同步后其他获授权工单可继续修改。SDK 通过文件动作读写，其他节点使用当前租约领取副本并按修订号提交更改。'}}:{}),
     inputs:[...(materials.taskInputs??[]).map(f=>({name:f.displayName,path:f.path,sha256:f.sha256})),

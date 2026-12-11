@@ -49,13 +49,14 @@ export class ConsoleTokens {
     if (token?.status !== 'active') throw new UnauthorizedException('令牌无效、已停用或已到期。');
     return token;
   }
-  async checkTask(token: ConsoleToken, taskId: string) {
-    if (token.role === 'admin') return;
-    const rows = await this.db.query('SELECT 1 FROM tasks WHERE id=$1 AND owner_token_id=$2', [taskId, token.id]);
+  async checkTask(token: ConsoleToken, taskId: string, sharedDownload=false) {
+    const rows = await this.db.query(`SELECT 1 FROM tasks WHERE id=$1 AND
+      (owner_token_id=$2 OR ($3 AND source_system IS DISTINCT FROM 'feishu'))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
     if (!rows.length) throw new NotFoundException('工单不存在。');
   }
-  async checkTransaction(owner: string, id: string) {
-    const rows = await this.db.query('SELECT 1 FROM factory_transactions WHERE owner_token_id=$1 AND id::text=lower($2) AND test_candidate_id IS NULL',[owner,id]);
+  async checkTransaction(token: ConsoleToken, id: string) {
+    const rows = await this.db.query(`SELECT 1 FROM factory_transactions WHERE owner_kind='personal' AND id::text=lower($1)
+      AND ($2 OR (owner_token_id=$3 AND test_candidate_id IS NULL))`,[id,token.role==='admin',token.id]);
     if (!rows.length) throw new NotFoundException('事务不存在。');
   }
   list(): Promise<ConsoleToken[]> {

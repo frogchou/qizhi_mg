@@ -70,8 +70,8 @@ export class FactoryChanges {
 
   private async replay(after: Watermarks, through: Watermarks) {
     const [events, audit] = await Promise.all([
-      this.db.query<ActivityRow[]>(`SELECT ${activityColumns} FROM task_activity_events e
-        WHERE e.id > $1 AND e.id <= $2 ORDER BY e.id LIMIT $3`, [after.activity, through.activity, batchSize + 1]),
+      this.db.query<ActivityRow[]>(`SELECT ${activityColumns} FROM task_activity_events e JOIN tasks t ON t.id=e.task_id
+        WHERE t.source_system IS DISTINCT FROM 'feishu' AND e.id > $1 AND e.id <= $2 ORDER BY e.id LIMIT $3`, [after.activity, through.activity, batchSize + 1]),
       this.db.query<RegistryEvent[]>(`SELECT id,action,payload->>'agentId' AS "agentId",payload->>'version' AS version,occurred_at AS "occurredAt"
         FROM audit_events WHERE action LIKE 'agent.%' AND id > $1 AND id <= $2 ORDER BY id LIMIT $3`, [after.audit, through.audit, batchSize + 1]),
     ]);

@@ -1,9 +1,10 @@
-import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import './task-activity.css';
 import './task-inputs.css';
 import './task-delivery.css';
 import { TokenManagement, type AccessToken } from './TokenManagement';
+import { FeishuBinding } from './FeishuBinding';
 import { KnowledgeAccess } from './KnowledgeAccess';
 import { DeliveryBody } from './DeliveryBody';
 import { AgentAssembly } from './AgentAssembly';
@@ -16,12 +17,15 @@ import { buildApiHeaders, type WorkflowStage } from './lib/workflow';
 
 type Task = { id: string; goal: string; state: string; acceptanceMode?: string; createdAt: string; updatedAt: string };
 type Agent = { agentId: string; displayName: string; version: string; status: string };
+type RespondToInteraction = (interactionId: string, response: Record<string, unknown>, message?: string, files?: File[]) => Promise<void> | void;
 type ReviewRound = {
   id:string; round:number; decision:string|null; revision_number?:number;
   criteria:Array<{id:string;requirement:string;priority:string;basis:string}>;
   assessment:{items:Array<{id:string;status:string;reason:string;evidenceIds:string[]}>;reportedGaps:string[];error?:string;evidence:Array<{id:string;source:string;text:string}>};
 };
 type TaskDetail = {
+  intakeChatType?: 'group' | 'p2p';
+  currentReviewId?: string | null;
   capabilityCalls?:CapabilityCall[];
   acceptanceRounds?:ReviewRound[];
   task: Task & Record<string, unknown>;
@@ -63,7 +67,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   const admin = identity?.role === 'admin';
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [page,setPage] = useState<'tasks'|'assembly'|'tokens'|'knowledge'>('tasks');
+  const [page,setPage] = useState<'tasks'|'assembly'|'tokens'|'knowledge'|'feishu'>('tasks');
   const [options,setOptions] = useState<CapabilityOption[]>([]);
   const [scope,setScope] = useState<string[]|undefined>();
   const [datasetScope,setDatasetScope] = useState<string[]|undefined>();
@@ -76,6 +80,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
   const [stoppingId, setStoppingId] = useState('');
+  const stagedAnswers = useRef(new WeakMap<File, {taskId: string; id: string}>());
   const [streamStatus, setStreamStatus] = useState<TaskStreamStatus>('disconnected');
   const [now, setNow] = useState(() => Date.now());
   const [preview, setPreview] = useState<{ fileName: string; content: string } | null>(null);
@@ -253,7 +258,19 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   async function reviewTask(decision: 'accept' | 'rework' | 'supplement') {
     if (!detail) return;
     if (decision === 'rework' && !window.confirm('将保留当前交付版本，并携带质检意见重新生成。确认继续？')) return;
-    try { await api(`/v1/tasks/${detail.task.id}/review`, { method: 'POST', body: JSON.stringify({ decision, reviewId:detail.acceptanceRounds?.at(-1)?.id }) }); setNotice(decision === 'supplement' ? '已提交补查请求。' : decision === 'rework' ? '已发起返工。' : '已确认当前交付。'); await refresh(detail.task.id); }
+    try {
+      const channel = detail.task.source_system === 'feishu';
+      const reviewId = channel ? detail.currentReviewId ?? null : detail.acceptanceRounds?.at(-1)?.id;
+      const revisionNumber = detail.task.revision_number;
+      const releaseToGroup = detail.intakeChatType === 'group' && decision === 'accept';
+      await api(`/v1/tasks/${detail.task.id}/review`, {
+        method: 'POST',
+        ...(channel ? {headers:{'Idempotency-Key':`console-${detail.task.id}-${revisionNumber}-${reviewId ?? 'direct'}-${decision}`}} : {}),
+        body: JSON.stringify({decision, reviewId, ...(channel ? {revisionNumber,releaseToGroup} : {})}),
+      });
+      setNotice(decision === 'supplement' ? '已提交补查请求。' : decision === 'rework' ? '已发起返工。' : '已确认当前交付。');
+      await refresh(detail.task.id);
+    }
     catch (error) { setNotice(error instanceof Error ? error.message : '人工决定提交失败。'); }
   }
 
@@ -281,10 +298,26 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     } catch (error) { setNotice(error instanceof Error ? error.message : '资料下载失败。'); }
   }
 
-  async function respondInteraction(interactionId: string, response: Record<string, unknown>, message?: string) {
+  async function respondInteraction(interactionId: string, response: Record<string, unknown>, message?: string, files: File[] = []) {
     if (!detail) return;
     try {
-      await api(`/v1/tasks/${detail.task.id}/interactions/${interactionId}/respond`, { method: 'POST', headers: { 'idempotency-key': crypto.randomUUID() }, body: JSON.stringify({ response, ...(message ? { message } : {}) }) });
+      const taskId = detail.task.id;
+      const inputIds: string[] = [];
+      for (const file of files) {
+        let staged = stagedAnswers.current.get(file);
+        if (staged?.taskId !== taskId) {
+          const form = new FormData();
+          form.append('file', file, file.name);
+          const {upload} = await api<{upload: {id: string}}>(`/v1/tasks/${taskId}/inputs/uploads`, {method: 'POST', body: form});
+          staged = {taskId, id: upload.id};
+          stagedAnswers.current.set(file, staged);
+        }
+        inputIds.push(staged.id);
+      }
+      const body = JSON.stringify({response, ...(message ? {message} : {}), ...(inputIds.length ? {inputIds} : {})});
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+      const key = 'console-' + interactionId + '-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      await api(`/v1/tasks/${taskId}/interactions/${interactionId}/respond`, {method: 'POST', headers: {'Idempotency-Key': key}, body});
       setNotice('已提交回答，正在恢复任务。');
       await refresh(detail.task.id);
     } catch (error) { setNotice(error instanceof Error ? error.message : '回答提交失败。'); }
@@ -302,7 +335,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   return <main className="console-shell">
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
-      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
+      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <button className={page === 'feishu' ? 'active' : ''} onClick={() => setPage('feishu')}>绑定飞书</button>}{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
       <div className="top-actions"><span className="online"><i />{identity?.name ?? '连接中'}</span><button className="text-button" onClick={() => logout(token)}>退出</button></div>
     </header>
 
@@ -318,7 +351,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     </aside>
 
     <section className="execution-main">
-      {page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
+      {page==='feishu' && identity?.role === 'user' ? <FeishuBinding api={api}/> : page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
       <form className="new-task-form" onSubmit={submit}>
         <label htmlFor="goal">输入需求信号</label>
         <textarea id="goal" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="例如：基于知识库中的 438c 项目资料，生成一份项目介绍 PPT" />
@@ -331,14 +364,14 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
       </form>
       {detail ? <ExecutionPanel detail={detail}
         retryApi={detail.task.id === selectedId ? api : undefined}
-        onRetried={(id) => void updateDetail(id, false).catch((error: unknown) => setNotice(error instanceof Error ? error.message : '无法更新重试后的任务详情。'))} stopping={stoppingId === detail.task.id} onStop={() => void stopTask(detail.task.id)} streamStatus={streamStatus} currentTime={now} onApprove={() => void reviewTask('accept')} onSupplement={() => void reviewTask('supplement')} onRework={() => void reviewTask('rework')} onRespondInteraction={(id, response, message) => void respondInteraction(id, response, message)} onDownload={(artifact) => void downloadArtifact(artifact)} onPreview={(artifact) => void previewArtifact(artifact)} onDownloadInput={(input) => void downloadInput(input)} /> : <EmptyExecution />}
+        onRetried={(id) => void updateDetail(id, false).catch((error: unknown) => setNotice(error instanceof Error ? error.message : '无法更新重试后的任务详情。'))} stopping={stoppingId === detail.task.id} onStop={() => void stopTask(detail.task.id)} streamStatus={streamStatus} currentTime={now} onApprove={() => void reviewTask('accept')} onSupplement={() => void reviewTask('supplement')} onRework={() => void reviewTask('rework')} onRespondInteraction={respondInteraction} onDownload={(artifact) => void downloadArtifact(artifact)} onPreview={(artifact) => void previewArtifact(artifact)} onDownloadInput={(input) => void downloadInput(input)} /> : <EmptyExecution />}
       </>}
     </section>
     {preview && <ArtifactPreview preview={preview} onClose={() => setPreview(null)} />}
   </main>;
 }
 
-export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onStop, stopping, streamStatus = 'disconnected', currentTime = Date.now(), onApprove, onRework = () => undefined, onRespondInteraction = () => undefined, onDownload = () => undefined, onPreview = () => undefined, onDownloadInput = () => undefined }: { detail: TaskDetail; retryApi?: TaskApi; onRetried?: (taskId: string) => void; onSupplement?: () => void; onStop?: () => void; stopping?: boolean; streamStatus?: TaskStreamStatus; currentTime?: number; onApprove: () => void; onRework?: () => void; onRespondInteraction?: (interactionId: string, response: Record<string, unknown>, message?: string) => void; onDownload?: (artifact: TaskPresentation['artifacts'][number]) => void; onPreview?: (artifact: TaskPresentation['artifacts'][number]) => void; onDownloadInput?: (input: TaskPresentation['inputs'][number]) => void }) {
+export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onStop, stopping, streamStatus = 'disconnected', currentTime = Date.now(), onApprove, onRework = () => undefined, onRespondInteraction = () => undefined, onDownload = () => undefined, onPreview = () => undefined, onDownloadInput = () => undefined }: { detail: TaskDetail; retryApi?: TaskApi; onRetried?: (taskId: string) => void; onSupplement?: () => void; onStop?: () => void; stopping?: boolean; streamStatus?: TaskStreamStatus; currentTime?: number; onApprove: () => void; onRework?: () => void; onRespondInteraction?: RespondToInteraction; onDownload?: (artifact: TaskPresentation['artifacts'][number]) => void; onPreview?: (artifact: TaskPresentation['artifacts'][number]) => void; onDownloadInput?: (input: TaskPresentation['inputs'][number]) => void }) {
   const [consoleOpen, setConsoleOpen] = useState(false);
   const presentation = presentTask(detail, currentTime);
   const directAnswer = (detail.planSummary as { mode?: string } | undefined)?.mode === 'direct_answer';
@@ -351,7 +384,7 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
   return <section className="execution-panel">
     <header className="execution-header">
       <div><div className="eyebrow">任务执行</div><h2>{presentation.title}</h2><p>任务编号：{detail.task.id.slice(0, 8)} · 创建于 {formatDate(detail.task.createdAt ?? (detail.task as Record<string, unknown>).created_at)}</p></div>
-      <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{presentation.stateLabel}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{(review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
+      <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{presentation.stateLabel}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{detail.intakeChatType === 'group' ? '验收并交付到本群' : (review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
     </header>
 
     {presentation.state === 'failed' && retryApi && onRetried && <RetryFailedNode key={detail.task.id} taskId={detail.task.id}
@@ -381,7 +414,7 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
     </section>}
 
     <CapabilityHistory calls={(detail.capabilityCalls??[]).filter(call=>!detail.plans?.length || detail.plans.some(plan=>plan.id===call.planId && Number(plan.version)===Number(detail.task.current_plan_version??plan.version)))}/>
-    {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} onRespond={onRespondInteraction} />)}
+    {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} allowFiles={Boolean(detail.intakeChatType)} onRespond={onRespondInteraction} />)}
 
     <section className="flow-section"><div className="section-title"><span>⌘</span><h3>编排执行流程</h3><span className="task-runtime">{presentation.nodes.filter((node) => node.runtime === 'Codex 运行时').length ? '包含 Codex 运行时节点' : '原生运行时'}</span></div><div className="phase-flow">{presentation.stages.map((stage, index) => <PhaseStage key={stage.key} stage={stage} terminal={index === presentation.stages.length - 1} currentTime={currentTime} />)}</div></section>
 
@@ -406,17 +439,33 @@ function ArtifactList({ artifacts, onDownload, onPreview }: { artifacts: TaskPre
   return <ul className="artifact-list">{artifacts.map(artifact => <li key={artifact.id}><span>▣</span><div><strong>{artifact.fileName}</strong><small>第 {artifact.revision} 版 · {formatBytes(artifact.sizeBytes)}</small></div><button className="outline-button" onClick={() => onDownload(artifact)}>下载</button>{isPreviewable(artifact.mediaType) && <button className="text-button" onClick={() => onPreview(artifact)}>查看内容</button>}</li>)}</ul>;
 }
 
-function InteractionCard({ interaction, onRespond }: { interaction: TaskPresentation['interactions'][number]; onRespond: (interactionId: string, response: Record<string, unknown>, message?: string) => void }) {
+function InteractionCard({ interaction, allowFiles, onRespond }: { interaction: TaskPresentation['interactions'][number]; allowFiles: boolean; onRespond: RespondToInteraction }) {
   const [message, setMessage] = useState('');
   const [value, setValue] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [submitting, setSubmitting] = useState(false);
   const properties = interaction.responseSchema.properties && typeof interaction.responseSchema.properties === 'object' ? interaction.responseSchema.properties as Record<string, Record<string, unknown>> : {};
   const field = Object.keys(properties)[0];
   const choices = field && Array.isArray(properties[field]?.enum) ? properties[field].enum.map(String) : [];
-  const submit = () => {
+  const submit = async () => {
+    if (submitting) return;
     const response = field ? { [field]: choices.length ? (value || choices[0]) : value } : { confirmed: true };
-    onRespond(interaction.id, response, message || undefined);
+    setSubmitting(true);
+    try {
+      await onRespond(interaction.id, response, message || undefined, files);
+    } finally {
+      setSubmitting(false);
+    }
   };
-  return <section className="requirement-panel interaction-card"><div className="section-title"><span>◷</span><h3>等待你的输入</h3><span className="stream-status disconnected"><i />{interaction.source === 'agent' ? '智能体提问' : '中台提问'}</span></div><strong>{interaction.title}</strong><p>{interaction.prompt}</p>{choices.length ? <div className="form-footer">{choices.map((choice) => <label className="review-choice" key={choice}><input type="radio" name={interaction.id} checked={(value || choices[0]) === choice} onChange={() => setValue(choice)} />{choice}</label>)}</div> : field ? <textarea aria-label={interaction.title} value={value} onChange={(event) => setValue(event.target.value)} placeholder="请输入补充信息" /> : null}<textarea aria-label={`${interaction.title} 说明`} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="可选说明" /><div className="form-footer"><button className="primary-button" onClick={submit}>提交回答并恢复</button></div></section>;
+  return <section className="requirement-panel interaction-card">
+    <div className="section-title"><span>◷</span><h3>等待你的输入</h3><span className="stream-status disconnected"><i />{interaction.source === 'agent' ? '智能体提问' : '中台提问'}</span></div>
+    <strong>{interaction.title}</strong><p>{interaction.prompt}</p>
+    {choices.length ? <div className="form-footer">{choices.map(choice => <label className="review-choice" key={choice}><input type="radio" name={interaction.id} checked={(value || choices[0]) === choice} onChange={() => setValue(choice)} />{choice}</label>)}</div>
+      : field ? <textarea aria-label={interaction.title} value={value} onChange={event => setValue(event.target.value)} placeholder="请输入补充信息" /> : null}
+    <textarea aria-label={`${interaction.title} 说明`} value={message} onChange={event => setMessage(event.target.value)} placeholder="可选说明" />
+    {allowFiles && <label>补充附件（仅本工单可见） <input type="file" multiple disabled={submitting} onChange={event => setFiles(Array.from(event.target.files ?? []))} /></label>}
+    <div className="form-footer"><button className="primary-button" disabled={submitting} onClick={() => void submit()}>{submitting ? '正在提交…' : '提交回答并恢复'}</button></div>
+  </section>;
 }
 
 function PhaseStage({ stage, terminal, currentTime }: { stage: WorkflowStage; terminal: boolean; currentTime: number }) {

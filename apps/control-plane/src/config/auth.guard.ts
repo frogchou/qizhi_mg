@@ -31,7 +31,7 @@ export class TransactionAccessGuard extends TokenAuthGuard {
   async canActivate(context: ExecutionContext) {
     await super.canActivate(context);
     const {principal, params} = context.switchToHttp().getRequest<ConsoleRequest>();
-    if (params.id && principal.role === 'user') await this.tokens.checkTransaction(principal.id, params.id);
+    if (params.id) await this.tokens.checkTransaction(principal, params.id);
     return true;
   }
 }
@@ -43,8 +43,8 @@ export class TaskAccessGuard implements CanActivate {
   constructor(@Inject(ConsoleTokens) private tokens: ConsoleTokens, @Inject(Reflector) private reflector: Reflector) {}
   async canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<ConsoleRequest>();
-    if (request.params.taskId && !this.reflector.get(sharedDownload, context.getHandler()))
-      await this.tokens.checkTask(request.principal, request.params.taskId);
+    if (request.params.taskId)
+      await this.tokens.checkTask(request.principal, request.params.taskId, !!this.reflector.get(sharedDownload, context.getHandler()));
     return true;
   }
 }

@@ -25,12 +25,19 @@ describe('task stream tickets', () => {
     const writes: string[] = [];
     const response = { hijack: vi.fn(), raw: { once: vi.fn(), writeHead: vi.fn(), write: vi.fn((chunk: string) => writes.push(chunk)) } };
     const { ticket } = tickets.issue('task-a','token-1');
-    const controller = new TaskEventStreamController(activities as any, publisher as any, tickets, { byId: async () => ({id:'token-1'}), watch: () => () => undefined } as any);
+    const token = {id:'token-1'};
+    const checkTask=vi.fn().mockResolvedValue(undefined);
+    const controller = new TaskEventStreamController(activities as any, publisher as any, tickets, { byId: async () => token, checkTask, watch: () => () => undefined } as any);
 
     await controller.stream('task-a', ticket, undefined, response as any);
+    expect(checkTask).toHaveBeenCalledWith(token,'task-a');
 
     expect((response.raw.writeHead as ReturnType<typeof vi.fn>).mock.calls[0][1]['content-type']).toContain('text/event-stream');
     expect(writes.join('')).toContain('event: snapshot');
+    const withdrawn=tickets.issue('task-a',token.id);
+    checkTask.mockRejectedValueOnce(new Error('工单不存在。'));
+    await expect(controller.stream('task-a',withdrawn.ticket,undefined,response as any)).rejects.toThrow('工单不存在。');
+    expect(response.hijack).toHaveBeenCalledTimes(1);
     expect(writes.join('')).toContain('id: 2');
     expect(writes.join('')).toContain('id: 3');
     expect(publisher.subscribe).toHaveBeenCalledWith('task-a', expect.any(Function));

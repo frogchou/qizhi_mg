@@ -31,3 +31,18 @@ it('requires a current native lease and intersects ancestors with the authoritat
   lease.mockResolvedValueOnce({ nodeId: 'node', taskId: 'task' } as any).mockRejectedValueOnce(Error('stopped'));
   await expect(api.invoke('i', body)).rejects.toThrow('stopped');
 });
+
+it('stops a Feishu knowledge response when the owner loses access during retrieval',async()=>{
+  vi.mocked(activeTaskLease).mockResolvedValue({nodeId:'node',taskId:'order'} as any);
+  vi.mocked(assemblyScopes).mockResolvedValue([{current:true,config:{datasetIds:['a','b'],useRuntimeNative:true}}] as any);
+  const query = vi.fn().mockResolvedValueOnce([{source:'feishu',ids:['a','b'],personal:['a']}])
+    .mockResolvedValueOnce([{source:'feishu',ids:['a','b'],personal:[]}])
+    .mockResolvedValue([{source:'feishu',ids:['a','b'],personal:null}]);
+  const call = vi.fn().mockResolvedValue({privateResult:'withdrawn'});
+  const controller = new KnowledgeController({manager:{},query} as any,{knowledge:{call}} as any);
+  const body = {leaseToken:'lease',tool:'knowledge_search',args:{datasetId:'a',query:'test'}};
+  await expect(controller.invoke('instance',body)).rejects.toThrow('授权已变更');
+  expect(call).toHaveBeenCalledWith(body.tool,body.args,[['a','b'],['a']]);
+  await expect(controller.invoke('instance',body)).rejects.toThrow('授权已失效');
+  expect(call).toHaveBeenCalledTimes(1);
+});

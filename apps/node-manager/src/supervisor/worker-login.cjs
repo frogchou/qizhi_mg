@@ -3,6 +3,7 @@
 const subprocess = require('node:child_process');
 const fs = require('node:fs');
 const { userInfo } = require('node:os');
+const { dirname, isAbsolute, join } = require('node:path');
 
 // These values belong to the node protocol. The login environment supplies everything else.
 const jobKeys = [
@@ -87,18 +88,49 @@ function workerEnvironment(login, settings, cwd) {
   return { ...env, ...settings, MG_NODE_LOGIN_ENV_OVERRIDES: JSON.stringify(originals) };
 }
 
-if (require.main === module) {
+// The privileged supervisor calls this helper as the configured worker before building its filesystem.
+// Only installation locations cross this boundary. A login's exported values and shell hooks stay on the host.
+function privateLoginPaths() {
+  const account = userInfo();
+  const env = loginEnvironment({ PATH:'/usr/local/bin:/usr/bin:/bin', LANG:'C.UTF-8' }, account);
+  const paths = (env.PATH || '').split(':').filter(isAbsolute).map(directory => join(directory, 'codex'));
+  if (env.MG_NATIVE_CODEX_VENDOR && isAbsolute(env.MG_NATIVE_CODEX_VENDOR))
+    paths.unshift(join(env.MG_NATIVE_CODEX_VENDOR, 'bin', 'codex'));
+  const executable = paths.find(path => { try { fs.accessSync(path, fs.constants.X_OK); return true; } catch { return false; } });
+  return {home:account.homedir, codexHome:env.CODEX_HOME || join(account.homedir,'.codex'),
+    executable:executable ? fs.realpathSync(executable) : null};
+}
+
+function privateWorkerEnvironment(settings, executable) {
+  const account = userInfo();
+  const local = join(account.homedir,'.local','bin');
+  fs.mkdirSync(local,{recursive:true,mode:0o700});
+  if (executable) fs.symlinkSync(executable, join(local,'codex'));
+  const login = {HOME:account.homedir, USER:account.username, LOGNAME:account.username, SHELL:account.shell,
+    PATH:[local, dirname(process.execPath), '/usr/local/bin','/usr/bin','/bin'].join(':'), LANG:'C.UTF-8',
+    CODEX_HOME:join(account.homedir,'.codex')};
+  return workerEnvironment(login,settings,process.cwd());
+}
+
+if (require.main === module && process.argv[2] === '--feishu-login-paths') {
+  try { process.stdout.write(JSON.stringify(privateLoginPaths())); }
+  catch { process.exitCode = 1; }
+} else if (require.main === module) {
   let env;
+  let command = process.argv.slice(2);
   try {
     const { base, settings } = splitJobEnvironment(process.env);
-    env = workerEnvironment(loginEnvironment(base), settings, process.cwd());
+    if (command[0] === '--feishu-isolated') {
+      env = privateWorkerEnvironment(settings, command[1]);
+      command = command.slice(2);
+    } else env = workerEnvironment(loginEnvironment(base), settings, process.cwd());
   } catch {
     // Child-process error objects can include the account's environment dump.
     console.error('Unable to load the worker account login and work order settings.');
     process.exit(1);
   }
   // The child and its descendants belong to the same systemd control group for stop/retry.
-  const child = subprocess.spawn('/usr/bin/env', ['--', ...process.argv.slice(2)], { env, stdio:'inherit' });
+  const child = subprocess.spawn('/usr/bin/env', ['--', ...command], { env, stdio:'inherit' });
   child.once('error', () => { process.exitCode = 1; });
   child.once('exit', (code, signal) => {
     if (signal) process.kill(process.pid, signal);

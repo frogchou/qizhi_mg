@@ -42,8 +42,8 @@ export async function freezeTransactionBindings(manager: EntityManager, taskId: 
     const stored = 'inputs/transaction/' + path;
     await copyTransactionFile(context.root, path, workspace, stored, file);
     const source = {transactionId:context.id, resultPath:path};
-    const sourceType = accepted ? 'agent_artifact' : 'uploaded_file';
-    const provenance = {...source, sourceType};
+    const sourceType = accepted || (context.groupSnapshot && file.artifactId) ? 'agent_artifact' : 'uploaded_file';
+    const provenance = {...source, sourceType, ...(context.groupSnapshot ? {feishuGroupMemory:true} : {})};
     await manager.query(`INSERT INTO task_inputs(id,task_id,source_type,display_name,original_filename,media_type,size_bytes,sha256,workspace_relative_path,source_ref,provenance)
       VALUES ($1,$2,$11,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
     [id,taskId,file.title.slice(0,255),basename(path),file.mediaType,file.sizeBytes,file.sha256,stored,source,provenance,sourceType]);

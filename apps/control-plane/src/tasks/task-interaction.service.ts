@@ -112,10 +112,13 @@ export class TaskInteractionService {
     return { accepted: true, state: 'answered', interaction: answered, attachments };
   }
 
-  public async claimResume(input: { taskId: string; interactionId: string }): Promise<{ claimed: boolean; state: 'resumed'; interaction: TaskInteraction }> {
-    const rows = rowsOf(await this.dataSource.query(`UPDATE task_interactions SET state='resumed', resumed_at=now() WHERE id=$1 AND task_id=$2 AND state='answered' RETURNING *`, [input.interactionId, input.taskId]));
-    if (rows[0]) return { claimed: true, state: 'resumed', interaction: await this.get(input.taskId, input.interactionId) };
-    const interaction = await this.get(input.taskId, input.interactionId);
+  public async claimResume(input: { taskId: string; interactionId: string },db:Pick<EntityManager,'query'>=this.dataSource): Promise<{ claimed: boolean; state: 'resumed'; interaction: TaskInteraction }> {
+    const ids = [input.interactionId,input.taskId];
+    const rows = rowsOf(await db.query(`UPDATE task_interactions SET state='resumed', resumed_at=now() WHERE id=$1 AND task_id=$2 AND state='answered' RETURNING *`, ids));
+    if (rows[0]) return { claimed:true,state:'resumed',interaction:mapInteraction(rows[0]) };
+    const [row] = await db.query<Row[]>('SELECT * FROM task_interactions WHERE id=$1 AND task_id=$2',ids);
+    if (!row) throw new NotFoundException('Task interaction not found.');
+    const interaction = mapInteraction(row);
     if (interaction.state !== 'resumed') throw new ConflictException('Task interaction is not ready to resume.');
     return { claimed: false, state: 'resumed', interaction };
   }
@@ -217,7 +220,7 @@ function mapInteraction(row: Row): TaskInteraction {
   };
 }
 
-function validateResponse(schema: InteractionRequest['responseSchema'], response: Record<string, unknown>): void {
+export function validateResponse(schema: InteractionRequest['responseSchema'], response: Record<string, unknown>): void {
   if (!response || typeof response !== 'object' || Array.isArray(response)) throw new BadRequestException('Interaction response must be an object.');
   const properties = schema.properties as Record<string, Record<string, unknown>>;
   for (const required of schema.required ?? []) if (!(required in response)) throw new BadRequestException(`Interaction response requires ${required}.`);

@@ -29,8 +29,14 @@ export class TaskRecoveryService {
       AND p.version=coalesce(t.current_plan_version,(SELECT max(version) FROM task_plans WHERE task_id=t.id))
       AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_node_id=n.id AND a.state IN ('leased','stopping'))
     `, [this.startupCutoff]);
-    const tasks = await this.dataSource.query<{ id: string }[]>(`SELECT id FROM tasks WHERE state IN ('planned','running') ORDER BY created_at`);
-    for (const task of tasks) await this.scheduler.advance(task.id);
+    const tasks = await this.dataSource.query<{id:string;interactionId:string|null}[]>(`SELECT t.id,q.id AS "interactionId" FROM tasks t
+      LEFT JOIN task_interactions q ON q.task_id=t.id AND q.state='answered'
+      WHERE t.state IN ('planned','running') OR (t.state='awaiting_user_input' AND q.id IS NOT NULL)
+      ORDER BY t.created_at,q.answered_at`);
+    for (const task of tasks) {
+      if (task.interactionId) await this.scheduler.resumeInteraction(task.id,task.interactionId);
+      else await this.scheduler.advance(task.id);
+    }
     const planning = await this.dataSource.query<{ id: string }[]>(`SELECT id FROM tasks WHERE state IN ('received','planning') ORDER BY created_at`);
     for (const task of planning) this.orchestration?.enqueue(task.id);
   }

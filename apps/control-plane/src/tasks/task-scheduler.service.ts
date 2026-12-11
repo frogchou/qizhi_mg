@@ -24,7 +24,7 @@ import { isAssemblyTrialSql, workOrderKindSql, type WorkOrderContext } from './w
 import { transactionWorkPath } from '../../../../packages/agent-protocol/src/transaction-work-files.js';
 
 export type NodeManagerLauncher = {
-  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
+  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; isolatedTaskId?:string }): Promise<{ instanceId: string; unitName: string }>;
   stopInstance(instanceId: string): Promise<void>;
 };
 
@@ -39,7 +39,7 @@ export type SchedulerConfig = {
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
 
-type TaskRow = { id: string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
+type TaskRow = { id: string; sourceSystem?:string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
 type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string>; transaction?:ReturnType<typeof transactionBrief> } };
 type NodeRow = {
   parentId:string|null; definition?:AgentNode; callFiles?:TaskEnvelope['artifactInputs'];
@@ -190,7 +190,9 @@ export class TaskSchedulerService {
     const controller=new AbortController();
     // Register before awaiting the database, so a concurrent stop always sees this evaluation.
     const done=this.loadTask(task.id).then(latest => {
-      if (!controller.signal.aborted && latest.state === task.state && latest.revisionNumber===task.revisionNumber) return this.evaluateOnce(task,nodes,controller.signal);
+      const current = latest.state===task.state || (task.state==='planned' && latest.state==='running');
+      if (!controller.signal.aborted && current && latest.revisionNumber===task.revisionNumber)
+        return this.evaluateOnce(latest,nodes,controller.signal);
     }).finally(()=>this.evaluating.delete(task.id));
     this.evaluating.set(task.id,{revisionNumber:task.revisionNumber,controller,done});
     return done;
@@ -220,12 +222,14 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical);
+    },executionProofs,trial?.reviewImages,trial?.physical,task.sourceSystem==='feishu');
     const state=assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
     const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
     signal.throwIfAborted();
     const saved=await this.dataSource.transaction(async manager=>{
-      const [,changed]=await manager.query('UPDATE tasks SET state=$2,updated_at=now() WHERE id=$1 AND state=$3 AND revision_number=$4',[task.id,state,task.state,task.revisionNumber]);
+      // A fast provider can finish while the dispatcher that observed "planned" is still closing the launch.
+      const [,changed]=await manager.query(`UPDATE tasks SET state=$2,updated_at=now() WHERE id=$1 AND revision_number=$4
+        AND (state=$3 OR ($3='planned' AND state='running'))`,[task.id,state,task.state,task.revisionNumber]);
       if(!changed) return false;
       await manager.query('INSERT INTO task_acceptance_rounds(id,task_id,round,criteria,assessment,revision_number) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6)',[randomUUID(),task.id,round,JSON.stringify(criteria),JSON.stringify(assessment),task.revisionNumber]);
       return true;
@@ -271,20 +275,30 @@ export class TaskSchedulerService {
   }
 
   public async resumeInteraction(taskId: string, interactionId: string): Promise<void> {
-    if (!this.interactions) throw new Error('Task interaction service is not configured.');
-    const interaction = await this.interactions.get(taskId, interactionId);
-    const claimed = await this.interactions.claimResume({ taskId, interactionId });
-    if (!claimed.claimed) return;
-    const isAgentInteraction = interaction.source === 'agent';
-    const changed = isAgentInteraction
-      ? await this.dataSource.query(`UPDATE task_nodes SET state='pending', output=NULL, updated_at=now() WHERE id=$1 AND state='awaiting_user_input'`, [requiredNodeId(claimed.interaction)])
-      : await this.dataSource.query(`UPDATE task_nodes SET state='completed', output=$2::jsonb, updated_at=now() WHERE id=$1 AND state='awaiting_user_input'`, [
-        requiredNodeId(claimed.interaction),
-        JSON.stringify({ status: 'succeeded', output: { responseTarget: claimed.interaction.responseTarget, response: claimed.interaction.answer ?? {}, message: claimed.interaction.answerMessage ?? null }, evidence: [], artifacts: [] }),
-      ]);
-    const count = Array.isArray(changed) ? Number(changed[1] ?? 0) : 0;
-    if (count !== 1) throw new Error('Waiting interaction node is no longer resumable.');
-    await this.dataSource.query(`UPDATE tasks SET state='planned', updated_at=now() WHERE id=$1 AND state='awaiting_user_input'`, [taskId]);
+    const interactions = this.interactions;
+    if (!interactions) throw new Error('Task interaction service is not configured.');
+    const claimed = await this.dataSource.transaction(async db => {
+      const [task] = await db.query('SELECT state,source_system FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      const claim = await interactions.claimResume({taskId,interactionId},db);
+      if (!claim.claimed) return;
+      if (!task || !['awaiting_user_input','planned','running'].includes(task.state)) throw new Error('Task is no longer resumable.');
+      const answer = claim.interaction;
+      if (task.source_system==='feishu') {
+        // Restore the exact answer and all accepted source files after a crash, including partial material supplied by peers.
+        const [message] = await db.query("SELECT attachments FROM task_interaction_messages WHERE interaction_id=$1 AND role='user'",[interactionId]);
+        await this.workspaces.writeInteractionAnswer(taskId,interactionId,{response:answer.answer,message:answer.answerMessage??null,
+          inputIds:message?.attachments.map((f:{id:string})=>f.id)??[],answeredAt:answer.answeredAt},db);
+      }
+      const output = answer.source==='agent' ? null : {status:'succeeded',output:{responseTarget:answer.responseTarget,
+        response:answer.answer??{},message:answer.answerMessage??null},evidence:[],artifacts:[]};
+      const [,count] = await db.query(`UPDATE task_nodes SET state=$2,output=$3::jsonb,updated_at=now()
+        WHERE id=$1 AND state='awaiting_user_input'`,[requiredNodeId(answer),answer.source==='agent'?'pending':'completed',output===null?null:JSON.stringify(output)]);
+      if (count!==1) throw new Error('Waiting interaction node is no longer resumable.');
+      await db.query("UPDATE tasks SET state='planned',updated_at=now() WHERE id=$1 AND state='awaiting_user_input'",[taskId]);
+      return claim;
+    });
+    if (!claimed) return;
+    const isAgentInteraction = claimed.interaction.source === 'agent';
     const resumeMessage = isAgentInteraction ? `已根据用户回答重新调度智能体：${claimed.interaction.title}。` : `已根据用户回答恢复执行：${claimed.interaction.title}。`;
     await this.sessions.append(taskId, { kind: 'human_interaction_resumed', message: resumeMessage, detail: { interactionId, planNodeKey: claimed.interaction.planNodeKey, source: claimed.interaction.source } });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'planned', message: resumeMessage, interactionId });
@@ -324,20 +338,23 @@ export class TaskSchedulerService {
         taskId:task.id,nodeId:node.id,capability:node.capability,agentId:node.agentId,agentVersion:node.agentVersion,pinnedVersion,
       })) throw new Error('节点版本与本任务批准的版本不一致。');
       const scopes=await assemblyScopes(this.dataSource,node.id);
+      const privateOrder=task.sourceSystem==='feishu';
+      if(privateOrder && scopes.some(s=>s.current)) throw new Error('此封存能力需要访问 Docker，当前飞书工单的隔离节点无法运行。');
       const trial=scopes.find(s=>s.trial&&s.current);
       if(node.agentId===trialAgent&&!trial) throw new Error('此节点没有登记的试跑快照。');
       const [storedVersion]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
       const version=trial?{status:'ready',features:['verified_files','capability_calls']}:storedVersion;
+      if(privateOrder && !version) throw new Error('飞书工单绑定的智能体未就绪。');
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey,scopes.some(s=>s.current));
-      const kind=task.workOrderKind??(trial?'assembly_trial':'standalone');
+      const kind=privateOrder?'standalone':task.workOrderKind??(trial?'assembly_trial':'standalone');
       const workOrderContext:WorkOrderContext={kind,guidePath:'input/work-order-context.json',workNotes:true};
       if(kind==='transaction' && task.transactionId){
         workOrderContext.transactionId=task.transactionId;
         if(plan.plan.transaction && plan.plan.transaction.id!==task.transactionId)throw new Error('事务计划与工单归属不符。');
         workOrderContext.transactionName=plan.plan.transaction?.name;
       }
-      if (kind==='transaction' && plan.plan.transaction) {
+      if ((kind==='transaction' || (privateOrder && task.transactionId)) && plan.plan.transaction) {
         const brief = JSON.stringify(plan.plan.transaction, null, 2);
         const path = await atomicWrite(node.workspacePath,'input','transaction-memory.json',brief);
         workOrderContext.memoryPath=path;
@@ -368,7 +385,7 @@ export class TaskSchedulerService {
       const guideContext = kind==='transaction' && task.isAssemblyTrial ? {...workOrderContext,isAssemblyTrial:true} : workOrderContext;
       const capabilityResume = supportsCalls ? await capabilityResumeForNode(this.dataSource,this.workspaces,task.id,node.id,node.workspacePath) : undefined;
       const allowedDelegation=task.grants.filter(name=>scopes.every(s=>s.config.capabilities.includes(name)));
-      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null) : undefined;
+      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null,privateOrder) : undefined;
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
@@ -383,9 +400,9 @@ export class TaskSchedulerService {
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const primary=usesRagflow&&this.config.knowledge?(await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id):undefined;
       const datasetScope=primary?primary.filter(id=>(task.datasetIds===null||task.datasetIds.includes(id))&&scopes.every(s=>s.config.datasetIds.includes(id))):scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
-      if((primary||scopes.length)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
+      if((primary||scopes.length||privateOrder)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
       const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
-        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()));
+        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()),privateOrder?leaseToken:undefined);
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state, transaction_work_files)
         VALUES ($1,$2,$3,$4,$5,$6,'leased',$7)`, [attemptId,node.id,instanceId,attemptNumber,leaseToken,deadlineAt,!!workOrderContext.workFiles]);
@@ -404,7 +421,7 @@ export class TaskSchedulerService {
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
       }
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_requested', state: 'leasing', message: `中台已请求启动智能体：${node.capability}。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
+      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(privateOrder?{isolatedTaskId:task.id}:{}), ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
       const starting = (async () => {
         const [live] = await this.dataSource.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' AND lease_expires_at>now()",[attemptId]);
         if (live) return this.nodeManager.startInstance(launchRequest);
@@ -527,7 +544,7 @@ export class TaskSchedulerService {
   private async loadTask(taskId: string): Promise<TaskRow> {
     const rows = await this.dataSource.query<TaskRow[]>(`SELECT id, coalesce(effective_goal,goal) AS goal, revision_number AS "revisionNumber",
       delegated_capabilities AS grants,authorized_capabilities AS authorized,authorized_dataset_ids AS "datasetIds",capability_versions AS pins,
-      transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
+      source_system AS "sourceSystem",transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
       CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
     if (!rows[0]) throw new Error('Task not found.');
     return rows[0];
@@ -549,7 +566,7 @@ export class TaskSchedulerService {
     return rows.map((row) => ({ ...row, input: json(row.input) as Record<string, unknown>, output: row.output ? json(row.output) as Record<string, unknown> : null, dependsOn: json(row.dependsOn) as string[] }));
   }
 
-  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[],useRuntimeNative?:boolean): Promise<string> {
+  private async writeEnvironmentFile(instanceId: string, envelopePath: string, usesRagflow:boolean, datasetScope:string[]|null, nativeSkills?:string[],useRuntimeNative?:boolean,privateLease?:string): Promise<string> {
     await mkdir(this.runtimeRoot, { recursive: true });
     const path = join(this.runtimeRoot, `${instanceId}.env`);
     const values: Record<string,string> = { MG_TASK_ENVELOPE_PATH: envelopePath };
@@ -567,6 +584,10 @@ export class TaskSchedulerService {
         if (this.config.environment?.[key] !== undefined) values[key] = this.config.environment[key];
       }
       if (datasetScope) values.RAGFLOW_DATASET_IDS = this.config.knowledge?datasetScope.join(','):(values.RAGFLOW_DATASET_IDS??'').split(',').map(id=>id.trim()).filter(id=>datasetScope.includes(id)).join(',');
+      if (privateLease) {
+        values.RAGFLOW_API_KEY=privateLease;
+        values.RAGFLOW_BASE_URL=this.config.callbackBaseUrl+'/internal/v1/instances/'+instanceId+'/ragflow';
+      }
     }
     const body = 'MG_NODE_JOB_ENVIRONMENT=' + quoteEnvironment(JSON.stringify(values)) + '\n';
     await writeFile(path, body, { encoding: 'utf8', mode: 0o600 });

@@ -35,6 +35,11 @@ export class Conditions {
     if (value !== undefined) this.terms.push(column + ' = ' + this.bind(value));
   }
 
+  visibleTasks(owner?: string): void {
+    if (owner) this.equals('t.owner_token_id',owner);
+    else this.terms.push("t.source_system IS DISTINCT FROM 'feishu'");
+  }
+
   sql(): string { return this.terms.length ? ' WHERE ' + this.terms.join(' AND ') : ''; }
 }
 

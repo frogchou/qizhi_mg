@@ -1,0 +1,18 @@
+[Unit]
+Description=Qizhi Feishu Intake Gateway
+Wants=network-online.target
+After=network-online.target mg-control-plane.service
+
+[Service]
+Type=simple
+User=middleground-intake
+WorkingDirectory=/home/middleground/.worktrees/control-plane-ragflow-v1
+EnvironmentFile=/etc/qizhi/intake-gateway.env
+ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/intake-gateway/src/main.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

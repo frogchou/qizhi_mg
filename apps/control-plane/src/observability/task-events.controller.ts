@@ -31,6 +31,7 @@ export class TaskEventStreamController {
     const tokenId = ticket && this.tickets.consume(ticket, taskId);
     if (!tokenId) throw new UnauthorizedException('A valid task stream ticket is required.');
     const token = await this.tokens.byId(tokenId);
+    await this.tokens.checkTask(token, taskId);
     const afterId = parseEventId(lastEventId);
     response.hijack();
     response.raw.writeHead(200, {

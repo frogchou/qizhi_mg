@@ -20,6 +20,9 @@ describe('node manager control service', () => {
     await service.startInstance(request);
     await service.startInstance({...request,agentId:'mg-assembly-trial',version:'1.0.0',trial:{candidateId,packageDigest:digest}});
     await service.requestSelfCheck(record);
+    await expect(service.startInstance({...request,isolatedTaskId:'private-order'})).rejects.toThrow(/Docker/);
+    await expect(service.startInstance({...request,isolatedTaskId:'private-order',agentId:'mg-assembly-trial',version:'1.0.0',trial:{candidateId,packageDigest:digest}})).rejects.toThrow(/Docker/);
+    expect(start).toHaveBeenCalledTimes(2);
     for (const [spec] of [...start.mock.calls,...selfCheck.mock.calls]) expect(spec.command).toContain('MG_ASSEMBLY_DOCKER_HOST=unix:///run/assembly.sock');
     catalog.find.mockResolvedValue({...record,packageDigest:undefined});
     await service.startInstance(request);

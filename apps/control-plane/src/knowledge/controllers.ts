@@ -16,6 +16,7 @@ import { AdminAuthGuard } from '../config/auth.guard.js';
 import { activeTaskLease } from '../internal/active-task-lease.js';
 import { nativeRuntimeEnabled } from '../assembly/native-skills.js';
 import { assemblyScopes, runtimeNativeScope } from '../assembly/scopes.js';
+import { taskDatasetScope } from './task-dataset-scope.js';
 
 @Controller('/v1/factory/knowledge-systems')
 @UseGuards(AdminAuthGuard)
@@ -45,15 +46,15 @@ export class KnowledgeController {
     const scopes = await assemblyScopes(this.db, lease.nodeId);
     if (!this.config.knowledge || !runtimeNativeScope(scopes, nativeRuntimeEnabled()))
       throw new ForbiddenException();
-    const [task] = await this.db.query<{ ids: string[] | null }[]>(
-      'SELECT authorized_dataset_ids AS ids FROM tasks WHERE id=$1',
-      [lease.taskId],
-    );
-    if (!task) throw new ForbiddenException();
+    const task = await taskDatasetScope(this.db, lease.taskId);
     const limits = scopes.map((s) => s.config.datasetIds).filter((ids) => ids.length);
     if (task.ids !== null) limits.push(task.ids);
     const result = await this.config.knowledge.call(body.tool, body.args, limits);
     await activeTaskLease(this.db.manager, id, body.leaseToken);
+    if (task.feishu) {
+      const current = await taskDatasetScope(this.db, lease.taskId);
+      if (task.ids?.some(dataset => !current.ids?.includes(dataset))) throw new ForbiddenException('知识库授权已变更。');
+    }
     return result;
   }
 }

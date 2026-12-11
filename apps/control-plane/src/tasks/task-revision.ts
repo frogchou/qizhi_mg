@@ -6,6 +6,7 @@ import { TASK_INPUT_OWNER, type TaskInputService } from './task-input.service.js
 import type { TaskOrchestrationService } from './task-orchestration.service.js';
 import type { TaskArtifactService } from './task-artifact.service.js';
 import { nodeAnswer, selectDeliveryNodes, type DeliveryResultNode } from './delivery-content.js';
+import { claimFeishuReview, type FeishuReviewFence } from './feishu-review.js';
 
 export type RevisionDecision = 'revise' | 'amend';
 export type RevisionRequest = {decision: RevisionDecision; reviewId?: unknown; message?: unknown; inputIds?: unknown};
@@ -20,7 +21,7 @@ function revisionKey(key:string|undefined):string {
 }
 
 export async function requestRevision(taskId: string, body: RevisionRequest, key: string|undefined,
-  inputs: TaskInputService, orchestration: TaskOrchestrationService, archive:TaskArtifactService): Promise<RevisionReceipt> {
+  inputs: TaskInputService, orchestration: TaskOrchestrationService, archive:TaskArtifactService, fence?:FeishuReviewFence): Promise<RevisionReceipt> {
   revisionKey(key);
   if (body.message !== undefined && (typeof body.message!=='string'||body.message.length>4000||body.message.includes('\0'))) throw invalid('反馈文字限 4000 字。');
   if (body.reviewId!=null && (typeof body.reviewId!=='string'||!uuid.test(body.reviewId))) throw invalid('验收轮次标识无效。');
@@ -32,10 +33,11 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
   const uploadIds: string[] = [...ids].sort();
   if (body.decision==='amend' && !message && !uploadIds.length) throw invalid('补充需求至少需要文字说明或一份附件。');
 
-  const { receipt, enqueue } = await inputs.withFrozenUploads(taskId,ids,TASK_INPUT_OWNER,async(manager,freeze)=>{
-    const [task] = await manager.query(`SELECT id,state,goal,revision_number,effective_goal,planner_summary,current_plan_version
+  const { receipt, enqueue } = await inputs.withFrozenUploads(taskId,ids,fence?.uploadSubject??TASK_INPUT_OWNER,async(manager,freeze)=>{
+    const [task] = await manager.query(`SELECT id,state,goal,source_system,owner_token_id,revision_number,effective_goal,planner_summary,current_plan_version
       FROM tasks WHERE id=$1 FOR UPDATE`,[taskId]);
     if (!task) throw new NotFoundException('未找到工单。');
+    const claim = await claimFeishuReview(manager,task,body.decision,reviewId,fence);
     const [prior] = await manager.query('SELECT * FROM task_revisions WHERE task_id=$1 AND idempotency_key=$2',[taskId,key]);
     if (prior) {
       if (prior.decision!==body.decision||prior.message!==message||prior.review_id!==reviewId||JSON.stringify(prior.upload_ids)!==JSON.stringify(uploadIds))
@@ -89,7 +91,8 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
     await manager.query(`INSERT INTO task_activity_events(task_id,kind,state,message,detail,source)
       VALUES($1,$2,'planning',$3,$4::jsonb,'control_plane')`,[taskId,kind,`已收到第 ${revisionNumber} 次${title}，正在重新编排。`,JSON.stringify(detail)]);
     await manager.query('INSERT INTO audit_events(actor,action,payload) VALUES($1,$2,$3::jsonb)',
-      ['administrator','task.'+kind,JSON.stringify({taskId,...detail})]);
+      [task.source_system==='feishu'?task.owner_token_id:'administrator','task.'+kind,JSON.stringify({taskId,...detail})]);
+    if (claim==='claimed') await fence?.committed?.(manager);
     const receipt: RevisionReceipt = {taskId,state:'planning',decision:body.decision,revisionNumber,revisionId,reviewId,inputIds};
     return {receipt,enqueue:true};
   });

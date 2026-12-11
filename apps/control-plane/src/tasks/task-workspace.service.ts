@@ -16,7 +16,7 @@ export type TaskWorkspace = {
   qualityPath: string;
 };
 
-export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string; transactionId?: string };
+export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string; transactionId?: string; privateWorkspace?: boolean };
 type WorkspaceDatabase = Pick<DataSource, 'query'>;
 
 /** Owns the safe, durable on-disk layout for one control-plane task. */
@@ -34,17 +34,21 @@ export class TaskWorkspaceService {
   }
 
   public async create(task: TaskWorkspaceInput): Promise<TaskWorkspace> {
-    const workspace = this.describe(task.id, task.transactionId);
+    const workspace = this.describe(task.id, task.transactionId,task.privateWorkspace);
     if (task.transactionId) {
       const transaction = await canonicalDirectory(this.transactionRoot(task.transactionId));
       await ensureDirectory(transaction, 'tasks');
       await mkdir(workspace.root, {mode:0o700});
+    } else if (task.privateWorkspace) {
+      await mkdir(this.root,{recursive:true});
+      await ensureDirectory(await canonicalDirectory(this.root),'.feishu-orders');
+      await mkdir(workspace.root,{mode:0o700});
     }
     try {
       await this.initializeWorkspace(workspace, task);
       return workspace;
     } catch (error) {
-      if (task.transactionId) await this.removeTaskWorkspace(task.id, task.transactionId);
+      if (task.transactionId || task.privateWorkspace) await this.removeTaskWorkspace(task.id, task.transactionId,task.privateWorkspace);
       throw error;
     }
   }
@@ -70,21 +74,23 @@ export class TaskWorkspaceService {
     await this.writeJson(join(workspace.root, 'state.json'), { taskId: task.id, state: 'received', updatedAt: new Date().toISOString() });
   }
 
-  public taskRoot(taskId: string, transactionId?: string): string {
-    if (safeSegment(taskId).toLowerCase() === 'transactions') throw new Error('Reserved task identifier.');
+  public taskRoot(taskId: string, transactionId?: string, privateWorkspace=false): string {
+    if (['transactions','.feishu-orders'].includes(safeSegment(taskId).toLowerCase())) throw new Error('Reserved task identifier.');
+    if (privateWorkspace) return join(this.root,'.feishu-orders',taskId);
     return transactionId ? join(this.transactionRoot(transactionId), 'tasks', taskId) : join(this.root, taskId);
   }
 
   /** Reconstruct the platform-owned path using the persisted relationship, including after restart. */
   public async resolveTaskRoot(taskId: string, db = this.db): Promise<string> {
-    const [task] = db ? await db.query<{transaction_id:string|null}[]>('SELECT transaction_id FROM tasks WHERE id=$1', [taskId]) : [];
-    return this.taskRoot(taskId, task?.transaction_id ?? undefined);
+    const [task] = db ? await db.query<{transaction_id:string|null;source_system:string|null}[]>(
+      'SELECT transaction_id,source_system FROM tasks WHERE id=$1', [taskId]) : [];
+    return this.taskRoot(taskId, task?.transaction_id ?? undefined,task?.source_system==='feishu');
   }
 
   /** Removes only the freshly-created workspace for an aborted task creation. */
-  public async removeTaskWorkspace(taskId: string, transactionId?: string): Promise<void> {
+  public async removeTaskWorkspace(taskId: string, transactionId?: string, privateWorkspace=false): Promise<void> {
     if (transactionId) await canonicalDirectory(join(this.transactionRoot(transactionId),'tasks'));
-    await rm(this.taskRoot(taskId, transactionId), { recursive: true, force: true });
+    await rm(this.taskRoot(taskId, transactionId,privateWorkspace), { recursive: true, force: true });
   }
 
   public async createNodeWorkspace(taskId: string, nodeKey: string, revisionNumber=0): Promise<string> {
@@ -109,7 +115,7 @@ export class TaskWorkspaceService {
       const transaction = guideContext.kind === 'transaction' && guideContext.transactionId
         ? this.transactionRoot(guideContext.transactionId) : undefined;
       const hostPaths = {
-        task: this.taskRoot(taskId, transaction ? guideContext.transactionId : undefined),
+        task: await this.resolveTaskRoot(taskId),
         node: root, inputs: join(root,'input'), outputs: join(root,'outputs'),
         files: guide.inputs.map(file => ({name:file.name, path:resolve(root,file.path)})),
         ...(guide.memoryPath ? {transactionMemorySnapshot:resolve(root,guide.memoryPath)} : {}),
@@ -137,11 +143,11 @@ export class TaskWorkspaceService {
     return path;
   }
 
-  public async writeInteractionAnswer(taskId: string, interactionId: string, answer: Record<string, unknown>): Promise<string> {
-    const directory = await this.interactionDirectory(taskId, interactionId);
-    const path = join(directory, 'answer.json');
-    await this.writeJson(path, answer);
-    return path;
+  public async writeInteractionAnswer(taskId: string, interactionId: string, answer: Record<string, unknown>, db?: WorkspaceDatabase): Promise<string> {
+    const root = await this.resolveTaskRoot(taskId,db);
+    const directory = 'interactions/' + safeSegment(interactionId);
+    await atomicWrite(root,directory,'answer.json',JSON.stringify(answer,null,2)+'\n');
+    return join(root,directory,'answer.json');
   }
 
   /** Seals verified checkpoint bytes beneath their node, preserving no agent-controlled path. */
@@ -190,8 +196,8 @@ export class TaskWorkspaceService {
     return candidate;
   }
 
-  private describe(taskId: string, transactionId?: string): TaskWorkspace {
-    const root = this.taskRoot(taskId, transactionId);
+  private describe(taskId: string, transactionId?: string, privateWorkspace=false): TaskWorkspace {
+    const root = this.taskRoot(taskId, transactionId,privateWorkspace);
     return {
       taskId,
       root,

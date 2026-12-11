@@ -16,6 +16,6 @@ export type TransactionMemory = {
   notes?: WorkNote[] | null;
 };
 export type TransactionContext = FactoryTransaction & {
-  root: string; memory: TransactionMemory[]; files: TransactionResult[];
+  root: string; memory: TransactionMemory[]; files: TransactionResult[]; groupSnapshot?: boolean;
 };
 

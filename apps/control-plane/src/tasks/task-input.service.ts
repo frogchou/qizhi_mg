@@ -10,6 +10,7 @@ import type { DataSource, EntityManager } from 'typeorm';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 
 export const TASK_INPUT_OWNER = 'administrator';
+export const feishuConsoleUploadSubject = (owner:string,taskId:string) => 'console-feishu:'+owner+':'+taskId;
 export const DEFAULT_MAX_TASK_INPUT_FILE_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_MAX_TASK_INPUT_COUNT = 25;
 export const DEFAULT_MAX_TASK_INPUT_TOTAL_BYTES = 500 * 1024 * 1024;
@@ -135,6 +136,14 @@ export class TaskInputService {
       await rm(dirname(target), { recursive: true, force: true });
       throw error;
     }
+  }
+
+  /** Dispose of a duplicate or rejected channel upload while holding its original authority. */
+  public async discardStagedUpload(id:string,ownerSubject:string):Promise<void> {
+    const [row] = await this.dataSource.query(`WITH discarded AS (
+      UPDATE task_input_uploads SET state='discarded' WHERE id=$1 AND owner_subject=$2 AND state='ready' RETURNING storage_key)
+      SELECT storage_key FROM discarded`,[id,ownerSubject]);
+    if (row) await rm(dirname(this.stagingPath(row.storage_key)),{recursive:true,force:true});
   }
 
   /** Converts ready uploads to task-owned snapshots. An upload may be consumed once only. */

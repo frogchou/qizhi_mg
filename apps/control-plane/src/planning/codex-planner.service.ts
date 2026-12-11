@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import type { TransactionContext } from '../transactions/types.js';
 import { transactionBrief, transactionFileIndex } from './transaction-inputs.js';
+import { feishuMaterialPlannerHint } from '../intake/material-templates.js';
 
 import { TaskPlanSchema, type ReadyCapability, type TaskPlan } from '../../../../packages/agent-protocol/src/index.js';
 import type { CodexRunInput, CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
@@ -27,7 +28,7 @@ const PlannerResponseSchema = Type.Object({
 type PlannerResponse = Static<typeof PlannerResponseSchema>;
 export type PlannerOutput = Omit<PlannerResponse, 'nodeReasons' | 'planJson'> & { nodeReasons: Record<string, string>; plan: TaskPlan };
 export type PlanningTaskInput = { id: string; displayName: string; sourceType: string; mediaType: string; sizeBytes: number; sha256: string; submissionPosition?:number | null; artifactSourceNodeId?: string | null; previousArtifact?:boolean };
-export type PlanningTask = { id: string; goal: string; acceptanceMode: string; inputs?: PlanningTaskInput[]; revisionNumber?:number; reviewContext?:unknown; delegatedCapabilities?:string[]; transaction?:TransactionContext };
+export type PlanningTask = { id: string; sourceSystem?:string; goal: string; acceptanceMode: string; inputs?: PlanningTaskInput[]; revisionNumber?:number; reviewContext?:unknown; delegatedCapabilities?:string[]; transaction?:TransactionContext };
 export type PlannerRepair = { reason: string };
 
 const plannerOutputSchemaPath = join(__dirname, 'planner-output.schema.json');
@@ -66,9 +67,15 @@ export class CodexPlannerService {
         '把与本次任务相关的已知事实写进工作节点的 brief 或其他已声明输入。需要沿用或修改文件时，用 taskInputBindings 按需授予清单中对应 inputId；源码、样式及资源的相对目录会保留。未选的历史资料可省略。所有新成果写入本次节点工作目录，交给中台验收。',
         JSON.stringify(transactionBrief(context)),
       ].join('\n');
+      if (context.groupSnapshot) {
+        transactionPrompt = '以下是本工单开单时已冻结的群共享记录和可绑定文件。将选用的资料按 inputId 授予本次执行节点。\n'+
+          JSON.stringify({name:context.name,memory,files});
+      }
     }
+    if (input.task.sourceSystem==='feishu') transactionPrompt+='\n'+feishuMaterialPlannerHint;
     const result = await this.codex.run({
       workspacePath,
+      ...(input.task.sourceSystem==='feishu'?{resources:{packageRoot:workspacePath}}:{}),
       outputSchemaPath: plannerOutputSchemaPath,
       ...(this.timeoutMs === undefined ? {} : { timeoutMs: this.timeoutMs }),
       ...(input.onStatus === undefined ? {} : { onStatus: input.onStatus }),

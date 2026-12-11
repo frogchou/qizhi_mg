@@ -6,13 +6,12 @@ import type { FactoryDatasets } from './factory-resources.js';
 
 // Every task-derived relation used by the shared snapshot is restricted before aggregation.
 function ownerRelations(owner?: string) {
-  if (!owner) return '';
-  return `WITH tasks AS (SELECT * FROM tasks WHERE owner_token_id=$1),
+  return `WITH tasks AS (SELECT * FROM tasks WHERE ${owner?'owner_token_id=$1':"source_system IS DISTINCT FROM 'feishu'"}),
     task_activity_events AS (SELECT * FROM task_activity_events WHERE task_id IN (SELECT id FROM tasks)),
     task_inputs AS (SELECT * FROM task_inputs WHERE task_id IN (SELECT id FROM tasks)),
     task_artifacts AS (SELECT * FROM task_artifacts WHERE task_id IN (SELECT id FROM tasks)),
     task_plans AS (SELECT * FROM task_plans WHERE task_id IN (SELECT id FROM tasks)),
-    agent_versions AS (SELECT * FROM agent_versions WHERE status='ready') `;
+    agent_versions AS (SELECT * FROM agent_versions ${owner?"WHERE status='ready'":''}) `;
 }
 async function counts(db: EntityManager, sql: string, owner?: string): Promise<Record<string, number>> {
   const [row] = await db.query<Record<string, string | number>[]>(ownerRelations(owner) + sql, owner ? [owner] : []);

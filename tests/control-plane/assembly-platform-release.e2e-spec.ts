@@ -88,6 +88,9 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   await registry.approve(id,first.version);
   const read=()=>app.inject({method:'GET',url:route+'/'+id+'/'+first.version,headers});
   expect((await read()).json().status).toBe('ready');
+  const ready=app.get(CapabilityCatalogService), versions=[id+'@'+first.version];
+  expect(await ready.listReady(versions)).toEqual(expect.arrayContaining([expect.objectContaining({agentId:id})]));
+  expect(await ready.listReady(versions,true)).toEqual([]);
   expect((await submit(first)).json()).toMatchObject({status:'ready',reused:true});
   const publishedCode=join(root,'installed','mg-assembled-external-'+first.packageDigest,'dist','business.mjs');
   const originalBytes=await readFile(publishedCode);

@@ -33,7 +33,7 @@ type ReadyVersionRow = {
 export class CapabilityCatalogService {
   public constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private readonly dataSource: Pick<DataSource,'query'>) {}
 
-  public async listReady(versionIds?:string[]): Promise<ReadyCapability[]> {
+  public async listReady(versionIds?:string[], privateOrder=false): Promise<ReadyCapability[]> {
     const rows = await this.dataSource.query<ReadyVersionRow[]>(`
       SELECT DISTINCT ON (v.agent_id)
         v.agent_id AS "agentId", v.version, a.display_name AS "displayName", v.manifest,
@@ -43,8 +43,9 @@ export class CapabilityCatalogService {
       LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
       LEFT JOIN assembly_candidates c ON c.id=rel.candidate_id AND c.package_digest=rel.package_digest
       WHERE v.status = 'ready' AND ($1::text[] IS NULL OR v.id=ANY($1))
+        AND (NOT $2::boolean OR rel.agent_id IS NULL)
       ORDER BY v.agent_id, v.approved_at DESC NULLS LAST, v.created_at DESC,v.id
-    `,[versionIds??null]);
+    `,[versionIds??null,privateOrder]);
 
     // A business capability has one visible provider. Keep registration, task authorization,
     // the model's catalog, and the binding chosen for this run in the same deterministic order.

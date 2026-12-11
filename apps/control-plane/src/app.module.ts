@@ -1,4 +1,12 @@
 import {KnowledgeAdminController,KnowledgeController} from './knowledge/controllers.js';
+import { FeishuBindingController, FeishuGatewayController } from './intake/controllers.js';
+import { FeishuServiceGuard } from './intake/scope.js';
+import { FeishuIdentity } from './intake/identity.js';
+import { FeishuOrders } from './intake/orders.js';
+import { FeishuMaterials } from './intake/materials.js';
+import { FeishuDelivery } from './intake/delivery.js';
+import { FeishuOperations } from './intake/operations.js';
+import { FeishuLeaseKnowledgeController } from './internal/feishu-lease-knowledge.controller.js';
 import { DynamicModule, Module } from '@nestjs/common';
 import { dirname, join } from 'node:path';
 import { AssemblyService } from './assembly/assembly.service.js';
@@ -59,9 +67,10 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+      controllers: [FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
         TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryReadController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
+        FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
         AssemblyPlatformAuthGuard,
         PlatformReleases,
         FactoryService,

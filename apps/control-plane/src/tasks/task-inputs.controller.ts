@@ -13,14 +13,18 @@ export class TaskInputsController {
 
   @Post('uploads')
   public async upload(@Req() request: FastifyRequest) {
+    return receiveTaskUpload(this.inputs,request);
+  }
+}
+
+export async function receiveTaskUpload(inputs: TaskInputService,request: FastifyRequest,ownerSubject?:string) {
     if (!request.isMultipart()) throw new BadRequestException('Content-Type must be multipart/form-data.');
     const origin = uploadOrigin(request.headers['x-qizhi-source-type'], request.headers['x-qizhi-basket-id']);
-    const part = await request.file({ limits: { files: 1, fileSize: this.inputs.limits().maxFileBytes } });
+    const part = await request.file({ limits: { files: 1, fileSize: inputs.limits().maxFileBytes } });
     if (!part) throw new BadRequestException('缺少 file 附件字段。');
     if (part.fieldname !== 'file') {
       part.file.resume();
       throw new BadRequestException('附件字段必须命名为 file。');
     }
-    return { upload: await this.inputs.stageUpload({ originalFilename: part.filename, mediaType: part.mimetype, stream: part.file, origin }) };
-  }
+    return { upload: await inputs.stageUpload({ originalFilename: part.filename, mediaType: part.mimetype, stream: part.file, origin,ownerSubject }) };
 }

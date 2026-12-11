@@ -30,7 +30,7 @@ export async function registerTransactionMaterial(db:EntityManager, workspaces:T
   const inputId = checkedText(body?.inputId,'附件标识',160);
   const [{path:directory}] = projectDirectories([{path:body?.directory,purpose:'原始资料'}]);
   const [project] = await db.query<Array<{status:string;directories:TransactionDirectory[]}>>(
-    'SELECT status,directories FROM factory_transactions WHERE id=$1 AND test_candidate_id IS NULL FOR UPDATE',[id]);
+    "SELECT status,directories FROM factory_transactions WHERE id=$1 AND owner_kind='personal' AND test_candidate_id IS NULL FOR UPDATE",[id]);
   if (!project) throw new NotFoundException('事务不存在。');
   if (project.status !== 'active') throw new ConflictException('请先恢复事务，再登记原始资料。');
   if (!project.directories.some(d=>d.path === directory)) throw new BadRequestException('请选择事务中已登记的资料目录。');

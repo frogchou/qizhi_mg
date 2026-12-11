@@ -48,7 +48,7 @@ export class TransactionsService implements OnApplicationBootstrap, OnModuleDest
   }
 
   async list(owner?: string): Promise<FactoryTransaction[]> {
-    return this.db.query(`SELECT ${fields} FROM factory_transactions WHERE test_candidate_id IS NULL ${owner ? 'AND owner_token_id=$1' : ''} ORDER BY updated_at DESC,id`,owner ? [owner] : []);
+    return this.db.query(`SELECT ${fields} FROM factory_transactions WHERE test_candidate_id IS NULL AND owner_kind='personal' ${owner ? 'AND owner_token_id=$1' : ''} ORDER BY updated_at DESC,id`,owner ? [owner] : []);
   }
 
   /** The candidate owns this durable test history across independent trial requests and restarts. */
@@ -194,7 +194,7 @@ export class TransactionsService implements OnApplicationBootstrap, OnModuleDest
   }
 
   private async get(db: Pick<EntityManager,'query'>, id: string, lock?:'factory_edit'|'publish') {
-    const [project] = await db.query<FactoryTransaction[]>(`SELECT ${fields} FROM factory_transactions WHERE id=$1
+    const [project] = await db.query<FactoryTransaction[]>(`SELECT ${fields} FROM factory_transactions WHERE id=$1 AND owner_kind='personal'
       ${lock==='factory_edit'?'AND test_candidate_id IS NULL':''} ${lock?'FOR UPDATE':''}`,[id]);
     if (!project) throw new NotFoundException('事务不存在。');
     return project;

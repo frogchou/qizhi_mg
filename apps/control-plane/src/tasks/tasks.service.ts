@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import type { DataSource } from 'typeorm';
+import type { DataSource, EntityManager } from 'typeorm';
 
 import { redactOperatorValue, TaskActivityService } from '../observability/task-activity.service.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
@@ -12,7 +12,9 @@ import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { TaskArtifactService } from './task-artifact.service.js';
 import { TaskSchedulerService } from './task-scheduler.service.js';
-import { TASK_INPUT_OWNER, TaskInputService } from './task-input.service.js';
+import { feishuConsoleUploadSubject, TASK_INPUT_OWNER, TaskInputService, type TaskInputSummary } from './task-input.service.js';
+import { freezeFeishuMemory } from '../transactions/feishu-memory.js';
+import { claimFeishuReview, type FeishuReviewFence } from './feishu-review.js';
 import { TaskInteractionService } from './task-interaction.service.js';
 import { requestRevision, retryTrialRevision, type RevisionRequest } from './task-revision.js';
 import { retryableTrialRevision } from '../assembly/trial-plan.js';
@@ -23,6 +25,13 @@ import { authorizeIntake, lockAuthorizedPins, type TaskAuthorization } from './c
 
 export const TASK_RUNTIME_CONFIG = Symbol('TASK_RUNTIME_CONFIG');
 export type IntakeSource = 'api' | 'console' | 'qizhi_desktop';
+type TaskReceipt = {taskId:string;state:string};
+export type FeishuTaskIntake = {
+  goal: string; inputIds?: readonly string[]; uploadSubject: string;
+  prepare: (manager: EntityManager, taskId: string) => Promise<
+    {replay:TaskReceipt} | {ownerTokenId:string;transactionId?:string;scope?:TaskAuthorization}>;
+  commit: (manager: EntityManager, taskId: string, frozenInputs: TaskInputSummary[]) => Promise<void>;
+};
 export type TaskRuntimeConfig = {
   knowledge?: import('../knowledge/hub.js').KnowledgeHub;
   ragflowBaseUrl: string;
@@ -61,6 +70,17 @@ export class TaskService {
   }
 
   public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string): Promise<{ taskId: string; state: string }> {
+    if (!['api','console','qizhi_desktop'].includes(sourceSystem)) throw new BadRequestException('Unsupported intake channel.');
+    return this.createOrder(goal,acceptanceMode,inputIds,sourceSystem,scope,transactionId,requestKey,ownerTokenId);
+  }
+
+  public createFeishuTask(submission: FeishuTaskIntake): Promise<TaskReceipt> {
+    if (!submission.uploadSubject || submission.uploadSubject===TASK_INPUT_OWNER) throw new BadRequestException('飞书暂存引用须绑定会话及操作。');
+    return this.createOrder(submission.goal,'human_review',submission.inputIds??[],'feishu',{},undefined,undefined,undefined,submission);
+  }
+
+  private async createOrder(goal: string, acceptanceMode: string, inputIds: readonly string[], sourceSystem: IntakeSource|'feishu',
+    scope: TaskAuthorization, transactionId?: string, requestKey?:string, ownerTokenId?:string, submission?: FeishuTaskIntake): Promise<TaskReceipt> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
     if (requestKey !== undefined && (!transactionId || !/^[A-Za-z0-9._-]{1,160}$/.test(requestKey))) {
@@ -73,12 +93,23 @@ export class TaskService {
     let preparingWorkspace = false;
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>>;
     try {
-      const creation = await this.inputs.withFrozenUploads(taskId, inputIds, TASK_INPUT_OWNER, async (manager, freeze) => {
+      const creation = await this.inputs.withFrozenUploads(taskId, inputIds, submission?.uploadSubject??TASK_INPUT_OWNER, async (manager, freeze) => {
         let taskOwner = ownerTokenId;
+        if (submission) {
+          const prepared = await submission.prepare(manager,taskId);
+          if ('replay' in prepared) return prepared;
+          taskOwner = prepared.ownerTokenId;
+          transactionId = prepared.transactionId;
+          const [token] = await manager.query(`SELECT dataset_ids FROM console_tokens WHERE id=$1 AND role='user' AND enabled
+            AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE`,[taskOwner]);
+          if (!token) throw new NotFoundException('未找到有效的工单发起人。');
+          scope = {...prepared.scope,authorizedDatasetIds:(prepared.scope?.authorizedDatasetIds??[]).filter(id=>token.dataset_ids.includes(id))};
+        }
         if (transactionId !== undefined) {
-          const [transaction] = await manager.query('SELECT status,owner_token_id FROM factory_transactions WHERE id=$1 AND test_candidate_id IS NULL ' + (requestKey ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId]);
+          const [transaction] = await manager.query('SELECT status,owner_token_id FROM factory_transactions WHERE id=$1 AND owner_kind=$2 AND test_candidate_id IS NULL ' +
+            (requestKey || submission ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId,submission?'channel_group':'personal']);
           if (!transaction) throw new NotFoundException('事务不存在。');
-          taskOwner = transaction.owner_token_id ?? ownerTokenId;
+          if (!submission) taskOwner = transaction.owner_token_id ?? ownerTokenId;
           if (requestKey) {
             const [prior] = await manager.query('SELECT id,state,transaction_request_hash FROM tasks WHERE transaction_id=$1 AND transaction_request_key=$2',[transactionId,requestKey]);
             if (prior) {
@@ -88,18 +119,29 @@ export class TaskService {
           }
           if (transaction.status !== 'active') throw new ConflictException('事务已完成，请先重新打开再提工单。');
         }
-        const {grants,versions} = await authorizeIntake(manager, scope);
+        const {grants,versions} = await authorizeIntake(manager, scope,sourceSystem==='feishu');
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
-        const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId });
+        const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId:submission?undefined:transactionId,privateWorkspace:!!submission });
         preparingWorkspace = true;
         await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash,owner_token_id)
           VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash,taskOwner??null]);
-        return {inputs:await freeze()};
+        const inputs = await freeze();
+        if (submission) {
+          await submission.commit(manager,taskId,inputs);
+          if (transactionId) await freezeFeishuMemory(manager,this.workspaces,taskId,transactionId);
+        }
+        return {inputs};
       });
-      if (creation.replay) return creation.replay;
+      if ('replay' in creation) {
+        if (submission) {
+          const pending = await this.dataSource.query("SELECT id FROM tasks WHERE id=$1 AND state IN ('received','planning')",[creation.replay.taskId]);
+          if (pending.length) this.orchestration.enqueue(creation.replay.taskId);
+        }
+        return creation.replay;
+      }
       frozenInputs = creation.inputs;
     } catch (error) {
-      if (preparingWorkspace) await this.workspaces.removeTaskWorkspace(taskId, transactionId);
+      if (preparingWorkspace) await this.workspaces.removeTaskWorkspace(taskId, submission?undefined:transactionId,!!submission);
       throw error;
     }
     await this.sessions.append(taskId, { kind: 'requirement_received', message: '已接收需求信号，正在由中台分析可用能力并编排任务。' });
@@ -177,7 +219,8 @@ export class TaskService {
   }
 
   public async listTasks(ownerTokenId?:string): Promise<unknown[]> {
-    return this.dataSource.query(`SELECT id, goal, state, transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks ${ownerTokenId ? 'WHERE owner_token_id=$1' : ''} ORDER BY created_at DESC LIMIT 50`, ownerTokenId ? [ownerTokenId] : []);
+    return this.dataSource.query(`SELECT id, goal, state, transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks
+      WHERE ${ownerTokenId ? 'owner_token_id=$1' : "source_system IS DISTINCT FROM 'feishu'"} ORDER BY created_at DESC LIMIT 50`, ownerTokenId ? [ownerTokenId] : []);
   }
 
   public async getTaskDetail(taskId: string): Promise<unknown> {
@@ -214,7 +257,7 @@ export class TaskService {
       ? artifacts.filter(f=>f.taskAttemptId===q.requestedByAttemptId && f.taskNodeId===q.taskNodeId &&
           /^outputs\/review-[1-9]\d*\//.test(f.originalPath)).map(f=>f.id) : []}));
     const delivery = buildTaskDelivery({task,plans,nodes:nodes.filter(n=>!n.parent_node_id),artifacts,revisions,acceptanceRounds,interactions:questions});
-    return { workOrderKind, isAssemblyTrial, notes, delivery, capabilityCalls, acceptanceRounds, revisions, currentReviewId, retryableTrialRevisionId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: questions.map((interaction) => ({ id: interaction.id, previewArtifactIds: interaction.previewArtifactIds, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
+    return { workOrderKind, isAssemblyTrial, ...(task.source_system==='feishu'?{intakeChatType:task.transaction_id?'group':'p2p'}:{}), notes, delivery, capabilityCalls, acceptanceRounds, revisions, currentReviewId, retryableTrialRevisionId, task, planSummary: task.planner_summary, plans, nodes, attempts, events, activities, artifacts, inputs, interactions: questions.map((interaction) => ({ id: interaction.id, previewArtifactIds: interaction.previewArtifactIds, taskNodeId: interaction.taskNodeId, planNodeKey: interaction.planNodeKey, source: interaction.source, kind: interaction.kind, title: interaction.title, prompt: interaction.prompt, responseSchema: interaction.responseSchema, responseTarget: interaction.responseTarget, state: interaction.state, answer: interaction.answer, answerMessage: interaction.answerMessage, requestedAt: interaction.requestedAt, answeredAt: interaction.answeredAt, resumedAt: interaction.resumedAt })), workflow: projectWorkflowStages({ task, nodes, attempts, events, interactions }) };
   }
 
   public async listInteractions(taskId: string) {
@@ -246,27 +289,53 @@ export class TaskService {
     return this.inputs.openForDownload(taskId, inputId);
   }
 
-  public requestRevision(taskId: string, request: RevisionRequest, key: string|undefined) {
-    return requestRevision(taskId,request,key,this.inputs,this.orchestration,this.artifacts);
+  public async consoleUploadSubject(taskId:string,owner:string) {
+    const task = await this.getTask(taskId);
+    if (task.source_system!=='feishu') return TASK_INPUT_OWNER;
+    if (task.owner_token_id!==owner) throw new NotFoundException('工单不存在。');
+    return feishuConsoleUploadSubject(owner,taskId);
+  }
+
+  public async requestRevision(taskId: string, request: RevisionRequest, key: string|undefined, fence?: FeishuReviewFence) {
+    if (fence?.ownerTokenId && !fence.authorize && Array.isArray(request.inputIds) && request.inputIds.length)
+      fence = {...fence,uploadSubject:await this.consoleUploadSubject(taskId,fence.ownerTokenId)};
+    return requestRevision(taskId,request,key,this.inputs,this.orchestration,this.artifacts,fence);
   }
   public retryTrialRevision(taskId:string,body:Record<string,unknown>,key:string|undefined) {
     return retryTrialRevision(taskId,body,key,this.dataSource,this.orchestration);
   }
 
-  public async approveTask(taskId: string): Promise<{ state: 'accepted'; decision: 'accept' }> {
-    return this.reviewTask(taskId, 'accept') as Promise<{ state: 'accepted'; decision: 'accept' }>;
+  public async approveTask(taskId: string, reviewId?:string, fence?: FeishuReviewFence): Promise<{ state: 'accepted'; decision: 'accept' }> {
+    return this.reviewTask(taskId, 'accept',reviewId,fence) as Promise<{ state: 'accepted'; decision: 'accept' }>;
   }
 
-  public async reviewTask(taskId: string, decision: 'accept' | 'rework' | 'supplement', reviewId?:string): Promise<{ state: 'accepted' | 'running' | 'planning'; decision: 'accept' | 'rework' | 'supplement' }> {
-    if(decision==='supplement') return this.supplementTask(taskId,reviewId);
-    if (decision === 'rework') return this.reworkTask(taskId,reviewId);
-    await this.dataSource.transaction(async manager=>{
-      const [,changed]=await manager.query("UPDATE tasks SET state='accepted',updated_at=now() WHERE id=$1 AND state='awaiting_review'",[taskId]);
-      if(!changed) throw new ConflictException('任务不在待验收状态。');
+  public async reviewTask(taskId: string, decision: 'accept' | 'rework' | 'supplement', reviewId?:string, fence?: FeishuReviewFence): Promise<{ state: 'accepted' | 'running' | 'planning'; decision: 'accept' | 'rework' | 'supplement' }> {
+    if (decision!=='accept') {
+      const task = await this.getTask(taskId);
+      if (task.source_system==='feishu') {
+        await this.requestRevision(taskId,{decision:decision==='rework'?'revise':'amend',reviewId,
+          message:decision==='supplement'?'请补充本轮验收中列出的待完善项。':undefined},fence?.key,fence);
+        return {state:'planning',decision};
+      }
+      return decision==='supplement' ? this.supplementTask(taskId,reviewId) : this.reworkTask(taskId,reviewId);
+    }
+    const applied = await this.dataSource.transaction(async manager=>{
+      const [task] = await manager.query('SELECT id,state,source_system,owner_token_id,transaction_id,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      if (!task) throw new NotFoundException('工单不存在。');
+      const claim = await claimFeishuReview(manager,task,decision,reviewId,fence);
+      if (claim==='replay') return false;
+      if (task.state!=='awaiting_review') throw new ConflictException('任务不在待验收状态。');
       const [latest]=await manager.query('SELECT id,decision FROM task_acceptance_rounds WHERE task_id=$1 AND revision_number=(SELECT revision_number FROM tasks WHERE id=$1) ORDER BY round DESC LIMIT 1',[taskId]);
-      if((latest?.id??undefined)!==reviewId || latest?.decision) throw new ConflictException('验收轮次已变化，请刷新页面。');
+      if((latest?.id??null)!==(reviewId??null) || latest?.decision) throw new ConflictException('验收轮次已变化，请刷新页面。');
       if(latest) await manager.query("UPDATE task_acceptance_rounds SET decision='accept',decided_at=now() WHERE id=$1",[latest.id]);
+      await manager.query("UPDATE tasks SET state='accepted',updated_at=now() WHERE id=$1",[taskId]);
+      if (claim==='claimed' && task.transaction_id && fence?.releaseToGroup===true) {
+        await manager.query('INSERT INTO feishu_releases(task_id,revision) VALUES($1,$2) ON CONFLICT DO NOTHING',[task.id,task.revision_number]);
+      }
+      if (claim==='claimed') await fence?.committed?.(manager);
+      return true;
     });
+    if (!applied) return {state:'accepted',decision:'accept'};
     await this.sessions.append(taskId, { kind: 'human_accepted', message: '管理员已确认验收结果。' });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'accepted', message: '管理员已确认验收结果。' });
     await this.activities.append({ taskId, kind: 'human_accepted', state: 'accepted', message: '管理员已确认当前交付。', source: 'control_plane' });

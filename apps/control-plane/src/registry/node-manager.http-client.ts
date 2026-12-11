@@ -30,7 +30,7 @@ export class HttpNodeManagerClient implements NodeManagerClient {
     if (!response.ok) throw new Error(`Node manager ready-version sync failed with HTTP ${response.status}.`);
   }
 
-  public async startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }> {
+  public async startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; isolatedTaskId?:string }): Promise<{ instanceId: string; unitName: string }> {
     const response = await this.fetchImpl(`${this.baseUrl}/internal/v1/instances`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-MG-Internal-Token': this.token }, body: JSON.stringify(input),
     });

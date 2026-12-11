@@ -15,9 +15,10 @@ import { TaskActivityService } from '../observability/task-activity.service.js';
 import { planningCatalog } from '../tasks/capability-scope.js';
 import { compileTrialRevision } from '../assembly/trial-plan.js';
 import type { TransactionsService } from '../transactions/transactions.service.js';
+import { feishuTaskContext } from '../transactions/feishu-memory.js';
 import { freezeTransactionBindings, transactionBrief, transactionInputId } from './transaction-inputs.js';
 
-type StoredTask = PlanningTask & { transactionId?:string; workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; assemblyTrial:boolean; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
+type StoredTask = PlanningTask & { sourceSystem?:string; transactionId?:string; workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; assemblyTrial:boolean; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
 
 /** Compiles the untrusted planner output before anything is scheduled or launched. */
 @Injectable()
@@ -37,12 +38,13 @@ export class PlanningService {
     if(task.assemblyTrial && task.revisionNumber>0)
       return compileTrialRevision(this.dataSource,this.workspaces,task.id,task.revisionNumber,signal,task.transaction?transactionBrief(task.transaction):undefined);
     const pinned=task.capabilityVersions??{};
+    const ready=(versions?:string[])=>this.catalog.listReady(versions,task.sourceSystem==='feishu');
     const available=async()=>{
       const versionIds=Object.values(pinned);
-      if (!versionIds.length) return planningCatalog(await this.catalog.listReady(), task.authorizedCapabilities);
-      const frozen=(await this.catalog.listReady(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
+      if (!versionIds.length) return planningCatalog(await ready(), task.authorizedCapabilities);
+      const frozen=(await ready(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
       if (task.authorizedCapabilities) return planningCatalog(frozen,task.authorizedCapabilities);
-      const others=(await this.catalog.listReady()).filter(c=>!Object.hasOwn(pinned,c.capability));
+      const others=(await ready()).filter(c=>!Object.hasOwn(pinned,c.capability));
       return planningCatalog([...frozen,...others]);
     };
     let capabilities = await available();
@@ -125,7 +127,7 @@ export class PlanningService {
 
   private async loadTask(taskId: string): Promise<StoredTask> {
     const rows = await this.dataSource.query<StoredTask[]>(`
-      SELECT id, transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
+      SELECT id, source_system AS "sourceSystem", transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
         authorized_capabilities AS "authorizedCapabilities",delegated_capabilities AS "delegatedCapabilities",capability_versions AS "capabilityVersions",
         coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber",
         EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=tasks.id) AS "assemblyTrial"
@@ -146,8 +148,12 @@ export class PlanningService {
     const task=rows[0];
     const [revision]=task.revisionNumber ? await this.dataSource.query('SELECT decision,message,previous_delivery FROM task_revisions WHERE task_id=$1 AND revision_number=$2',[taskId,task.revisionNumber]) : [];
     const context=revision ? {decision:revision.decision,message:revision.message,previousDelivery:revision.previous_delivery} : undefined;
-    if (task.transactionId && !this.transactions) throw new Error('缺少事务上下文服务。');
-    const transaction = task.transactionId ? await this.transactions!.context(task.transactionId) : undefined;
+    let transaction;
+    if (task.transactionId) {
+      if (task.sourceSystem==='feishu') transaction = await feishuTaskContext(this.dataSource,task.id,task.workspacePath);
+      else if (this.transactions) transaction = await this.transactions.context(task.transactionId);
+      else throw new Error('缺少事务上下文服务。');
+    }
     return { ...task, transaction, reviewContext:context, inputs: inputs.map((input) => ({ ...input, sizeBytes: Number(input.sizeBytes) })) };
   }
 

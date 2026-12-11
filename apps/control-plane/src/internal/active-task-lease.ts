@@ -16,7 +16,7 @@ export async function activeTaskLease(db:EntityManager,instanceId:string,leaseTo
     const locked=await db.query('SELECT t.id '+active+' FOR UPDATE OF t',args);
     if(!locked.length)throw denied();
   }
-  const [row]=await db.query<WorkLease[]>(`SELECT t.id AS "taskId",t.transaction_id AS "transactionId",
+  const [row]=await db.query<WorkLease[]>(`SELECT t.id AS "taskId",CASE WHEN t.source_system='feishu' THEN NULL ELSE t.transaction_id END AS "transactionId",
     t.revision_number AS "revisionNumber",n.id AS "nodeId",n.node_key AS "nodeKey",a.transaction_work_files AS "workFiles" `+active+(mode==='write'?' FOR SHARE OF a,n':''),args);
   if(!row)throw denied();
   return row;

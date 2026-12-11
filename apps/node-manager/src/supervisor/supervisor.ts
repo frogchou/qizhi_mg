@@ -3,6 +3,7 @@ export type InstanceLaunchSpec = {
   workingDirectory: string;
   environmentFile: string;
   packagePath?: string;
+  isolatedTaskId?: string;
   command: string[];
 };
 

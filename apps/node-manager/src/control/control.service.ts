@@ -4,7 +4,7 @@ import type { NativeProbeSupervisor, ProcessSupervisor, SelfCheckSupervisor, Sta
 import { basename, join, resolve } from 'node:path';
 import { verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 
-export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean };
+export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; isolatedTaskId?:string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean };
 
 async function assembledCommand(path:string,digest:string|undefined,mode?:string) {
   if(!digest) throw new Error('装配包缺少已核准的摘要。');
@@ -28,6 +28,7 @@ export class ControlService {
     let command:string[];
     let packagePath:string|undefined;
     if(request.trial) {
+      if (request.isolatedTaskId!==undefined) throw new BadRequestException('飞书工单无法使用需要 Docker 的试跑节点。');
       const {candidateId,packageDigest}=request.trial;
       if(request.agentId!=='mg-assembly-trial'||request.version!=='1.0.0'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(candidateId)) throw new Error('试跑候选标识无效。');
       packagePath=join(process.env.MG_ASSEMBLY_ROOT||'/home/middleground/data/assembly','candidates',candidateId);
@@ -36,11 +37,13 @@ export class ControlService {
       const record = await this.dependencies.catalog.find(request.agentId, request.version);
       if (!record || record.status !== 'ready' || request.agentId==='mg-assembly-trial') throw new Error('Only ready agent versions may be started.');
       const assembled=record.packageDigest || (record.packagePath && basename(record.packagePath).startsWith('mg-assembled-'));
+      if (assembled && request.isolatedTaskId!==undefined) throw new BadRequestException('此封存能力需要 Docker，当前飞书工单的隔离节点无法运行。');
       packagePath=record.packagePath;
       command=assembled?await assembledCommand(record.packagePath,record.packageDigest,request.withinTrial?'--trial':undefined):record.entryCommand;
     }
     try {
-      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile, packagePath, command });
+      const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile,
+        ...(request.isolatedTaskId!==undefined?{isolatedTaskId:request.isolatedTaskId}:{}), packagePath, command });
       this.log('instance_launch_accepted', { instanceId: request.instanceId, agentId: request.agentId, version: request.version, unitName: started.unitName });
       return started;
     } catch (error) {

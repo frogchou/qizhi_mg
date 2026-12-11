@@ -1,9 +1,11 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Inject, Param, Post, Res, UseGuards } from '@nestjs/common';
-import type { FastifyReply } from 'fastify';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Inject, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { ConsoleToken } from '../config/console-tokens.js';
 import { CurrentToken, SharedDownload, TaskAccessGuard, TokenAuthGuard } from '../config/auth.guard.js';
 import { TaskService, type IntakeSource } from './tasks.service.js';
 import { parseAuthorization } from './capability-scope.js';
+import { TaskInputService } from './task-input.service.js';
+import { receiveTaskUpload } from './task-inputs.controller.js';
 type TaskIntakeBody = { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown };
 
 export function createTaskFromBody(tasks: TaskService, body: TaskIntakeBody, transactionId?: string, requestKey?:string, token?: ConsoleToken) {
@@ -19,11 +21,15 @@ export function createTaskFromBody(tasks: TaskService, body: TaskIntakeBody, tra
 
 @Controller('/v1/tasks') @UseGuards(TokenAuthGuard, TaskAccessGuard)
 export class TasksController {
-  public constructor(@Inject(TaskService) private readonly tasks: TaskService) {}
+  public constructor(@Inject(TaskService) private readonly tasks: TaskService,@Inject(TaskInputService) private readonly inputs:TaskInputService) {}
   @Post() public create(@CurrentToken() token: ConsoleToken, @Body() body: TaskIntakeBody) {
     return createTaskFromBody(this.tasks, body, undefined, undefined, token);
   }
   @Get('capability-options') public capabilityOptions() { return this.tasks.capabilityOptions(); }
+  @Post(':taskId/inputs/uploads')
+  public async uploadForTask(@CurrentToken() token:ConsoleToken,@Param('taskId') taskId:string,@Req() request:FastifyRequest) {
+    return receiveTaskUpload(this.inputs,request,await this.tasks.consoleUploadSubject(taskId,token.id));
+  }
   @Get(':taskId/retry-options')
   public async retryOptions(@Param('taskId') taskId:string,@Res() response:FastifyReply) {
     const options=await this.tasks.retryOptions(taskId);
@@ -57,19 +63,23 @@ export class TasksController {
   @Get(':taskId/interactions') public interactions(@Param('taskId') taskId: string) { return this.tasks.listInteractions(taskId); }
   @Get(':taskId/interactions/:interactionId') public interaction(@Param('taskId') taskId: string, @Param('interactionId') interactionId: string) { return this.tasks.getInteraction(taskId, interactionId); }
   @Post(':taskId/interactions/:interactionId/respond')
-  public async respond(@Param('taskId') taskId: string, @Param('interactionId') interactionId: string, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() body: { response?: unknown; message?: unknown; inputIds?: unknown }) {
-    return this.tasks.respondToInteraction({taskId,interactionId,...interactionAnswer(body,idempotencyKey)});
+  public async respond(@CurrentToken() token:ConsoleToken,@Param('taskId') taskId: string, @Param('interactionId') interactionId: string, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() body: { response?: unknown; message?: unknown; inputIds?: unknown }) {
+    return this.tasks.respondToInteraction({taskId,interactionId,...interactionAnswer(body,idempotencyKey)},await this.tasks.consoleUploadSubject(taskId,token.id));
   }
   @Post(':taskId/interactions/:interactionId/cancel') public cancelInteraction(@Param('taskId') taskId: string, @Param('interactionId') interactionId: string) { return this.tasks.cancelInteraction(taskId, interactionId); }
   @Get(':taskId') public detail(@Param('taskId') taskId: string) { return this.tasks.getTaskDetail(taskId); }
-  @Post(':taskId/review') public review(@Param('taskId') taskId: string, @Headers('idempotency-key') key: string|undefined,
-    @Body() body: { decision?: unknown; reviewId?:string; revisionId?:unknown; message?:unknown; inputIds?:unknown }) {
+  @Post(':taskId/review') public review(@CurrentToken() token:ConsoleToken, @Param('taskId') taskId: string, @Headers('idempotency-key') key: string|undefined,
+    @Body() body: { decision?: unknown; reviewId?:string; revisionNumber?:unknown; releaseToGroup?:unknown; revisionId?:unknown; message?:unknown; inputIds?:unknown }) {
+    const fence = {ownerTokenId:token.id,revisionNumber:body?.revisionNumber,key,releaseToGroup:body?.releaseToGroup===true};
     if (body?.decision==='retry_trial_revision') return this.tasks.retryTrialRevision(taskId,body,key);
-    if (body?.decision==='revise'||body?.decision==='amend') return this.tasks.requestRevision(taskId,{...body,decision:body.decision},key);
+    if (body?.decision==='revise'||body?.decision==='amend') return this.tasks.requestRevision(taskId,{...body,decision:body.decision},key,fence);
     if (!body || (body.decision !== 'accept' && body.decision !== 'rework' && body.decision !== 'supplement')) throw new BadRequestException('无效的验收决定。');
-    return this.tasks.reviewTask(taskId, body.decision, body.reviewId);
+    return this.tasks.reviewTask(taskId, body.decision, body.reviewId,fence);
   }
-  @Post(':taskId/approve') public approve(@Param('taskId') taskId: string) { return this.tasks.approveTask(taskId); }
+  @Post(':taskId/approve') public approve(@CurrentToken() token:ConsoleToken,@Param('taskId') taskId:string,
+    @Headers('idempotency-key') key:string|undefined,@Body() body?:{reviewId?:string;revisionNumber?:unknown;releaseToGroup?:unknown}) {
+    return this.tasks.approveTask(taskId,body?.reviewId,{ownerTokenId:token.id,revisionNumber:body?.revisionNumber,key,releaseToGroup:body?.releaseToGroup===true});
+  }
 }
 
 function plainObject(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
