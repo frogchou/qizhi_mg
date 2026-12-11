@@ -78,6 +78,7 @@ export interface ChannelApi {
   upload(actor: Actor, target: string, key: string, file: BinaryResource): Promise<string>;
   retract(actor: Actor, messageId: string, version?: string): Promise<void>;
   status(actor: Actor, taskId: string, forDelivery?: boolean): Promise<TaskStatus>;
+  stop(actor: Actor, taskId: string, revision: number, occurredAt: string): Promise<{ state: 'cancelled' }>;
   material(actor: Actor, command: MaterialCommand): Promise<{ complete: boolean }>;
   review(actor: Actor, decision: { taskId: string; operationKey: string; revision: number; reviewId: string | null; decision: 'accept' | 'revise'; message?: string }): Promise<void>;
   file(actor: Actor, taskId: string, revision: number, delivery: Delivery, preview?: boolean): Promise<BinaryResource>;
@@ -134,6 +135,9 @@ export class HttpChannelApi implements ChannelApi {
   async result(actor: Actor, operationKey: string) { return (await this.json<{ result: TaskResult | null }>('result', { ...actor, operationKey })).result; }
   async retract(actor: Actor, messageId: string, version?: string) { await this.json('retract', { ...actor, messageId, version }); }
   status(actor: Actor, taskId: string, forDelivery = false) { return this.json<TaskStatus>('status', { ...actor, taskId, forDelivery }); }
+  stop(actor: Actor, taskId: string, revision: number, occurredAt: string) {
+    return this.json<{ state: 'cancelled' }>('stop', { ...actor, taskId, revision, occurredAt });
+  }
   material(actor: Actor, command: MaterialCommand) { return this.json<{ complete: boolean }>('material', { ...actor, ...command }); }
   async review(actor: Actor, decision: Parameters<ChannelApi['review']>[1]) { await this.json('review', { ...actor, ...decision }); }
 

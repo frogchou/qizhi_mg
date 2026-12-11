@@ -128,6 +128,7 @@ export function renderCard(card: ChannelCard, marker?: string) {
   const elements: Fields[] = [];
   if (card.lines.length || marker) elements.push({tag: 'div', ...(marker ? {element_id: marker} : {}), text: plain(card.lines.join('\n') || card.title)});
   const buttons = (card.buttons ?? []).map((b, i) => ({tag:'button', name:'action_' + i, type:b.style ?? 'default',
+    ...(b.confirm ? {confirm:{title:plain(b.confirm.title),text:plain(b.confirm.text)}} : {}),
     text:plain(b.label), behaviors:[{type:'callback',value:{ref:b.ref}}], ...(card.inputLabel ? {form_action_type:'submit'} : {})}));
   if (card.inputLabel) elements.push({tag:'form', name:'reply', elements:[
     {tag:'input',name:'answer',placeholder:plain(card.inputLabel),input_type:'multiline_text'}, ...buttons]});

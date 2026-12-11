@@ -94,7 +94,7 @@ export async function group(db: Sql, c: Chat) {
   return row.transaction_id;
 }
 export type Origin = {task_id:string;owner_token_id:string;open_id:string;state:string;revision_number:number;transaction_id:string|null;authorized_dataset_ids:string[]|null};
-export async function origin(db: Sql, c: Chat, taskId: string, ownerRequired = false) {
+export async function origin(db: Sql, c: Chat, taskId: string, ownerRequired = false, occurredAt?: Date) {
   // Enforce the speaker and the original chat separately. Group membership grants access only to this public projection.
   const [row] = await db.query<Origin[]>(`SELECT o.task_id,o.open_id,o.owner_token_id,t.state,t.revision_number,t.transaction_id,t.authorized_dataset_ids
     FROM feishu_origins o JOIN tasks t ON t.id=o.task_id AND t.owner_token_id=o.owner_token_id AND t.source_system='feishu'
@@ -104,7 +104,7 @@ export async function origin(db: Sql, c: Chat, taskId: string, ownerRequired = f
   const transactionId = await group(db,c);
   if ((transactionId ?? null) !== row.transaction_id) throw new NotFoundException('工单不属于此会话。');
   if (ownerRequired || c.chatType === 'p2p') {
-    if (row.open_id !== c.openId || (await binding(db,c))?.id !== row.owner_token_id) {
+    if (row.open_id !== c.openId || (await binding(db,c,occurredAt))?.id !== row.owner_token_id) {
       throw new ForbiddenException('该操作需要仍然有效的原发起人绑定。');
     }
   }

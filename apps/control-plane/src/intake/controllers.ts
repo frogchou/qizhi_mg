@@ -45,6 +45,7 @@ export class FeishuGatewayController {
   @Post('material') material(@Body() body: Payload) { return this.materials.collect(chatScope(record(body)),body); }
   @Post('status') status(@Body() body: Payload) { return this.delivery.status(chatScope(record(body)),body); }
   @Post('review') review(@Body() body: Payload) { return this.ops.review(chatScope(record(body)),body); }
+  @Post('stop') stop(@Body() body: Payload) { return this.ops.stop(chatScope(record(body)),body); }
   @Post('receipt') receipt(@Body() body: Payload) { return this.delivery.receipt(chatScope(record(body)),body); }
   @Post('list-active') list(@Body() body: Payload) { return this.ops.list(record(body)); }
   @Post('heartbeat') heartbeat(@Body() body: Payload) { return this.ops.heartbeat(record(body)); }

@@ -1,12 +1,19 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
 import type { DataSource, EntityManager } from 'typeorm';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { TaskService } from '../tasks/tasks.service.js';
-import { Command, digest, id, origin, revision, str, tenant, type Body, type Chat } from './scope.js';
+import { Command, digest, eventDate, id, origin, revision, str, tenant, type Body, type Chat } from './scope.js';
 
 @Injectable()
 export class FeishuOperations {
   constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private db: DataSource, @Inject(TaskService) private tasks: TaskService) {}
+  async stop(c: Chat, b: Body) {
+    const taskId = id(b.taskId,'taskId'), expectedRevision = revision(b.revision), occurredAt = eventDate(b.occurredAt);
+    return this.tasks.stopTask(taskId, async manager => {
+      const task = await origin(manager,c,taskId,true,occurredAt);
+      if (task.revision_number !== expectedRevision) throw new ConflictException('工单修订已变化，请使用最新工单卡。');
+    });
+  }
   async review(c: Chat, b: Body) {
     const taskId = id(b.taskId,'taskId'), number = revision(b.revision), key = id(b.operationKey,'operationKey');
     const decision = b.decision;

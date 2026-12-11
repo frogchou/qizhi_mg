@@ -41,7 +41,7 @@ export type UnscopedRecall = Pick<Conversation, 'appId' | 'tenantKey' | 'chatId'
 export interface ChannelCard {
   title: string;
   lines: string[];
-  buttons?: Array<{ label: string; ref: string; style?: 'primary' | 'danger' }>;
+  buttons?: Array<{ label: string; ref: string; style?: 'primary' | 'danger'; confirm?: {title: string; text: string} }>;
   /** A Feishu form text input submitted by a button, if supplied. */
   inputLabel?: string;
 }

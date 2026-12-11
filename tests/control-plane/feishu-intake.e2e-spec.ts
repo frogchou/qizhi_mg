@@ -44,7 +44,9 @@ async function bind() {
   return {secret,token,openId,actor,p2p};
 }
 async function create(actor:Payload,extra:Payload={}) {
-  return ok(await channel('create',{...actor,goal:'分析资料',occurredAt:new Date().toISOString(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
+  // The fixture sends after binding. Round the DB clock up to a whole wire millisecond.
+  const [clock]=await db.query<{afterBinding:Date}[]>(`SELECT date_trunc('milliseconds',clock_timestamp()) + interval '1 millisecond' AS "afterBinding"`);
+  return ok(await channel('create',{...actor,goal:'分析资料',occurredAt:clock.afterBinding.toISOString(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
 }
 async function waiting(id:string, text:string) {
   await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2::jsonb WHERE id=$1",[id,{mode:'direct_answer',summary:text}]);
@@ -99,6 +101,22 @@ describe('Feishu service and console boundaries',()=>{
     const expired=ok(await me(a.secret,'pair',{}));
     await db.query("UPDATE feishu_pairings SET expires_at=now()-interval '1 second' WHERE id=$1",[expired.id]);
     expect((await channel('bind',{...c,code:expired.code})).statusCode).toBe(409);
+  });
+
+  it('checks the original binding, chat and revision on every stop, including replays',async()=>{
+    const owner=await bind(), peer=await bind();
+    const {taskId}=await create(owner.actor);
+    const stop={...owner.actor,taskId,revision:0,occurredAt:new Date().toISOString()};
+    expect((await channel('stop',{...stop,openId:peer.openId})).statusCode).toBe(403);
+    expect((await channel('stop',{...stop,chatId:'another-chat'})).statusCode).toBe(404);
+    expect((await channel('stop',{...stop,occurredAt:'2001-01-01T00:00:00Z'})).statusCode).toBe(403);
+    expect((await channel('stop',{...stop,revision:1})).statusCode).toBe(409);
+    expect(await db.query('SELECT state FROM tasks WHERE id=$1',[taskId])).toEqual([{state:'planning'}]);
+    const replies = await Promise.all([channel('stop',stop),channel('stop',stop)]);
+    expect(replies.map(ok)).toEqual([{state:'cancelled'},{state:'cancelled'}]);
+    ok(await me(owner.secret,'unbind',{}));
+    expect((await channel('stop',stop)).statusCode).toBe(403);
+    expect(await db.query("SELECT 1 FROM task_activity_events WHERE task_id=$1 AND kind='task_cancelled'",[taskId])).toHaveLength(1);
   });
 
   it('deduplicates confirmed drafts, freezes a group snapshot and keeps individual ownership',async()=>{

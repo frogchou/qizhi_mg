@@ -23,6 +23,7 @@ export type StoredEvent = IncomingEvent | (Actor & {
 export interface Target { taskId?: string; interactionId?: string; draftId?: string; sourceVersion?: string }
 export type ButtonAction =
   | { kind: 'progress'; taskId: string }
+  | { kind: 'stop'; taskId: string; revision: number }
   | { kind: 'review'; taskId: string; revision: number; reviewId: string | null; decision: 'accept' | 'revise' }
   | { kind: 'draft'; id: string; version: number; command: 'toggle' | 'page' | 'open' | 'skip'; value?: string }
   | { kind: 'material'; sourceId: string; taskId: string; interactionId: string };

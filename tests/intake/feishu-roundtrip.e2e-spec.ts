@@ -12,6 +12,7 @@ import { createControlPlaneDataSource } from '../../apps/control-plane/src/datab
 import { TaskOrchestrationService } from '../../apps/control-plane/src/tasks/task-orchestration.service';
 import { IntakeGateway } from '../../apps/intake-gateway/src/gateway';
 import { bindEvents } from '../../apps/intake-gateway/src/main';
+import { renderCard } from '../../apps/intake-gateway/src/feishu-events';
 import type { Actor, ChannelCard, FeishuTransport, IncomingMessage } from '../../apps/intake-gateway/src/ports';
 import { requiredTestDatabaseUrl } from '../control-plane/test-database';
 
@@ -54,7 +55,9 @@ function cardWith(label:string) {
   return [...sent].find(([,c])=>c.buttons?.some(b=>b.label===label));
 }
 async function message(who:Actor,text:string,mentionsBot=false) {
-  const m: IncomingMessage = {...who,kind:'message',occurredAt:new Date().toISOString(),eventId:randomUUID(),
+  // Fixture messages follow the preceding DB commit, even when both occur in one millisecond.
+  const [clock]=await db.query<{sentAt:Date}[]>(`SELECT date_trunc('milliseconds',clock_timestamp()) + interval '1 millisecond' AS "sentAt"`);
+  const m: IncomingMessage = {...who,kind:'message',occurredAt:clock.sentAt.toISOString(),eventId:randomUUID(),
     messageId:'om_'+randomUUID(),text,mentionsBot,attachments:[],documentUrls:[]};
   incoming.set(m.messageId,m);
   await gateway.receive(m);
@@ -160,6 +163,31 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
     const taskId = await openPrivateOrder();
     await click(privateOwner,'查进度');
     await settle(()=>[...sent.values()].some(card=>card.title==='工单进度' && card.lines.some(line=>line.includes(taskId))));
+  },40_000);
+
+  it.each([privateOwner,li])('$chatType 工单主卡带停止确认，只有发起人能停止', async who => {
+    await pair(who);
+    await message(who,'生成测试报告',who.chatType==='group');
+    await settle(()=>Boolean(cardWith('查进度')));
+    const [task] = await db.query('SELECT id FROM tasks');
+    const original = cardWith('查进度')![1];
+    expect(renderCard(original).body.elements).toContainEqual(expect.objectContaining({
+      type:'danger',text:{tag:'plain_text',content:'停止工单'},
+      confirm:{title:{tag:'plain_text',content:'确认停止工单？'},text:{tag:'plain_text',content:expect.stringContaining(task.id)}},
+    }));
+    if (who.chatType==='group') {
+      await click(wang,'停止工单');
+      await settle(()=>[...sent.values()].some(card=>card.title==='此操作仅限发起人'));
+      expect(await db.query('SELECT state FROM tasks WHERE id=$1',[task.id])).toEqual([{state:'planning'}]);
+      await db.query("UPDATE tasks SET state='awaiting_review' WHERE id=$1",[task.id]);
+      await settle(()=>Boolean(cardWith('查进度')?.[1].lines.some(line=>line.includes('待验收'))));
+    }
+    await click(who,'停止工单');
+    await click(who,'停止工单');
+    await settle(()=>Boolean(cardWith('查进度')?.[1].lines.some(line=>line.includes('已停止'))));
+    expect(await db.query('SELECT state FROM tasks WHERE id=$1',[task.id])).toEqual([{state:'cancelled'}]);
+    expect(cardWith('停止工单')).toBeUndefined();
+    expect(await db.query("SELECT 1 FROM task_activity_events WHERE task_id=$1 AND kind='task_cancelled'",[task.id])).toHaveLength(1);
   },40_000);
 
   it('单聊发起人在验收表单点验收并接收会生成交付回执', async () => {

@@ -9,7 +9,7 @@ const pageSize = 5;
 const states: Record<string, string> = {
   received: '已收件', planning: '正在规划', planned: '已规划', assembly_preparing: '正在准备',
   running: '执行中', awaiting_user_input: '等待补充', awaiting_review: '待验收',
-  accepted: '已验收', planning_failed: '规划失败', failed: '执行失败', stopping: '正在停止', cancelled: '已取消',
+  accepted: '已验收', planning_failed: '规划失败', failed: '执行失败', stopping: '正在停止', cancelled: '已停止',
 };
 export const terminal = (s: string) => ['accepted', 'planning_failed', 'failed', 'cancelled'].includes(s);
 export const stateLabel = (s: string) => states[s] || '处理中';
@@ -195,6 +195,19 @@ export class Workflow {
     if (row.owner_id && row.owner_id !== event.openId) return this.note(actor, event.eventId, '此操作仅限发起人', ['请由原发起人在原会话操作。']);
     const a = row.action;
     if (a.kind === 'progress') return this.onProgress(actor, a.taskId, event.eventId);
+    if (a.kind === 'stop') {
+      try {
+        await this.api.stop(actor, a.taskId, a.revision, event.occurredAt);
+      } catch (error) {
+        if (!(error instanceof ChannelApiError && error.status === 409)) throw error;
+        const latest = await this.api.status(actor, a.taskId, true);
+        const message = latest.state === 'stopping' ? '正在等待执行节点退出，可在工单主卡上重试停止。' : '请查看最新工单卡。';
+        await this.note(actor, event.eventId, '工单状态已更新', [...this.progressLines(latest),message],
+          { target: { taskId: a.taskId }, gate: { kind: 'manual' } });
+      }
+      await this.db.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE task_id=$1 AND scope=$2', [a.taskId, roomKey(actor)]);
+      return;
+    }
     if (a.kind === 'review') {
       const decision = { ...a, operationKey: commandKey(actor, 'review', event.actionRef), message: event.input?.trim() || undefined };
       if (a.decision === 'revise' && !decision.message) return this.note(actor, event.eventId, '请填写修改意见', ['填写验收卡上的修改意见后，点击“要求修改”。']);
@@ -469,9 +482,16 @@ export class Workflow {
     const generation = current.generation + (same ? 0 : 1);
     const anchor = taskAnchor(status.taskId);
     const task = { taskId: status.taskId };
-    const check = await this.button(actor, anchor, '查进度', { kind: 'progress', ...task });
-    await this.db.enqueue(anchor + '/' + generation, { actor, anchor, target: task, card: {
-      title: '栖知工单', lines: this.progressLines(status), buttons: [check],
+    const buttons = [await this.button(actor, anchor, '查进度', { kind: 'progress', ...task })];
+    const canStop = ['received','assembly_preparing','planning','planned','running','awaiting_user_input','awaiting_review','stopping'].includes(status.state);
+    if (canStop) {
+      const label = status.state === 'stopping' ? '重试停止' : '停止工单';
+      const stop = await this.button(actor, anchor, label, { kind: 'stop', ...task, revision: status.revision }, current.owner.openId, 'danger');
+      buttons.push({ ...stop, confirm: { title: '确认停止工单？', text: `工单 ${status.taskId} 将结束执行，已归档的资料会保留。` } });
+    }
+    // Refresh existing active cards once on rollout, even if their task state has not changed.
+    await this.db.enqueue(anchor + '/' + generation + (canStop ? '/stop' : ''), { actor, anchor, target: task, card: {
+      title: '栖知工单', lines: this.progressLines(status), buttons,
     }, gate: { kind: 'status', state: status.state, revision: status.revision } });
     for (const i of status.interactions) {
       const anchor = interactionAnchor(status.taskId, i.id);

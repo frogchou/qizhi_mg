@@ -77,6 +77,12 @@ class Fixture {
       if (forDelivery) status.deliveries = status.deliveries.filter(d => !this.receipts.has(d.id));
       return status;
     },
+    stop: async (actor, id, revision) => {
+      const status = await this.api.status(actor, id, true);
+      if (status.revision !== revision || status.state === 'accepted') throw new ChannelApiError(409);
+      this.statuses.get(id)!.state = 'cancelled';
+      return {state:'cancelled'};
+    },
     material: async (actor, command) => {
       this.parts.push({ actor, command });
       const status = this.statuses.get(command.taskId)!;

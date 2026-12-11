@@ -174,26 +174,31 @@ export class TaskService {
     return decision;
   }
 
-  public stopTask(taskId: string): Promise<{ state: 'cancelled' }> {
+  public async stopTask(taskId: string, authorize?: (manager: EntityManager) => Promise<void>): Promise<{ state: 'cancelled' }> {
+    const previous = await this.dataSource.transaction(async manager => {
+      const [task] = await manager.query<{state:string}[]>('SELECT state FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      if (!task) throw new NotFoundException('Task not found.');
+      // Authorize every caller while the decision is locked, including a retry of an existing stop.
+      await authorize?.(manager);
+      if (task.state === 'cancelled' || task.state === 'stopping') return task.state;
+      if (!['received','assembly_preparing','planning','planned','running','awaiting_user_input','awaiting_review'].includes(task.state)) {
+        throw new ConflictException({ code: 'task_already_finished', message: '任务已经结束。' });
+      }
+      await manager.query("UPDATE tasks SET state='stopping', updated_at=now() WHERE id=$1",[taskId]);
+      return task.state;
+    });
+    if (previous === 'cancelled') return this.stops.get(taskId) ?? { state: 'cancelled' };
+    if (previous !== 'stopping') {
+      await this.activities.append({ taskId, kind: 'stop_requested', state: 'stopping', message: '已请求停止工单。', source: 'control_plane' });
+    }
     const pending = this.stops.get(taskId);
     if (pending) return pending;
-    const operation = this.stop(taskId).finally(() => this.stops.delete(taskId));
+    const operation = this.finishStop(taskId).finally(() => this.stops.delete(taskId));
     this.stops.set(taskId, operation);
     return operation;
   }
 
-  private async stop(taskId: string): Promise<{ state: 'cancelled' }> {
-    const [, changed] = await this.dataSource.query(`
-      UPDATE tasks SET state='stopping', updated_at=now() WHERE id=$1
-      AND state IN ('received','assembly_preparing','planning','planned','running','awaiting_user_input','awaiting_review')
-    `, [taskId]);
-    if (!changed) {
-      const task = await this.getTask(taskId);
-      if (task.state === 'cancelled') return { state: 'cancelled' };
-      if (task.state !== 'stopping') throw new ConflictException({ code: 'task_already_finished', message: '任务已经结束。' });
-    } else {
-      await this.activities.append({ taskId, kind: 'stop_requested', state: 'stopping', message: '管理员已请求停止任务。', source: 'control_plane' });
-    }
+  private async finishStop(taskId: string): Promise<{ state: 'cancelled' }> {
     this.scheduler.abortAcceptance(taskId);
     const draining=this.orchestration.abort(taskId);
     try {
@@ -203,15 +208,18 @@ export class TaskService {
       await this.activities.append({ taskId, kind: 'stop_failed', state: 'stopping', message, source: 'control_plane' });
       throw new ConflictException({ code: 'task_stop_pending', message });
     }
-    await this.dataSource.transaction(async (manager) => {
-      await manager.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+    const finished = await this.dataSource.transaction(async (manager) => {
+      const [task] = await manager.query("SELECT id FROM tasks WHERE id=$1 AND state='stopping' FOR UPDATE",[taskId]);
+      if (!task) return false;
       await manager.query("UPDATE task_nodes SET state='cancelled', updated_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state IN ('pending','leasing','running','awaiting_user_input','awaiting_capability','interrupted')", [taskId]);
       await manager.query("UPDATE task_capability_calls SET state='cancelled',settled_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state='waiting'",[taskId]);
       await manager.query("UPDATE task_interactions SET state='cancelled' WHERE task_id=$1 AND state IN ('pending','answered')", [taskId]);
       await manager.query("UPDATE assembly_operations SET state='cancelled',message='用户已停止试跑',updated_at=now() WHERE kind='trial' AND snapshot->>'taskId'=$1 AND state IN ('queued','running')",[taskId]);
       await manager.query("UPDATE tasks SET state='cancelled', updated_at=now() WHERE id=$1 AND state='stopping'", [taskId]);
+      return true;
     });
-    const message = '管理员已停止任务。';
+    if (!finished) return { state: 'cancelled' };
+    const message = '工单已停止。';
     await this.sessions.append(taskId, { kind: 'task_cancelled', message });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'cancelled', message });
     await this.activities.append({ taskId, kind: 'task_cancelled', state: 'cancelled', message, source: 'control_plane' });
