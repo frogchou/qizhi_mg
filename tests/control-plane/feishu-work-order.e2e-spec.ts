@@ -41,7 +41,8 @@ const channel=(operation:string,payload:object)=>json('/v1/intake/feishu/'+opera
 async function launched(index:number,taskId:string,nodeKey:string,agentId:string) {
   await vi.waitFor(()=>expect(nodes.startInstance.mock.calls.length).toBeGreaterThan(index),{timeout:5000});
   const [job]=nodes.startInstance.mock.calls[index];
-  expect(job).toMatchObject({agentId,isolatedTaskId:taskId,workspacePath:join(root,'workspaces','.feishu-orders',taskId,'nodes',nodeKey)});
+  expect(job).toMatchObject({agentId,workspacePath:join(root,'workspaces','.feishu-orders',taskId,'nodes',nodeKey)});
+  expect(job).not.toHaveProperty('isolatedTaskId');
   const envelope=JSON.parse(await readFile(job.envelopePath,'utf8')) as TaskEnvelope;
   expect(envelope).toMatchObject({instanceId:job.instanceId,taskId,nodeWorkspacePath:job.workspacePath});
   return {job,envelope};

@@ -38,13 +38,12 @@ export class PlanningService {
     if(task.assemblyTrial && task.revisionNumber>0)
       return compileTrialRevision(this.dataSource,this.workspaces,task.id,task.revisionNumber,signal,task.transaction?transactionBrief(task.transaction):undefined);
     const pinned=task.capabilityVersions??{};
-    const ready=(versions?:string[])=>this.catalog.listReady(versions,task.sourceSystem==='feishu');
     const available=async()=>{
       const versionIds=Object.values(pinned);
-      if (!versionIds.length) return planningCatalog(await ready(), task.authorizedCapabilities);
-      const frozen=(await ready(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
+      if (!versionIds.length) return planningCatalog(await this.catalog.listReady(), task.authorizedCapabilities);
+      const frozen=(await this.catalog.listReady(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
       if (task.authorizedCapabilities) return planningCatalog(frozen,task.authorizedCapabilities);
-      const others=(await ready()).filter(c=>!Object.hasOwn(pinned,c.capability));
+      const others=(await this.catalog.listReady()).filter(c=>!Object.hasOwn(pinned,c.capability));
       return planningCatalog([...frozen,...others]);
     };
     let capabilities = await available();

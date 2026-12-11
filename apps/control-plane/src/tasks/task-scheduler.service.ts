@@ -24,7 +24,7 @@ import { isAssemblyTrialSql, workOrderKindSql, type WorkOrderContext } from './w
 import { transactionWorkPath } from '../../../../packages/agent-protocol/src/transaction-work-files.js';
 
 export type NodeManagerLauncher = {
-  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; isolatedTaskId?:string }): Promise<{ instanceId: string; unitName: string }>;
+  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
   stopInstance(instanceId: string): Promise<void>;
 };
 
@@ -338,23 +338,22 @@ export class TaskSchedulerService {
         taskId:task.id,nodeId:node.id,capability:node.capability,agentId:node.agentId,agentVersion:node.agentVersion,pinnedVersion,
       })) throw new Error('节点版本与本任务批准的版本不一致。');
       const scopes=await assemblyScopes(this.dataSource,node.id);
-      const privateOrder=task.sourceSystem==='feishu';
-      if(privateOrder && scopes.some(s=>s.current)) throw new Error('此封存能力需要访问 Docker，当前飞书工单的隔离节点无法运行。');
+      const feishu=task.sourceSystem==='feishu';
       const trial=scopes.find(s=>s.trial&&s.current);
       if(node.agentId===trialAgent&&!trial) throw new Error('此节点没有登记的试跑快照。');
       const [storedVersion]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
       const version=trial?{status:'ready',features:['verified_files','capability_calls']}:storedVersion;
-      if(privateOrder && !version) throw new Error('飞书工单绑定的智能体未就绪。');
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey,scopes.some(s=>s.current));
-      const kind=privateOrder?'standalone':task.workOrderKind??(trial?'assembly_trial':'standalone');
+      // Group memory is granted through its frozen snapshot, never the entire transaction file tree.
+      const kind=feishu?'standalone':task.workOrderKind??(trial?'assembly_trial':'standalone');
       const workOrderContext:WorkOrderContext={kind,guidePath:'input/work-order-context.json',workNotes:true};
       if(kind==='transaction' && task.transactionId){
         workOrderContext.transactionId=task.transactionId;
         if(plan.plan.transaction && plan.plan.transaction.id!==task.transactionId)throw new Error('事务计划与工单归属不符。');
         workOrderContext.transactionName=plan.plan.transaction?.name;
       }
-      if ((kind==='transaction' || (privateOrder && task.transactionId)) && plan.plan.transaction) {
+      if ((kind==='transaction' || (feishu && task.transactionId)) && plan.plan.transaction) {
         const brief = JSON.stringify(plan.plan.transaction, null, 2);
         const path = await atomicWrite(node.workspacePath,'input','transaction-memory.json',brief);
         workOrderContext.memoryPath=path;
@@ -385,7 +384,7 @@ export class TaskSchedulerService {
       const guideContext = kind==='transaction' && task.isAssemblyTrial ? {...workOrderContext,isAssemblyTrial:true} : workOrderContext;
       const capabilityResume = supportsCalls ? await capabilityResumeForNode(this.dataSource,this.workspaces,task.id,node.id,node.workspacePath) : undefined;
       const allowedDelegation=task.grants.filter(name=>scopes.every(s=>s.config.capabilities.includes(name)));
-      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null,privateOrder) : undefined;
+      const delegation = supportsCalls ? await delegationForNode(this.dataSource,task.id,allowedDelegation,task.pins,task.authorized===null) : undefined;
       const envelope: TaskEnvelope = {
         protocolVersion: 'v1', taskId: task.id, taskNodeId: node.id, instanceId, attemptNumber, leaseToken,
         workspacePath: node.workspacePath, taskRoot: task.workspacePath, nodeWorkspacePath: node.workspacePath,
@@ -400,9 +399,9 @@ export class TaskSchedulerService {
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const primary=usesRagflow&&this.config.knowledge?(await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id):undefined;
       const datasetScope=primary?primary.filter(id=>(task.datasetIds===null||task.datasetIds.includes(id))&&scopes.every(s=>s.config.datasetIds.includes(id))):scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
-      if((primary||scopes.length||privateOrder)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
+      if((primary||scopes.length||feishu)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
       const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
-        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()),privateOrder?leaseToken:undefined);
+        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()),feishu?leaseToken:undefined);
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state, transaction_work_files)
         VALUES ($1,$2,$3,$4,$5,$6,'leased',$7)`, [attemptId,node.id,instanceId,attemptNumber,leaseToken,deadlineAt,!!workOrderContext.workFiles]);
@@ -421,7 +420,7 @@ export class TaskSchedulerService {
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
       }
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_requested', state: 'leasing', message: `中台已请求启动智能体：${node.capability}。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(privateOrder?{isolatedTaskId:task.id}:{}), ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
+      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
       const starting = (async () => {
         const [live] = await this.dataSource.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' AND lease_expires_at>now()",[attemptId]);
         if (live) return this.nodeManager.startInstance(launchRequest);

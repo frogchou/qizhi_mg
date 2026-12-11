@@ -11,6 +11,8 @@ import { signTrialReceipt } from '../../apps/control-plane/src/assembly-platform
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source.js';
 import { RegistryService } from '../../apps/control-plane/src/registry/registry.service.js';
 import { CapabilityCatalogService } from '../../apps/control-plane/src/planning/capability-catalog.service.js';
+import { CodexPlannerService, type PlannerOutput } from '../../apps/control-plane/src/planning/codex-planner.service.js';
+import type { NodeManagerLauncher } from '../../apps/control-plane/src/tasks/task-scheduler.service.js';
 import { AssemblyResourcesService } from '../../apps/control-plane/src/assembly/resources.service.js';
 import { compile, seal } from '../../packages/assembled-agent/src/package.js';
 import type { GeneratedAgency } from '../../packages/assembled-agent/src/types.js';
@@ -23,6 +25,7 @@ const headers={authorization:'Bearer '+token};
 const route='/v1/assembly-platform/releases';
 let app:NestFastifyApplication;
 let root:string;
+const startInstance=vi.fn<NodeManagerLauncher['startInstance']>(async job=>({instanceId:job.instanceId,unitName:'fixture-'+job.instanceId}));
 
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'assembly-promotion-'));
@@ -31,10 +34,11 @@ beforeAll(async()=>{
   vi.stubEnv('MG_ASSEMBLY_PLATFORM_PROMOTION_KEY','test-environment-promotion-secret-1234');
   vi.stubEnv('MG_ASSEMBLY_IMAGE','sha256:'+'a'.repeat(64));
   await database.initialize(); await database.dropDatabase(); await database.runMigrations();
+  const nodeManager={startInstance,async requestSelfCheck(){},async syncReadyVersion(){},async revokeVersion(){}};
   app=await NestFactory.create<NestFastifyApplication>(AppModule.register({dataSource:database,
     adminTokenHash:createHash('sha256').update('operator').digest('hex'),
     taskRuntime:{agentPackageRoot:join(root,'installed'),workspaceRoot:join(root,'tasks'),ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]},
-    nodeManager:{async requestSelfCheck(){},async syncReadyVersion(){},async revokeVersion(){}}}),new FastifyAdapter(),{logger:false});
+    nodeManager}),new FastifyAdapter(),{logger:false});
   await app.init();
 });
 afterAll(async()=>{
@@ -42,9 +46,9 @@ afterAll(async()=>{
   if(root)await rm(root,{recursive:true,force:true});
 });
 
-async function publication(version:string,description='回传本次请求',agentId='portable-summary-test') {
+async function publication(version:string,description='回传本次请求',agentId='portable-summary-test',capability='example.summary') {
   const config=normalizeDraft({agentId,version,displayName:'摘要测试',description,
-    capability:'example.summary',workflow:'返回摘要',criteria:['返回文本'],useRuntimeNative:false});
+    capability,workflow:'返回摘要',criteria:['返回文本'],useRuntimeNative:false});
   const pkgRoot=join(root,randomUUID());
   const generated:GeneratedAgency={source:'export function run(job){return {kind:"finish",output:{answer:job.input.brief}}}',
     inputFields:[],resultFields:[{name:'answer',type:'string',description:'摘要'}],cases:[]};
@@ -90,7 +94,6 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   expect((await read()).json().status).toBe('ready');
   const ready=app.get(CapabilityCatalogService), versions=[id+'@'+first.version];
   expect(await ready.listReady(versions)).toEqual(expect.arrayContaining([expect.objectContaining({agentId:id})]));
-  expect(await ready.listReady(versions,true)).toEqual([]);
   expect((await submit(first)).json()).toMatchObject({status:'ready',reused:true});
   const publishedCode=join(root,'installed','mg-assembled-external-'+first.packageDigest,'dist','business.mjs');
   const originalBytes=await readFile(publishedCode);
@@ -103,6 +106,48 @@ it('promotes only the tested bytes once, exposes approval state and fences retir
   expect(retired.statusCode).toBe(409);
   expect(retired.json()).toMatchObject({code:'assembly_version_retired',nextVersion:'1.0.1'});
   expect((await submit(await publication('0.9.9'))).statusCode).toBe(409);
+},30_000);
+
+it('schedules the same approved film package from desktop, Feishu direct chat and group chat',async()=>{
+  const capability='media.keyframe.film', goal='制作一个定格动画视频', appId='cli_parity', tenantKey='test-parity';
+  const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+  const secret=randomUUID();
+  vi.stubEnv('MG_INTAKE_SERVICE_TOKEN_SHA256',sha(secret));
+  vi.stubEnv('MG_FEISHU_APP_ID',appId);vi.stubEnv('MG_FEISHU_TENANT_KEY',tenantKey);
+  const request=async(url:string,body:object,credential:string)=>{
+    const r=await app.inject({method:'POST',url,headers:{authorization:'Bearer '+credential},payload:body});
+    expect(r.statusCode,r.body).toBeLessThan(300);
+    return r.json();
+  };
+  const release=await publication('1.0.0',goal,'film-fixture',capability);
+  await request(route,release,token);
+  await app.get(RegistryService).approve(release.agentId,release.version);
+  const user=await request('/v1/tokens',{name:'渠道一致性',role:'user',enabled:true,expiresAt:null,purpose:'测试',datasetIds:[]},'operator');
+  const pair=await request('/v1/me/feishu/pair',{},user.secret);
+  const dm={appId,tenantKey,chatType:'p2p',chatId:'oc_dm',openId:'ou_owner'};
+  const group={...dm,chatType:'group',chatId:'oc_group'};
+  const ch=(op:string,body:object)=>request('/v1/intake/feishu/'+op,body,secret);
+  await ch('bind',{...dm,codeDigest:sha(pair.code)});
+  await request('/v1/me/feishu/confirm',{id:pair.id},user.secret);
+  await ch('group',{...group,event:'join',occurredAt:new Date().toISOString()});
+  const planner=vi.spyOn(app.get(CodexPlannerService),'plan').mockResolvedValue({
+    intent:goal,summary:goal,assumptions:[],risks:[],deliverables:['video.mp4'],nodeReasons:{film:goal},
+    plan:{version:'v1',nodes:[{id:'film',type:'agent_call',capability,workspace:{mode:'isolated'},input:{brief:goal}},{id:'end',type:'end',dependsOn:['film']}]},
+  } as PlannerOutput);
+  try {
+    for (const chat of [null,dm,group]) {
+      const startCount=startInstance.mock.calls.length,planCount=planner.mock.calls.length;
+      const {taskId}=chat ? await ch('create',{...chat,goal,operationKey:randomUUID(),messageId:randomUUID(),occurredAt:new Date().toISOString()}) :
+        await request('/v1/tasks',{goal,sourceSystem:'qizhi_desktop',acceptanceMode:'human_review'},user.secret);
+      await vi.waitFor(()=>expect(planner.mock.calls.length).toBeGreaterThan(planCount));
+      expect(planner.mock.calls[planCount][0].capabilities).toContainEqual(expect.objectContaining({capability,agentId:release.agentId,version:release.version}));
+      await vi.waitFor(()=>expect(startInstance.mock.calls.length).toBe(startCount+1),{timeout:5000});
+      const [job]=startInstance.mock.calls[startCount];
+      expect(job).toMatchObject({agentId:release.agentId,version:release.version});
+      expect(job).not.toHaveProperty('isolatedTaskId');
+      expect(JSON.parse(await readFile(job.envelopePath,'utf8'))).toMatchObject({taskId,input:{brief:goal}});
+    }
+  } finally {planner.mockRestore();}
 },30_000);
 
 it.each([['not_run','2.0.0'],['failed','2.1.0'],['accepted','2.2.0']])('queues manual %s evidence once and withholds execution',async(testState,version)=>{

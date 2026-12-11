@@ -119,7 +119,7 @@ export class TaskService {
           }
           if (transaction.status !== 'active') throw new ConflictException('事务已完成，请先重新打开再提工单。');
         }
-        const {grants,versions} = await authorizeIntake(manager, scope,sourceSystem==='feishu');
+        const {grants,versions} = await authorizeIntake(manager, scope);
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
         const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId:submission?undefined:transactionId,privateWorkspace:!!submission });
         preparingWorkspace = true;

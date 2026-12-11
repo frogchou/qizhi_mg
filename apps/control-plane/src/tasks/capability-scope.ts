@@ -35,8 +35,8 @@ export async function lockAuthorizedPins(manager:EntityManager,versions:Record<s
   }
 }
 
-export async function authorizeIntake(db: Pick<DataSource,'query'>, scope: TaskAuthorization, privateOrder=false) {
-  const ready = await new CapabilityCatalogService(db).listReady(undefined,privateOrder);
+export async function authorizeIntake(db: Pick<DataSource,'query'>, scope: TaskAuthorization) {
+  const ready = await new CapabilityCatalogService(db).listReady();
   const allowed = scope.authorizedCapabilities;
   if (allowed?.some(name => !ready.some(c => c.capability === name))) throw new BadRequestException('授权范围含未就绪的能力，请刷新能力目录。');
   const eligible = ready.filter(c => allowed ? allowed.includes(c.capability) : c.effect==='read');

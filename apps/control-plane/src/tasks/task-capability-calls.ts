@@ -18,7 +18,7 @@ type ReadyVersion = {agent_id:string; version:string; manifest:{inputSchema:unkn
 const budgetExhausted = '本任务的动态调用次数已用完。';
 
 /** Runs under the task row lock. A request binds a reviewed version exactly once. */
-type Grants = {source_system?:string;delegated_capabilities:string[];authorized_capabilities:string[]|null;capability_versions:Record<string,string>};
+type Grants = {delegated_capabilities:string[];authorized_capabilities:string[]|null;capability_versions:Record<string,string>};
 async function resolveRequest(manager: EntityManager, ctx: Context, scope: Grants, request: Request['request'], count: number) {
   if (count >= maxTaskCalls) return {denial:budgetExhausted};
   if (!scope.delegated_capabilities.includes(request.capability)) return {denial:'该能力超出本任务授权范围。'};
@@ -32,9 +32,8 @@ async function resolveRequest(manager: EntityManager, ctx: Context, scope: Grant
   if (ancestors.length >= maxCallDepth || ancestors.some(n => n.capability === request.capability)) return {denial:'已达到嵌套深度或出现循环调用。'};
   const [version] = await manager.query<ReadyVersion[]>(`SELECT agent_id,version,manifest FROM agent_versions v
     WHERE status='ready' AND manifest->'capabilities' @> $1::jsonb AND ($2::text IS NULL OR id=$2)
-      AND (NOT $3::boolean OR NOT EXISTS(SELECT 1 FROM assembly_releases r WHERE r.agent_id=v.agent_id AND r.version=v.version))
     ORDER BY agent_id,approved_at DESC NULLS LAST,created_at DESC,id LIMIT 1 FOR SHARE`,
-    [JSON.stringify([{name:request.capability,...(scope.authorized_capabilities===null?{effect:'read'}:{})}]),scope.capability_versions[request.capability]??null,scope.source_system==='feishu']);
+    [JSON.stringify([{name:request.capability,...(scope.authorized_capabilities===null?{effect:'read'}:{})}]),scope.capability_versions[request.capability]??null]);
   if (!version) return {denial:'请求的能力当前没有就绪版本。'};
   if(scopes.some(s=>s.trial)&&version.manifest.capabilities.find(c=>c.name===request.capability)?.effect==='external_write')
     return {denial:'试跑不能执行真实对外写入，请选用模拟能力。'};
@@ -76,7 +75,7 @@ async function readOutgoing(ctx:Context, files:BoundFile[]) {
 export async function recordCapabilityCall(db:DataSource, workspaces:TaskWorkspaceService, ctx:Context, result:Request, checkpoint:InteractionCheckpoint) {
   return db.transaction(async manager => {
     const [task] = await manager.query<Array<Grants&{state:string;revision_number:number}>>(
-      'SELECT state,source_system,delegated_capabilities,authorized_capabilities,capability_versions,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[ctx.taskId]);
+      'SELECT state,delegated_capabilities,authorized_capabilities,capability_versions,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[ctx.taskId]);
     if (!task || !['running','planned','awaiting_user_input'].includes(task.state) || task.revision_number !== ctx.revisionNumber)
       throw new ConflictException('工单已停止或已转入新版本。');
     const [caller] = await manager.query(`SELECT v.id FROM task_nodes n JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
@@ -154,10 +153,10 @@ export async function settleCapabilityCalls(db:DataSource,planId:string) {
   });
 }
 
-export async function delegationForNode(db:DataSource, taskId:string, grants:string[],pins:Record<string,string>,defaultReadOnly:boolean,privateOrder=false): Promise<NonNullable<TaskEnvelope['delegation']>> {
+export async function delegationForNode(db:DataSource, taskId:string, grants:string[],pins:Record<string,string>,defaultReadOnly:boolean): Promise<NonNullable<TaskEnvelope['delegation']>> {
   if (!grants.length) return {capabilities:[],catalog:[],remainingCalls:0};
   const pinned=Object.keys(pins).length>0;
-  const [ready,[{count}]] = await Promise.all([new CapabilityCatalogService(db).listReady(pinned?Object.values(pins):undefined,privateOrder),
+  const [ready,[{count}]] = await Promise.all([new CapabilityCatalogService(db).listReady(pinned?Object.values(pins):undefined),
     db.query<Array<{count:number}>>('SELECT count(c.child_node_id)::int AS count FROM task_capability_calls c JOIN task_plans p ON p.id=c.plan_id WHERE p.task_id=$1',[taskId])]);
   const catalog = ready.filter(c => grants.includes(c.capability) && (!pinned || pins[c.capability]===c.agentId+'@'+c.version) && (!defaultReadOnly || c.effect==='read'))
     .map(({capability,description,inputSchema})=>({capability,description,inputSchema}));

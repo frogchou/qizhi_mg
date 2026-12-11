@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { imageBudgetEnvironmentKeys } from '../../../../packages/codex-runtime/src/image-limits.js';
 
 import type { InstanceLaunchSpec, NativeProbeSupervisor, ProcessSupervisor, SelfCheckSupervisor, StartedInstance } from './supervisor.js';
-import { feishuWorkspaceView, legacyWorkspaceMask } from './feishu-workspace.js';
+import { workspaceMounts } from './workspace-mounts.js';
 
 export interface CommandRunner { run(command: string, args: string[], captureOutput?: boolean): Promise<string | void>; }
 
@@ -29,40 +29,29 @@ export function configuredWorkerUid(user: string | undefined, lookup = (name: st
 export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor, NativeProbeSupervisor {
   public constructor(private readonly runner: CommandRunner = { run: runCommand }, private readonly workerUid = process.getuid?.().toString()) {}
 
-  private loginUnit(options: string[], command: string[], captureOutput = false, namespace?: {uid:string;gid:string;executable:string}): Promise<string | void> {
+  private loginUnit(options: string[], command: string[], captureOutput = false): Promise<string | void> {
     if (!command.length) throw new Error('Agent command must not be empty.');
     const budgets = imageBudgetEnvironmentKeys.flatMap(key => process.env[key] ? [key + '=' + process.env[key]] : []);
-    const args = [join(__dirname, 'worker-login.cjs'), ...(namespace?['--feishu-isolated',namespace.executable]:[]),
+    const args = [join(__dirname, 'worker-login.cjs'),
       ...(budgets.length ? ['/usr/bin/env', ...budgets] : []), ...command];
     return this.runner.run('systemd-run', [
       '--service-type=exec',
-      ...(namespace ? ['--uid=0'] : this.workerUid ? ['--uid=' + this.workerUid] : []),
-      ...(namespace ? [] : ['--property=EnvironmentFile=-/etc/environment']), ...options,
+      ...(this.workerUid ? ['--uid=' + this.workerUid] : []),
+      '--property=EnvironmentFile=-/etc/environment', ...options,
       // systemd service command lines use a doubled dollar sign for a literal dollar.
-      '--', ...(namespace?['/usr/bin/unshare','--mount','--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',
-        '/usr/bin/setpriv','--reuid='+namespace.uid,'--regid='+namespace.gid,'--clear-groups','--bounding-set=-all',
-        '--inh-caps=-all','--ambient-caps=-all','--no-new-privs','--']:[]), process.execPath, ...args.map(arg => arg.split('$').join('$$')),
+      '--', process.execPath, ...args.map(arg => arg.split('$').join('$$')),
     ], captureOutput);
   }
 
   public async start(spec: InstanceLaunchSpec): Promise<StartedInstance> {
     const unitName = unitFor(spec.instanceId);
-    let namespace: {uid:string;gid:string;executable:string}|undefined;
-    let mounts: string[];
-    if (spec.isolatedTaskId!==undefined) {
-      if (!this.workerUid || !/^[1-9]\d*$/.test(this.workerUid)) throw new Error('飞书节点须配置非 root 的工单执行账号。');
-      const gid = execFileSync('/usr/bin/id',['-g','--',this.workerUid],{encoding:'utf8'}).trim();
-      if (!/^\d+$/.test(gid)) throw new Error('飞书工单执行账号没有有效的系统组。');
-      const view = await feishuWorkspaceView(spec,{uid:this.workerUid,gid});
-      namespace = {uid:this.workerUid,gid,executable:view.executable};
-      mounts = view.options;
-    } else mounts = process.platform==='linux' ? [legacyWorkspaceMask(spec)] : [];
+    const mounts = process.platform==='linux' ? await workspaceMounts(spec.workingDirectory,this.workerUid) : [];
     await this.loginUnit([
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
       `--property=EnvironmentFile=${spec.environmentFile}`,
       ...mounts,
-    ], spec.command,false,namespace);
+    ], spec.command);
     return { instanceId: spec.instanceId, unitName };
   }
 
@@ -73,7 +62,7 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
   public async selfCheck(spec: { agentId: string; version: string; packagePath: string; command: string[] }): Promise<void> {
     const suffix = `${spec.agentId}-${spec.version}`.replace(/[^A-Za-z0-9-]/g, '-');
     const unit = `mg-self-check-${suffix}`;
-    await this.loginUnit(['--wait', '--collect', ...(process.platform==='linux'?[legacyWorkspaceMask()]:[]), `--unit=${unit}`, `--working-directory=${spec.packagePath}`], spec.command);
+    await this.loginUnit(['--wait', '--collect', ...(process.platform==='linux'?await workspaceMounts():[]), `--unit=${unit}`, `--working-directory=${spec.packagePath}`], spec.command);
   }
 
   public async probeNative(kind: 'runtime' | 'image'): Promise<{ available:boolean; reason?:string }> {

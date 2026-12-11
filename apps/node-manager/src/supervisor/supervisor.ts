@@ -2,8 +2,6 @@ export type InstanceLaunchSpec = {
   instanceId: string;
   workingDirectory: string;
   environmentFile: string;
-  packagePath?: string;
-  isolatedTaskId?: string;
   command: string[];
 };
 

@@ -43,10 +43,13 @@ async function bind() {
   ok(await me(secret,'confirm',{id:paired.id}));
   return {secret,token,openId,actor,p2p};
 }
+async function eventAfterBinding() {
+  // PostgreSQL records binding time in microseconds. Feishu sends whole milliseconds.
+  const [clock]=await db.query<{stamp:Date}[]>("SELECT date_trunc('milliseconds',clock_timestamp()) + interval '1 millisecond' AS stamp");
+  return clock.stamp.toISOString();
+}
 async function create(actor:Payload,extra:Payload={}) {
-  // The fixture sends after binding. Round the DB clock up to a whole wire millisecond.
-  const [clock]=await db.query<{afterBinding:Date}[]>(`SELECT date_trunc('milliseconds',clock_timestamp()) + interval '1 millisecond' AS "afterBinding"`);
-  return ok(await channel('create',{...actor,goal:'分析资料',occurredAt:clock.afterBinding.toISOString(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
+  return ok(await channel('create',{...actor,goal:'分析资料',occurredAt:await eventAfterBinding(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
 }
 async function waiting(id:string, text:string) {
   await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2::jsonb WHERE id=$1",[id,{mode:'direct_answer',summary:text}]);
@@ -106,7 +109,7 @@ describe('Feishu service and console boundaries',()=>{
   it('checks the original binding, chat and revision on every stop, including replays',async()=>{
     const owner=await bind(), peer=await bind();
     const {taskId}=await create(owner.actor);
-    const stop={...owner.actor,taskId,revision:0,occurredAt:new Date().toISOString()};
+    const stop={...owner.actor,taskId,revision:0,occurredAt:await eventAfterBinding()};
     expect((await channel('stop',{...stop,openId:peer.openId})).statusCode).toBe(403);
     expect((await channel('stop',{...stop,chatId:'another-chat'})).statusCode).toBe(404);
     expect((await channel('stop',{...stop,occurredAt:'2001-01-01T00:00:00Z'})).statusCode).toBe(403);
@@ -122,7 +125,7 @@ describe('Feishu service and console boundaries',()=>{
   it('deduplicates confirmed drafts, freezes a group snapshot and keeps individual ownership',async()=>{
     const a=await bind(), b=await bind();
     const candidate={messageId:'confirmed-source',openId:'peer',text:'周五交付',version:'1'};
-    const body={...a.actor,occurredAt:new Date().toISOString(),messageId:'request-1',goal:'本周计划',operationKey:'same-key',candidates:[candidate],ownerTokenId:b.token.id};
+    const body={...a.actor,occurredAt:await eventAfterBinding(),messageId:'request-1',goal:'本周计划',operationKey:'same-key',candidates:[candidate],ownerTokenId:b.token.id};
     const created=await Promise.all([channel('create',body),channel('create',body)]);
     const [first,second]=created.map(ok);
     expect(first).toEqual(second);
@@ -147,7 +150,7 @@ describe('Feishu service and console boundaries',()=>{
     const personal=await create(a.p2p);
     expect((await db.query('SELECT transaction_id FROM tasks WHERE id=$1',[personal.taskId]))[0].transaction_id).toBeNull();
     expect((await channel('status',{...a.actor,taskId:personal.taskId})).statusCode).toBe(404);
-    expect((await channel('create',{...a.actor,occurredAt:new Date().toISOString(),openId:'unbound',messageId:'no',goal:'需求',operationKey:'unbound'})).statusCode).toBe(403);
+    expect((await channel('create',{...a.actor,occurredAt:await eventAfterBinding(),openId:'unbound',messageId:'no',goal:'需求',operationKey:'unbound'})).statusCode).toBe(403);
   });
 
   it('accepts a real scoped upload, allows peer material and requires owner consent on a mixed form',async()=>{
@@ -284,7 +287,7 @@ describe('Feishu service and console boundaries',()=>{
     ok(await me(a.secret,'unbind',{}));
     const newer=await user(), pair=ok(await me(newer.secret,'pair',{}));
     ok(await channel('bind',{...a.p2p,code:pair.code})); ok(await me(newer.secret,'confirm',{id:pair.id}));
-    expect((await channel('create',{...a.p2p,goal:'旧草稿',messageId:'old-draft',operationKey:'old-draft',occurredAt:new Date().toISOString(),bindingId:generation})).statusCode).toBe(403);
+    expect((await channel('create',{...a.p2p,goal:'旧草稿',messageId:'old-draft',operationKey:'old-draft',occurredAt:await eventAfterBinding(),bindingId:generation})).statusCode).toBe(403);
     expect((await channel('status',{...a.p2p,taskId})).statusCode).toBe(403);
     await db.query("UPDATE console_tokens SET expires_at=now()-interval '1 second' WHERE id=$1",[newer.token.id]);
     expect(ok(await channel('identity',a.p2p))).toEqual({bound:false});
@@ -293,14 +296,14 @@ describe('Feishu service and console boundaries',()=>{
   it.each(['candidate','material'] as const)('keeps cloud document bodies on the source task and shares the other parts of a mixed %s',async route=>{
     const owner=await bind(), nextOwner=await bind(), room='mixed-'+route;
     const actor={...owner.actor,chatId:room}, peer={...actor,openId:'unbound-'+route};
-    ok(await channel('group',{...actor,event:'seen',occurredAt:new Date().toISOString()}));
+    ok(await channel('group',{...actor,event:'seen',occurredAt:await eventAfterBinding()}));
     const target=randomUUID(), sourceMessage='source-'+route, operationKey='supply-'+route;
     const text='请采用以下资料。\n普通链接 https://public.example.org/table\n两个文档 https://acme.feishu.cn/docx/alpha 和 https://acme.feishu.cn/docx/beta。\n请保留图片与附件。';
     const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lv5nWQAAAABJRU5ErkJggg==','base64');
     const expected=[['alpha.txt','private document A','text/plain'],['image.png',png,'image/png'],
       ['beta.txt','private document B','text/plain'],['public.csv','quantity,price\n4,5','text/csv']] as const;
     let taskId:string;
-    const occurredAt=new Date().toISOString();
+    const occurredAt=await eventAfterBinding();
     if (route==='material') {
       taskId=(await create(actor)).taskId;
       const q=feishuMixedTemplate;
@@ -344,7 +347,7 @@ describe('Feishu service and console boundaries',()=>{
 
   it('replays older linkOnly commands with their original hash and upgrades a later selection without rewriting frozen history',async()=>{
     const owner=await bind(), actor={...owner.actor,chatId:'legacy-doc'};
-    const occurredAt=new Date().toISOString(), goal='阅读本群资料', messageId='legacy-create', operationKey='legacy-source';
+    const occurredAt=await eventAfterBinding(), goal='阅读本群资料', messageId='legacy-create', operationKey='legacy-source';
     const link='https://acme.feishu.cn/docx/report', text='原始说明 '+link+' — https://public.example/extra';
     ok(await channel('group',{...actor,event:'seen',occurredAt}));
     const {uploadId}=ok(await upload(actor,messageId,'old-doc','should stay on original order'));
