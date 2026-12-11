@@ -1,4 +1,5 @@
 import { Value } from '@sinclair/typebox/value';
+import type { EntityManager } from 'typeorm';
 import { AgentDeliverySchema } from '../../../../packages/agent-protocol/src/delivery.js';
 
 /** The user-facing result projection. Full result bodies are never replaced by execution acknowledgements. */
@@ -13,6 +14,25 @@ export type TaskDelivery = {
   previousArtifactIds?: string[];
 };
 type Row = Record<string, unknown>;
+
+/** Read the current user-facing deliverables for a locked channel order. */
+export async function readChannelDelivery(db: Pick<EntityManager,'query'>, taskId: string) {
+  const [task] = await db.query('SELECT state,revision_number,current_plan_version,planner_summary FROM tasks WHERE id=$1',[taskId]);
+  const plans = await db.query('SELECT id,version FROM task_plans WHERE task_id=$1 ORDER BY version',[taskId]);
+  const nodes = await db.query(`SELECT n.id,n.plan_id,n.state,n.node_key,n.capability,n.output,n.depends_on FROM task_nodes n
+    JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND NOT EXISTS
+    (SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) ORDER BY n.created_at,n.id`,[taskId]);
+  const artifacts = await db.query<Array<Row & {id:string;file_name:string;size_bytes:string}>>(`SELECT id,task_node_id,original_path,file_name,sha256,revision,size_bytes
+    FROM task_artifacts WHERE task_id=$1 ORDER BY created_at,id`,[taskId]);
+  const revisions = await db.query('SELECT revision_number,plan_version FROM task_revisions WHERE task_id=$1',[taskId]);
+  const acceptanceRounds = await db.query('SELECT revision_number,round,assessment FROM task_acceptance_rounds WHERE task_id=$1',[taskId]);
+  const delivery = buildTaskDelivery({task,plans,nodes,artifacts,revisions,acceptanceRounds});
+  const byId = new Map(artifacts.map(f=>[f.id,f]));
+  return {answers:delivery.answers, files:delivery.artifactIds.map(id=>{
+    const f=byId.get(id)!;
+    return {id,filename:f.file_name,size:Number(f.size_bytes)};
+  })};
+}
 const object = (v: unknown): Row => v && typeof v === 'object' && !Array.isArray(v) ? v as Row : {};
 const rows = (v: unknown): Row[] => Array.isArray(v) ? v.map(object) : [];
 const text = (v: unknown) => typeof v === 'string' ? v.trim() : '';

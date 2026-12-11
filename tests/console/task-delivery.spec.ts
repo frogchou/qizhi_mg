@@ -35,6 +35,17 @@ function render(value: Record<string, unknown>): string {
 }
 
 describe('console task delivery', () => {
+  it('identifies an order placed through email', () => {
+    expect(render({ ...detail, task: { ...detail.task, source_system: 'email' } })).toContain('邮件工单');
+  });
+
+  it('lets the owning user attach files when replying to an email order question in the console', () => {
+    const question = { id: 'clarify', title: '请补充材料', prompt: '提供附件', state: 'pending', source: 'agent', responseSchema: {} };
+    const value = { ...detail, task: { ...detail.task, state: 'awaiting_user_input', source_system: 'email' }, interactions: [question] };
+    expect(render(value)).toContain('type="file"');
+    expect(render({ ...value, task: { ...value.task, source_system: 'console' } })).not.toContain('type="file"');
+  });
+
   it('renders the complete authoritative answer as readable Markdown before files and quality', () => {
     const markup = render({ ...mixedDetail, delivery: {
       revisionNumber: 1,

@@ -75,7 +75,7 @@ export class CodexPlannerService {
     if (input.task.sourceSystem==='feishu') transactionPrompt+='\n'+feishuMaterialPlannerHint;
     const result = await this.codex.run({
       workspacePath,
-      ...(input.task.sourceSystem==='feishu'?{resources:{packageRoot:workspacePath}}:{}),
+      ...(['feishu','email'].includes(input.task.sourceSystem??'')?{resources:{packageRoot:workspacePath}}:{}),
       outputSchemaPath: plannerOutputSchemaPath,
       ...(this.timeoutMs === undefined ? {} : { timeoutMs: this.timeoutMs }),
       ...(input.onStatus === undefined ? {} : { onStatus: input.onStatus }),

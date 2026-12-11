@@ -223,7 +223,7 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical,task.sourceSystem==='feishu');
+    },executionProofs,trial?.reviewImages,trial?.physical,task.sourceSystem==='feishu' || task.sourceSystem==='email');
     const state=assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
     const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
     signal.throwIfAborted();
@@ -284,7 +284,7 @@ export class TaskSchedulerService {
       if (!claim.claimed) return;
       if (!task || !['awaiting_user_input','planned','running'].includes(task.state)) throw new Error('Task is no longer resumable.');
       const answer = claim.interaction;
-      if (task.source_system==='feishu') {
+      if (task.source_system==='feishu' || task.source_system==='email') {
         // Restore the exact answer and all accepted source files after a crash, including partial material supplied by peers.
         const [message] = await db.query("SELECT attachments FROM task_interaction_messages WHERE interaction_id=$1 AND role='user'",[interactionId]);
         await this.workspaces.writeInteractionAnswer(taskId,interactionId,{response:answer.answer,message:answer.answerMessage??null,

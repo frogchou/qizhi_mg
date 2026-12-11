@@ -15,10 +15,11 @@ export async function taskDatasetScope(db: Pick<DataSource, 'query'>, taskId: st
     FROM tasks t LEFT JOIN console_tokens u ON u.id=t.owner_token_id
     WHERE t.id=$1`, [taskId]);
   if (!row) throw new ForbiddenException('工单授权不可用。');
-  if (row.role !== 'user' && row.source !== 'feishu') return {ownerScoped:false,ids:row.ids};
+  const channel = row.source === 'feishu' || row.source === 'email';
+  if (row.role !== 'user' && !channel) return {ownerScoped:false,ids:row.ids};
   if (!row.personal) throw new ForbiddenException('工单发起人的个人授权已失效。');
   const personal = new Set(row.personal);
   // Old desktop orders stored their default as NULL. Legacy channel orders without a scope stay closed.
-  const selected = row.ids ?? (row.source === 'feishu' ? [] : row.personal);
+  const selected = row.ids ?? (channel ? [] : row.personal);
   return {ownerScoped:true, ids:selected.filter(id=>personal.has(id))};
 }

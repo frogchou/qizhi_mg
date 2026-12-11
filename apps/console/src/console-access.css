@@ -93,6 +93,17 @@
 .pair-code code { font-weight: 650; letter-spacing: .04em; }
 .pair-actions, .confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 10px; }
 .step-body .identity-fields { padding: 14px 0 4px; gap: 12px; }
+.email-binding-body { display: grid; gap: 20px; padding: 20px clamp(14px, 3vw, 23px); font-size: 14px; }
+.email-binding-body form { display: grid; gap: 8px; }
+.email-binding-body label { font-weight: 650; }
+.email-binding-body p, .email-binding-body small { margin: 0; color: var(--account-muted); overflow-wrap: anywhere; }
+.email-binding-body .account-link { justify-self: start; }
+.email-bound, .email-input-row { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.email-bound strong { overflow-wrap: anywhere; }
+.email-input-row input { width: min(100%, 28em); max-width: 100%; min-width: 0; border: 1px solid #bbc7d3; border-radius: 6px; padding: 8px 10px; font: inherit; }
+.email-input-row input:focus-visible { outline: 2px solid var(--account-accent); outline-offset: 2px; }
+.email-confirm { border-top: 1px solid var(--account-border); padding-top: 18px; }
+.email-confirm input { max-width: 10em; letter-spacing: .16em; }
 @media (min-width: 781px) and (max-width: 1080px) {
   .console-shell.account-view { grid-template-columns: clamp(215px, 25vw, 270px) minmax(0, 1fr); }
 }

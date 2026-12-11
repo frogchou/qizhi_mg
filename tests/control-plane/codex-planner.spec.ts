@@ -168,6 +168,16 @@ describe('CodexPlannerService', () => {
     expect(planned.plan.nodes[0]).toMatchObject({ capability, taskInputBindings: [{ inputId: 'file-1' }] });
   });
 
+  it('confines the email order planner to its private planning directory', async () => {
+    const runner: CodexRunner = {run:vi.fn().mockResolvedValue({lastMessage:JSON.stringify(output)})};
+    const workspacePath = join('orders','private');
+    await new CodexPlannerService(runner).plan({
+      task:{id:'private',sourceSystem:'email',goal:'整理来件',acceptanceMode:'human_review'},
+      capabilities,workspacePath,
+    });
+    expect(vi.mocked(runner.run).mock.calls[0][0].resources?.packageRoot).toBe(join(workspacePath,'plans'));
+  });
+
   it('rejects malformed planner output rather than treating free text as a plan', async () => {
     const runner: CodexRunner = { run: vi.fn().mockResolvedValue({ lastMessage: '我建议先查资料。' }) };
     const planner = new CodexPlannerService(runner);

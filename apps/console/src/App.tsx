@@ -5,6 +5,7 @@ import './task-inputs.css';
 import './task-delivery.css';
 import { TokenManagement, type AccessToken } from './TokenManagement';
 import { FeishuBinding } from './FeishuBinding';
+import { EmailBinding } from './EmailBinding';
 import { KnowledgeAccess } from './KnowledgeAccess';
 import { DeliveryBody } from './DeliveryBody';
 import { AgentAssembly } from './AgentAssembly';
@@ -13,9 +14,9 @@ import { CapabilityHistory, TaskScope, DatasetScope, type CapabilityCall, type C
 import type { TaskDelivery } from './lib/delivery-presenter';
 import { createTaskEventStream, type TaskStreamStatus } from './lib/task-event-stream';
 import { presentTask, stateName, stateTone, type TaskPresentation } from './lib/task-presenter';
-import { buildApiHeaders, type WorkflowStage } from './lib/workflow';
+import { buildApiHeaders, taskReviewRequest, type WorkflowStage } from './lib/workflow';
 
-type Task = { id: string; goal: string; state: string; acceptanceMode?: string; createdAt: string; updatedAt: string };
+type Task = { id: string; goal: string; state: string; sourceSystem?: string; acceptanceMode?: string; createdAt: string; updatedAt: string };
 type Agent = { agentId: string; displayName: string; version: string; status: string };
 type RespondToInteraction = (interactionId: string, response: Record<string, unknown>, message?: string, files?: File[]) => Promise<void> | void;
 type ReviewRound = {
@@ -67,7 +68,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   const admin = identity?.role === 'admin';
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [page,setPage] = useState<'tasks'|'assembly'|'tokens'|'knowledge'|'feishu'>('tasks');
+  const [page,setPage] = useState<'tasks'|'assembly'|'tokens'|'knowledge'|'feishu'|'email'>('tasks');
   const [options,setOptions] = useState<CapabilityOption[]>([]);
   const [scope,setScope] = useState<string[]|undefined>();
   const [datasetScope,setDatasetScope] = useState<string[]|undefined>();
@@ -259,15 +260,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     if (!detail) return;
     if (decision === 'rework' && !window.confirm('将保留当前交付版本，并携带质检意见重新生成。确认继续？')) return;
     try {
-      const channel = detail.task.source_system === 'feishu';
-      const reviewId = channel ? detail.currentReviewId ?? null : detail.acceptanceRounds?.at(-1)?.id;
-      const revisionNumber = detail.task.revision_number;
-      const releaseToGroup = detail.intakeChatType === 'group' && decision === 'accept';
-      await api(`/v1/tasks/${detail.task.id}/review`, {
-        method: 'POST',
-        ...(channel ? {headers:{'Idempotency-Key':`console-${detail.task.id}-${revisionNumber}-${reviewId ?? 'direct'}-${decision}`}} : {}),
-        body: JSON.stringify({decision, reviewId, ...(channel ? {revisionNumber,releaseToGroup} : {})}),
-      });
+      await api(`/v1/tasks/${detail.task.id}/review`, taskReviewRequest(detail, decision));
       setNotice(decision === 'supplement' ? '已提交补查请求。' : decision === 'rework' ? '已发起返工。' : '已确认当前交付。');
       await refresh(detail.task.id);
     }
@@ -332,10 +325,13 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     return () => window.clearTimeout(timer);
   },[identity,api]);
 
-  return <main className={page === 'knowledge' || page === 'feishu' ? 'console-shell account-view' : 'console-shell'}>
+  return <main className={page === 'knowledge' || page === 'feishu' || page === 'email' ? 'console-shell account-view' : 'console-shell'}>
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
-      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <button className={page === 'feishu' ? 'active' : ''} onClick={() => setPage('feishu')}>绑定飞书</button>}{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
+      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <>
+        <button className={page === 'feishu' ? 'active' : ''} onClick={() => setPage('feishu')}>绑定飞书</button>
+        <button className={page === 'email' ? 'active' : ''} onClick={() => setPage('email')}>绑定邮箱</button>
+      </>}{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
       <div className="top-actions"><span className="online"><i />{identity?.name ?? '连接中'}</span><button className="text-button" onClick={() => logout(token)}>退出</button></div>
     </header>
 
@@ -345,13 +341,13 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
       <div className="task-filter"><span>{admin ? '全部任务' : '我的工单'}</span><span>最近更新</span></div>
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className="task-list">{tasks.map((task) => <button key={task.id} className={`task-card ${selectedId === task.id ? 'selected' : ''}`} onClick={() => {setPage('tasks');void loadDetail(task.id);}}>
-        <strong>{task.goal}</strong><small><Status state={task.state} />{stateName(task.state)} · {formatTime(task.updatedAt)}</small>
+        <strong>{task.goal}</strong><small><Status state={task.state} />{stateName(task.state)} · {task.sourceSystem === 'email' && '邮件工单 · '}{formatTime(task.updatedAt)}</small>
       </button>)}{!tasks.length && <p className="empty-copy">尚无任务。提交第一条需求信号后将在此显示。</p>}</div>
       {admin && <section className="agent-review"><div className="list-label">待审批智能体</div>{pendingAgents.map((agent) => <div className="agent-card" key={`${agent.agentId}-${agent.version}`}><div><strong>{agent.displayName}</strong><small>{agent.agentId} · {agent.version}</small></div><button className="outline-button" onClick={() => void approveAgent(agent)}>批准</button></div>)}{!pendingAgents.length && <p className="empty-copy">没有待审批的智能体版本。</p>}</section>}
     </aside>
 
     <section className="execution-main">
-      {page==='feishu' && identity?.role === 'user' ? <FeishuBinding api={api}/> : page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
+      {page==='email' && identity?.role === 'user' ? <EmailBinding api={api}/> : page==='feishu' && identity?.role === 'user' ? <FeishuBinding api={api}/> : page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
       <form className="new-task-form" onSubmit={submit}>
         <label htmlFor="goal">输入需求信号</label>
         <textarea id="goal" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="例如：基于知识库中的 438c 项目资料，生成一份项目介绍 PPT" />
@@ -383,7 +379,7 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
   const canRework = canApprove && presentation.quality?.passed === false;
   return <section className="execution-panel">
     <header className="execution-header">
-      <div><div className="eyebrow">任务执行</div><h2>{presentation.title}</h2><p>任务编号：{detail.task.id.slice(0, 8)} · 创建于 {formatDate(detail.task.createdAt ?? (detail.task as Record<string, unknown>).created_at)}</p></div>
+      <div><div className="eyebrow">{detail.task.source_system === 'email' ? '邮件工单' : '任务执行'}</div><h2>{presentation.title}</h2><p>任务编号：{detail.task.id.slice(0, 8)} · 创建于 {formatDate(detail.task.createdAt ?? (detail.task as Record<string, unknown>).created_at)}</p></div>
       <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{presentation.stateLabel}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{detail.intakeChatType === 'group' ? '验收并交付到本群' : (review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
     </header>
 
@@ -414,7 +410,7 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
     </section>}
 
     <CapabilityHistory calls={(detail.capabilityCalls??[]).filter(call=>!detail.plans?.length || detail.plans.some(plan=>plan.id===call.planId && Number(plan.version)===Number(detail.task.current_plan_version??plan.version)))}/>
-    {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} allowFiles={Boolean(detail.intakeChatType)} onRespond={onRespondInteraction} />)}
+    {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} allowFiles={Boolean(detail.intakeChatType) || detail.task.source_system === 'email'} onRespond={onRespondInteraction} />)}
 
     <section className="flow-section"><div className="section-title"><span>⌘</span><h3>编排执行流程</h3><span className="task-runtime">{presentation.nodes.filter((node) => node.runtime === 'Codex 运行时').length ? '包含 Codex 运行时节点' : '原生运行时'}</span></div><div className="phase-flow">{presentation.stages.map((stage, index) => <PhaseStage key={stage.key} stage={stage} terminal={index === presentation.stages.length - 1} currentTime={currentTime} />)}</div></section>
 

@@ -33,6 +33,8 @@ export async function sources(db: EntityManager, query: FactoryQuery, paging: Pa
     SELECT connected,group_messages AS "groupMessages",checked_at AS "checkedAt",details,
       checked_at>clock_timestamp()-interval '2 minutes' AS fresh FROM feishu_gateway_health
     WHERE app_id=$1 AND tenant_key=$2`,[process.env.MG_FEISHU_APP_ID??'',process.env.MG_FEISHU_TENANT_KEY??'']);
+  const [email] = await db.query<Array<{connected:boolean;checkedAt:Date;fresh:boolean}>>(`SELECT connected,checked_at AS "checkedAt",
+    checked_at>now()-interval '2 minutes' AS fresh FROM email_gateway_health WHERE account=$1`,[(process.env.MG_EMAIL_ACCOUNT || 'qizhiagent@163.com').trim().toLowerCase()]);
   const counts = await db.query<Array<{ id: string; taskCount: string; lastReceivedAt: Date }>>(`
     SELECT coalesce(source_system,'unknown') AS id,count(*) AS "taskCount",max(created_at) AS "lastReceivedAt" FROM tasks GROUP BY source_system`);
   const registered = new Set(sourceRegistry.map(r => r.id));
@@ -43,7 +45,8 @@ export async function sources(db: EntityManager, query: FactoryQuery, paging: Pa
     const gateway = row.id==='feishu' && health ? {
       status:!health.connected || !health.fresh ? 'disconnected' : health.groupMessages==='available' ? 'available' : 'limited',
       connected:health.connected && health.fresh, groupMessages:health.groupMessages, checkedAt:health.checkedAt, details:health.details,
-    } : {};
+    } : row.id==='email' && email ? {status:email.connected && email.fresh?'available':'disconnected',
+      connected:email.connected && email.fresh,checkedAt:email.checkedAt} : {};
     return { ...row,...gateway,taskCount: Number(matching?.taskCount ?? 0), lastReceivedAt: matching?.lastReceivedAt ?? null };
   });
   return { items: all.slice(paging.offset, paging.offset + paging.limit), total: all.length, ...paging, observedAt: new Date().toISOString() };
@@ -104,7 +107,7 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
     LEFT JOIN assembly_candidates candidate ON candidate.id=rel.candidate_id CROSS JOIN LATERAL (
     SELECT count(*)::integer ${lineAttemptsFrom}
-    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND t.source_system IS DISTINCT FROM 'feishu' AND ${currentLineAttempt}
+    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND coalesce(t.source_system,'') NOT IN ('feishu','email') AND ${currentLineAttempt}
   ) working`;
   // Reviewable declaration fields only. Launch commands, schema internals and absolute package paths stay server-side.
   return readPage(db, `v.id,v.agent_id AS "agentId",${displayName} AS "displayName",
@@ -131,7 +134,7 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
 
 export function quality(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
-  c.terms.push('q.id IN (SELECT id FROM tasks WHERE '+(owner?'owner_token_id='+c.bind(owner):"source_system IS DISTINCT FROM 'feishu'")+')');
+  c.terms.push('q.id IN (SELECT id FROM tasks WHERE '+(owner?'owner_token_id='+c.bind(owner):"coalesce(source_system,'') NOT IN ('feishu','email')")+')');
   c.equals('q.id',filter(query,'taskId'));
   const status = filter(query,'status');
   if (status === 'pending_quality') c.terms.push("q.status IN ('pending_review','checking')");
@@ -201,9 +204,9 @@ export function runtimeInventory(db: EntityManager, owner?: string) {
     SELECT manifest->>'runtime' AS runtime,count(*)::integer AS versions FROM agent_versions WHERE status='ready' GROUP BY 1
   ), jobs AS (
     SELECT v.manifest->>'runtime' AS runtime,count(*)::integer AS jobs,count(*) FILTER (WHERE ${activeAttempt})::integer AS active
-      ${attemptsFrom} WHERE ${owner ? 't.owner_token_id=$1' : "t.source_system IS DISTINCT FROM 'feishu'"} GROUP BY 1
+      ${attemptsFrom} WHERE ${owner ? 't.owner_token_id=$1' : "coalesce(t.source_system,'') NOT IN ('feishu','email')"} GROUP BY 1
   ), planner AS (
-    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' AND ${owner ? 't.owner_token_id=$1' : "t.source_system IS DISTINCT FROM 'feishu'"} AND EXISTS(
+    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' AND ${owner ? 't.owner_token_id=$1' : "coalesce(t.source_system,'') NOT IN ('feishu','email')"} AND EXISTS(
       SELECT 1 FROM task_activity_events e WHERE e.task_id=t.id AND e.kind='planning_codex_status')
   ), runtimes AS (SELECT 'codex' AS runtime UNION SELECT runtime FROM ready UNION SELECT runtime FROM jobs)
     SELECT coalesce(r.runtime,'unknown') AS id, CASE r.runtime WHEN 'codex' THEN 'Codex' WHEN 'native' THEN 'Native' WHEN 'pi' THEN 'Pi'

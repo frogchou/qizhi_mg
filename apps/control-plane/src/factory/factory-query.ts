@@ -37,7 +37,7 @@ export class Conditions {
 
   visibleTasks(owner?: string): void {
     if (owner) this.equals('t.owner_token_id',owner);
-    else this.terms.push("t.source_system IS DISTINCT FROM 'feishu'");
+    else this.terms.push("coalesce(t.source_system,'') NOT IN ('feishu','email')");
   }
 
   sql(): string { return this.terms.length ? ' WHERE ' + this.terms.join(' AND ') : ''; }

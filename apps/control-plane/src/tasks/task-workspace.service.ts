@@ -81,11 +81,11 @@ export class TaskWorkspaceService {
   public async resolveTaskRoot(taskId: string, db = this.db): Promise<string> {
     const [task] = db ? await db.query<{transaction_id:string|null;source_system:string|null;workspace_path:string}[]>(
       'SELECT transaction_id,source_system,workspace_path FROM tasks WHERE id=$1', [taskId]) : [];
-    if (task?.source_system === 'feishu') {
+    if (task?.source_system === 'feishu' || task?.source_system === 'email') {
       // Group context comes from the frozen snapshot inside the order. Keep previously stored orders readable.
       const root = this.taskRoot(taskId);
       const legacy = join(this.root,'.feishu-orders',taskId);
-      if (task.workspace_path === legacy) return legacy;
+      if (task.source_system === 'feishu' && task.workspace_path === legacy) return legacy;
       if (task.workspace_path !== root) throw new Error('工单工作目录与已登记的位置不符。');
       return root;
     }

@@ -1,4 +1,10 @@
 import {KnowledgeAdminController,KnowledgeController} from './knowledge/controllers.js';
+import { EmailBindingController } from './email/binding-controller.js';
+import { EmailGatewayController, EmailServiceGuard } from './email/gateway-controller.js';
+import { EmailInbox } from './email/inbox.js';
+import { EmailOutbox } from './email/outbox.js';
+import { EmailOrders } from './email/orders.js';
+import { EmailBindings } from './email/bindings.js';
 import { FeishuBindingController, FeishuGatewayController } from './intake/controllers.js';
 import { FeishuServiceGuard } from './intake/scope.js';
 import { FeishuIdentity } from './intake/identity.js';
@@ -67,10 +73,10 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+      controllers: [EmailBindingController, EmailGatewayController, FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
         TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryReadController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
-        FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
+        EmailBindings, EmailServiceGuard, EmailInbox, EmailOutbox, EmailOrders, FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
         AssemblyPlatformAuthGuard,
         PlatformReleases,
         FactoryService,

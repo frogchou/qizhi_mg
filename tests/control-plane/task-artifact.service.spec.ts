@@ -37,6 +37,25 @@ describe('TaskArtifactService', () => {
     });
     expect(other.mediaType).toBe('application/octet-stream');
   });
+  it('returns a byte range across stream chunks only when the entire archive still matches its digest', async () => {
+    const {root,nodeWorkspace,service}=await environment();
+    const bytes=Buffer.alloc(160_000);
+    for(let i=0;i<bytes.length;i++)bytes[i]=i%251;
+    Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);
+    await writeFile(join(nodeWorkspace,'sample.png'),bytes);
+    const [file]=await service.archiveVerifiedArtifacts({taskId:'task-artifact',taskNodeId:'node-artifact',taskAttemptId:'attempt-one',
+      nodeWorkspace,artifacts:[{path:'sample.png',sha256:createHash('sha256').update(bytes).digest('hex')}]});
+    await dataSource.query("UPDATE task_artifacts SET media_type='application/octet-stream' WHERE id=$1",[file.id]);
+    const range={start:65_500,bytes:140};
+    const part=await service.openForDownload('task-artifact',file.id,dataSource,range);
+    expect(part.content.length).toBe(140);
+    expect(part.content).toEqual(bytes.subarray(65_500,65_640));
+    expect(part.mediaType).toBe('image/png');
+    bytes[159_999]^=1;
+    await writeFile(join(root,'task-artifact',file.storagePath),bytes);
+    await expect(service.openForDownload('task-artifact',file.id,dataSource,range)).rejects.toThrow(/integrity/);
+  });
+
   it('keeps each verified artifact revision immutable when a node produces a replacement', async () => {
     const { root, workspace, nodeWorkspace, service } = await environment();
     const report = join(nodeWorkspace, 'report.txt');

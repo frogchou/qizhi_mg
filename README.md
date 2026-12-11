@@ -13,6 +13,7 @@
 | [控制平面](apps/control-plane/README.md) | 接收需求、编译执行图、调度、审批、审计与恢复 |
 | [节点管理服务](apps/node-manager/README.md) | 从已审核版本目录解析启动命令，用独立 systemd 单元启动或停止实例 |
 | [控制台](apps/console/README.md) | 提交任务和附件，通过 SSE 查看实时执行过程，回答提问、处理验收、下载交付物 |
+| [邮件需求接入大厅](docs/runbooks/email-intake.md) | 绑定个人邮箱，通过邮件和附件发起工单、补充资料、接收成果并验收 |
 | [飞书需求接入大厅](docs/runbooks/feishu-intake.md) | 私聊或群内 @ 开单，同事可在群里补资料，发起人查进度并验收 |
 | [智能体群](agents/) | 提供 [RAGFlow 检索](agents/ragflow-knowledge-v1.0.2/README.md)、[互联网研究](agents/web-research-v2/README.md)、[PPT 制作](agents/ppt-maker/README.md)和[质量验收](agents/quality-management/README.md) |
 | [智能体协议](packages/agent-protocol/README.md) | 统一能力声明、输入信封、事件、检查点和结果格式 |

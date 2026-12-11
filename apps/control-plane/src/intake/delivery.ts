@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
-import { buildTaskDelivery } from '../tasks/delivery-content.js';
+import { readChannelDelivery } from '../tasks/delivery-content.js';
 import { TaskArtifactService } from '../tasks/task-artifact.service.js';
 import { publishFeishuMemory, revokeFeishuMemory } from '../transactions/feishu-memory.js';
 import { projectQuestion } from './material-templates.js';
@@ -14,17 +14,8 @@ type Item = FileItem|TextItem;
 type Stored = {id:string;body:string|null;artifact_id:string|null;filename:string|null;receipt_id:string|null};
 
 async function deliverables(db: Sql, taskId: string): Promise<Item[]> {
-  const [task] = await db.query('SELECT state,revision_number,current_plan_version,planner_summary FROM tasks WHERE id=$1',[taskId]);
-  const plans = await db.query('SELECT id,version FROM task_plans WHERE task_id=$1 ORDER BY version',[taskId]);
-  const nodes = await db.query(`SELECT n.id,n.plan_id,n.state,n.node_key,n.capability,n.output,n.depends_on FROM task_nodes n
-    JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND NOT EXISTS
-    (SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) ORDER BY n.created_at,n.id`,[taskId]);
-  const artifacts = await db.query(`SELECT id,task_node_id,original_path,file_name,sha256,revision FROM task_artifacts
-    WHERE task_id=$1 ORDER BY created_at,id`,[taskId]);
-  const revisions = await db.query('SELECT revision_number,plan_version FROM task_revisions WHERE task_id=$1',[taskId]);
-  const acceptanceRounds = await db.query('SELECT revision_number,round,assessment FROM task_acceptance_rounds WHERE task_id=$1',[taskId]);
-  const result = buildTaskDelivery({task,plans,nodes,artifacts,revisions,acceptanceRounds});
-  const files:FileItem[] = result.artifactIds.map(id => ({kind:'file',id,filename:artifacts.find((f:{id:string})=>f.id===id).file_name}));
+  const result = await readChannelDelivery(db,taskId);
+  const files:FileItem[] = result.files.map(({id,filename})=>({kind:'file',id,filename}));
   return [...result.answers.map((answer,i):TextItem=>({kind:'text',id:'text-'+i,text:answer.body})),...files];
 }
 async function released(db: Sql, c: Chat, task: Origin) {

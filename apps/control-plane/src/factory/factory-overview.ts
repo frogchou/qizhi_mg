@@ -6,7 +6,7 @@ import type { FactoryDatasets } from './factory-resources.js';
 
 // Every task-derived relation used by the shared snapshot is restricted before aggregation.
 function ownerRelations(owner?: string) {
-  return `WITH tasks AS (SELECT * FROM tasks WHERE ${owner?'owner_token_id=$1':"source_system IS DISTINCT FROM 'feishu'"}),
+  return `WITH tasks AS (SELECT * FROM tasks WHERE ${owner?'owner_token_id=$1':"coalesce(source_system,'') NOT IN ('feishu','email')"}),
     task_activity_events AS (SELECT * FROM task_activity_events WHERE task_id IN (SELECT id FROM tasks)),
     task_inputs AS (SELECT * FROM task_inputs WHERE task_id IN (SELECT id FROM tasks)),
     task_artifacts AS (SELECT * FROM task_artifacts WHERE task_id IN (SELECT id FROM tasks)),

@@ -1,3 +1,4 @@
+import { emailUploadLimit } from './email/gateway-controller.js';
 import { KnowledgeHub } from './knowledge/hub.js';
 import { resolve as resolveKnowledgePath } from 'node:path';
 import { NestFactory } from '@nestjs/core';
@@ -33,6 +34,7 @@ async function main(): Promise<void> {
       ragflowBaseUrl: env.ragflowBaseUrl, ragflowApiKey: process.env.RAGFLOW_API_KEY ?? '', datasetIds: env.ragflowDatasetIds, workspaceRoot: process.env.MG_WORKSPACE_ROOT || '/home/middleground/data/workspaces', codexPlannerTimeoutMs: env.codexPlannerTimeoutMs, callbackBaseUrl: `http://127.0.0.1:${env.port}`, instanceRuntimeRoot: process.env.MG_INSTANCE_RUNTIME_ROOT || '/home/middleground/data/runtime/instances', agentPackageRoot: env.agentPackageRoot, taskInputMaxFileBytes: env.taskInputMaxFileBytes, taskInputMaxCount: env.taskInputMaxCount, taskInputMaxTotalBytes: env.taskInputMaxTotalBytes } }), new FastifyAdapter());
   app.getHttpAdapter().getInstance().addHook('onRoute',transactionWorkUploadLimit);
   app.getHttpAdapter().getInstance().addHook('onRoute',assemblyUploadLimit);
+  app.getHttpAdapter().getInstance().addHook('onRoute',emailUploadLimit);
   await app.getHttpAdapter().getInstance().register(multipart, { limits: { files: 1, fileSize: env.taskInputMaxFileBytes ?? DEFAULT_MAX_TASK_INPUT_FILE_BYTES, fields: 4, parts: 5, fieldNameSize: 100, fieldSize: 4_096 } });
   const consoleRoot = join(process.cwd(), 'apps', 'console', 'dist');
   if (existsSync(consoleRoot)) {

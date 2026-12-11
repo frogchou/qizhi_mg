@@ -27,14 +27,16 @@ export async function checkReceiptRevision(db: Sql, taskId: string, interactionI
   if (!found) throw new ConflictException('这张回执对应的工单修订已经变化。');
 }
 
-export async function pendingQuestions(db: Sql, task: Origin) {
+type QuestionTask = Pick<Origin,'task_id'|'state'>;
+
+export async function pendingQuestions(db: Sql, task: QuestionTask) {
   if (!activeStates.includes(task.state)) return [];
   const rows = await db.query<PendingRow[]>(questionDetails+` AND q.state='pending' AND q.idempotency_key IS NULL
     AND (q.expires_at IS NULL OR q.expires_at>clock_timestamp()) ORDER BY q.requested_at,q.id FOR SHARE OF q`,[task.task_id]);
   return rows.filter(q => q.accepting);
 }
 
-export async function pendingQuestion(db: Sql, task: Origin, interactionId: string, write=false) {
+export async function pendingQuestion(db: Sql, task: QuestionTask, interactionId: string, write=false) {
   if (!activeStates.includes(task.state)) throw new ConflictException('工单已离开待补料状态。');
   const [q] = await db.query<PendingRow[]>(questionDetails+' AND q.id=$2 FOR '+(write?'UPDATE':'SHARE')+' OF q',[task.task_id,interactionId]);
   if (!q) throw new NotFoundException('未找到此工单的待补项。');

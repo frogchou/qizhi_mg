@@ -9,6 +9,7 @@ data/
 !.env.example
 *.swp
 .secrets/
+.email-gateway/
 *.env
 !*.env.example
 *.key

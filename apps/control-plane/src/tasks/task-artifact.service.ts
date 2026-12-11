@@ -1,5 +1,6 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { constants, copyFile, lstat, mkdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { DataSource, EntityManager } from 'typeorm';
@@ -8,6 +9,7 @@ import { atomicWrite, readCreatedOutput } from '../../../../packages/assembled-a
 import { TaskWorkspaceService } from './task-workspace.service.js';
 
 export type ArtifactInput = { path: string; sha256: string };
+export type ArtifactRange = {start:number;bytes:number};
 export type TaskArtifactRecord = {
   id: string;
   taskId: string;
@@ -117,7 +119,8 @@ export class TaskArtifactService {
     return rows.map(toRecord);
   }
 
-  public async openForDownload(taskId: string, artifactId: string, db:Pick<EntityManager,'query'>=this.dataSource): Promise<TaskArtifactRecord & { content: Buffer }> {
+  public async openForDownload(taskId: string, artifactId: string, db:Pick<EntityManager,'query'>=this.dataSource,
+    range?: ArtifactRange): Promise<TaskArtifactRecord & { content: Buffer }> {
     const rows = await db.query<Array<Record<string, unknown>>>(`SELECT id, task_id, task_node_id, task_attempt_id, revision, original_path, storage_path, file_name, media_type, sha256, size_bytes, created_at FROM task_artifacts WHERE task_id=$1 AND id=$2`, [taskId, artifactId]);
     if (!rows[0]) throw new NotFoundException('Artifact was not found for this task.');
     const record = toRecord(rows[0]);
@@ -126,6 +129,7 @@ export class TaskArtifactService {
     const archiveRoot = resolve(taskRoot, 'artifacts');
     if (!isContained(archiveRoot, source)) throw new BadRequestException('Artifact storage path is invalid.');
     await assertRegularContainedFile(taskRoot, source, 'Artifact storage path');
+    if (range) return verifiedPart(source,record,range);
     const content = await readFile(source);
     const actualHash = createHash('sha256').update(content).digest('hex');
     if (actualHash !== record.sha256) throw new BadRequestException('Archived artifact integrity check failed.');
@@ -137,6 +141,26 @@ export class TaskArtifactService {
     const rows = await db.query<Array<{ revision: string | number }>>(`SELECT COALESCE(MAX(revision), 0) + 1 AS revision FROM task_artifacts WHERE task_node_id=$1`, [taskNodeId]);
     return Number(rows[0]?.revision ?? 1);
   }
+}
+
+/** Hash the complete archive while retaining only the requested bytes and its media signature. */
+async function verifiedPart(source:string,record:TaskArtifactRecord,range:ArtifactRange):Promise<TaskArtifactRecord & {content:Buffer}> {
+  const {start,bytes}=range;
+  if (!Number.isSafeInteger(start) || start<0 || !Number.isSafeInteger(bytes) || bytes<=0 || bytes>record.sizeBytes-start)
+    throw new BadRequestException('所请求的附件分段超出文件范围。');
+  const content=Buffer.alloc(bytes),header=Buffer.alloc(Math.min(12,record.sizeBytes));
+  const hash=createHash('sha256');
+  let position=0;
+  for await (const chunk of createReadStream(source)) {
+    hash.update(chunk);
+    if (position<header.length) chunk.copy(header,position,0,Math.min(chunk.length,header.length-position));
+    const begin=Math.max(position,start),end=Math.min(position+chunk.length,start+bytes);
+    if (begin<end) chunk.copy(content,begin-start,begin-position,end-position);
+    position+=chunk.length;
+  }
+  if (position!==record.sizeBytes || hash.digest('hex')!==record.sha256) throw new BadRequestException('Archived artifact integrity check failed.');
+  const mediaType=record.mediaType==='application/octet-stream'?mediaTypeFor(record.fileName,header):record.mediaType;
+  return {...record,mediaType,content};
 }
 
 function toRecord(row: Record<string, unknown>): TaskArtifactRecord {

@@ -1,0 +1,23 @@
+[Unit]
+Description=Qizhi Email Intake Gateway
+Wants=network-online.target
+After=network-online.target mg-control-plane.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/qizhi-factory/current
+EnvironmentFile=/etc/qizhi-factory/email-gateway.env
+Environment=EMAIL_CURSOR_PATH=/var/lib/qizhi-email-gateway/cursor.json
+StateDirectory=qizhi-email-gateway
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/email-gateway/src/main.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

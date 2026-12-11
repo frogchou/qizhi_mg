@@ -2,12 +2,13 @@ import { BadRequestException, Inject, Injectable, NotFoundException, Unauthorize
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { DataSource } from 'typeorm';
+import { saveTokenEmail } from '../email/bindings.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 
 export const ADMIN_TOKEN_HASH = Symbol('ADMIN_TOKEN_HASH');
 export type ConsoleToken = {
   id: string; role: 'admin' | 'user'; name: string; purpose: string;
-  expiresAt: Date | null; enabled: boolean; datasetIds: string[]; status: 'active' | 'expired' | 'disabled';
+  expiresAt: Date | null; enabled: boolean; datasetIds: string[]; status: 'active' | 'expired' | 'disabled'; email?: string | null;
 };
 const fields = `id, role, name, purpose, expires_at AS "expiresAt", enabled, dataset_ids AS "datasetIds",
   CASE WHEN NOT enabled THEN 'disabled' WHEN expires_at <= now() THEN 'expired' ELSE 'active' END AS status`;
@@ -51,7 +52,7 @@ export class ConsoleTokens {
   }
   async checkTask(token: ConsoleToken, taskId: string, sharedDownload=false) {
     const rows = await this.db.query(`SELECT 1 FROM tasks WHERE id=$1 AND
-      (owner_token_id=$2 OR ($3 AND source_system IS DISTINCT FROM 'feishu'))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
+      (owner_token_id=$2 OR ($3 AND coalesce(source_system,'') NOT IN ('feishu','email')))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
     if (!rows.length) throw new NotFoundException('工单不存在。');
   }
   async checkTransaction(token: ConsoleToken, id: string) {
@@ -60,22 +61,31 @@ export class ConsoleTokens {
     if (!rows.length) throw new NotFoundException('事务不存在。');
   }
   list(): Promise<ConsoleToken[]> {
-    return this.db.query(`SELECT ${fields} FROM console_tokens ORDER BY created_at, id`);
+    return this.db.query(`SELECT ${fields},(SELECT address FROM email_bindings b WHERE b.token_id=t.id) AS email
+      FROM console_tokens t ORDER BY created_at, id`);
   }
   async create(body: Record<string,unknown>) {
     const values = settings(body);
     if (body.role !== 'user' && body.role !== 'admin') throw new BadRequestException('未知令牌角色。');
     const secret = 'mg_' + randomBytes(32).toString('base64url');
-    const [token] = await this.db.query(`INSERT INTO console_tokens (name,purpose,expires_at,enabled,dataset_ids,id,role,secret_hash)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${fields}`, [...values,randomUUID(),body.role,digest(secret)]);
-    return { token, secret };
+    return this.db.transaction(async db => {
+      const [token] = await db.query<ConsoleToken[]>(`INSERT INTO console_tokens (name,purpose,expires_at,enabled,dataset_ids,id,role,secret_hash)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${fields}`, [...values,randomUUID(),body.role,digest(secret)]);
+      token.email = await saveTokenEmail(db, token, body.email);
+      return { token, secret };
+    });
   }
   async update(id: string, body: Record<string,unknown>) {
     const values = settings(body);
     // A CTE gives TypeORM a normal result set for RETURNING.
-    const [token] = await this.db.query(`WITH updated AS (UPDATE console_tokens SET name=$1,purpose=$2,expires_at=$3,
-      enabled=$4,dataset_ids=$5 WHERE id=$6 RETURNING *) SELECT ${fields} FROM updated`, [...values,id]);
-    if (!token) throw new NotFoundException('令牌不存在。');
+    const token = await this.db.transaction(async db => {
+      const [updated] = await db.query<ConsoleToken[]>(`WITH updated AS (UPDATE console_tokens SET name=$1,purpose=$2,expires_at=$3,
+        enabled=$4,dataset_ids=$5 WHERE id=$6 RETURNING *) SELECT ${fields} FROM updated`, [...values,id]);
+      if (!updated) throw new NotFoundException('令牌不存在。');
+      // A full token form may echo its old address while disabling or expiring the credential.
+      updated.email = await saveTokenEmail(db, updated, updated.status === 'active' ? body.email : null);
+      return updated;
+    });
     this.changes.emit(id);
     return token;
   }
