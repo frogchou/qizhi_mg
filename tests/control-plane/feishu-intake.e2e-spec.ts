@@ -51,7 +51,7 @@ async function eventAfterBinding() {
   return clock.stamp.toISOString();
 }
 async function create(actor:Payload,extra:Payload={}) {
-  return ok(await channel('create',{...actor,goal:'分析资料',occurredAt:await eventAfterBinding(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
+  return ok(await channel('create',{...actor,goal:'分析资料',datasetIds:[],occurredAt:await eventAfterBinding(),messageId:randomUUID(),operationKey:randomUUID(),...extra}));
 }
 async function waiting(id:string, text:string) {
   await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2::jsonb WHERE id=$1",[id,{mode:'direct_answer',summary:text}]);
@@ -144,6 +144,26 @@ describe('Feishu service and console boundaries',()=>{
     expect((await channel('bind',{...c,code:expired.code})).statusCode).toBe(409);
   });
 
+  it('uses the same personal datasets and order workspace for desktop, DM and group requests',async()=>{
+    const owner=await bind();
+    const desktop=ok(await api(owner.secret,'POST','/v1/tasks',{goal:'查询知识库',sourceSystem:'qizhi_desktop'}));
+    const dm=await create(owner.p2p,{datasetIds:undefined});
+    const chat=await create(owner.actor,{datasetIds:undefined});
+    const empty=await create(owner.p2p,{datasetIds:[]});
+    const ids=[desktop,dm,chat,empty].map(t=>t.taskId);
+    const rows=await db.query('SELECT id,authorized_dataset_ids,workspace_path FROM tasks WHERE id=ANY($1)',[ids]);
+    for (const row of rows) {
+      expect(row.authorized_dataset_ids).toEqual(row.id===empty.taskId?[]:['kb1']);
+      expect(row.workspace_path).toBe(join(temp,'workspaces',row.id));
+      expect(JSON.parse(await readFile(join(row.workspace_path,'task.json'),'utf8')).id).toBe(row.id);
+    }
+    expect(rows).toHaveLength(4);
+    await waiting(chat.taskId,'个人知识库结果');
+    const groupStatus=ok(await channel('status',{...owner.actor,taskId:chat.taskId,forDelivery:true}));
+    expect(groupStatus).not.toHaveProperty('preview');
+    expect(groupStatus.deliveries).toEqual([]);
+  });
+
   it('checks the original binding, chat and revision on every stop, including replays',async()=>{
     const owner=await bind(), peer=await bind();
     const {taskId}=await create(owner.actor);
@@ -163,7 +183,7 @@ describe('Feishu service and console boundaries',()=>{
   it('deduplicates confirmed drafts, freezes a group snapshot and keeps individual ownership',async()=>{
     const a=await bind(), b=await bind();
     const candidate={messageId:'confirmed-source',openId:'peer',text:'周五交付',version:'1'};
-    const body={...a.actor,occurredAt:await eventAfterBinding(),messageId:'request-1',goal:'本周计划',operationKey:'same-key',candidates:[candidate],ownerTokenId:b.token.id};
+    const body={...a.actor,occurredAt:await eventAfterBinding(),messageId:'request-1',goal:'本周计划',datasetIds:[],operationKey:'same-key',candidates:[candidate],ownerTokenId:b.token.id};
     const created=await Promise.all([channel('create',body),channel('create',body)]);
     const [first,second]=created.map(ok);
     expect(first).toEqual(second);
@@ -607,7 +627,10 @@ describe('Feishu service and console boundaries',()=>{
     const original=ok(await channel('create',dto));
     const originalRequest={messageId,goal,selected:[selected],direct:[],datasets:[],occurredAt};
     const [stored]=await db.query("SELECT request_hash FROM feishu_commands WHERE chat_id=$1 AND operation='create' AND operation_key=$2",[actor.chatId,operationKey]);
-    expect(stored.request_hash).toBe(hash(canonical([actor.chatType,actor.openId,originalRequest])));
+    const legacyHash=hash(canonical([actor.chatType,actor.openId,originalRequest]));
+    expect(stored.request_hash).not.toBe(legacyHash);
+    await db.query("UPDATE feishu_commands SET request_hash=$1 WHERE chat_id=$2 AND operation='create' AND operation_key=$3",
+      [legacyHash,actor.chatId,operationKey]);
     expect(ok(await channel('create',dto))).toEqual(original);
     const upgraded=await create(actor,{candidates:[{...selected,uploadIds:[],documentUploadIds:[],linkOnly:false}]});
     const captured=(id:string)=>db.query(`SELECT m.summary FROM feishu_task_memory s JOIN feishu_group_memory m ON m.id=s.memory_id

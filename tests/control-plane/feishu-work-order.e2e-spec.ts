@@ -41,7 +41,7 @@ const channel=(operation:string,payload:object)=>json('/v1/intake/feishu/'+opera
 async function launched(index:number,taskId:string,nodeKey:string,agentId:string) {
   await vi.waitFor(()=>expect(nodes.startInstance.mock.calls.length).toBeGreaterThan(index),{timeout:5000});
   const [job]=nodes.startInstance.mock.calls[index];
-  expect(job).toMatchObject({agentId,workspacePath:join(root,'workspaces','.feishu-orders',taskId,'nodes',nodeKey)});
+  expect(job).toMatchObject({agentId,workspacePath:join(root,'workspaces',taskId,'nodes',nodeKey)});
   expect(job).not.toHaveProperty('isolatedTaskId');
   const envelope=JSON.parse(await readFile(job.envelopePath,'utf8')) as TaskEnvelope;
   expect(envelope).toMatchObject({instanceId:job.instanceId,taskId,nodeWorkspacePath:job.workspacePath});
@@ -95,7 +95,7 @@ it('runs a bound group order through two reviewed providers, then releases the t
   await json('/v1/me/feishu/confirm',{id:pairing.id},user.secret);
   await channel('group',{...actor,event:'join',occurredAt:new Date().toISOString(),displayName:'华东项目'});
   const {taskId}=await channel('create',{...actor,goal,messageId:'request-1',operationKey:'open-1',
-    occurredAt:new Date().toISOString(),datasetIds:['kb1','kb2']});
+    occurredAt:new Date().toISOString()});
   const first=await launched(0,taskId,'research','ragflow-knowledge');
   const [planning]=planner.mock.calls[0];
   expect(planning.task).toMatchObject({sourceSystem:'feishu',acceptanceMode:'human_review',transaction:{groupSnapshot:true}});

@@ -15,6 +15,7 @@ import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
 import { assemblyScopes, nativeScope, runtimeNativeScope } from '../assembly/scopes.js';
 import { nativeImageEnabled, nativeRuntimeEnabled } from '../assembly/native-skills.js';
+import { taskDatasetScope } from '../knowledge/task-dataset-scope.js';
 import { intersectDatasets, trialAgent } from '../assembly/rules.js';
 import { assemblyEvidence } from '../assembly/trial-evidence.js';
 import { atomicWrite } from '../../../../packages/assembled-agent/src/files.js';
@@ -397,11 +398,12 @@ export class TaskSchedulerService {
       };
       const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope, task.revisionNumber, guideContext);
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
+      const grant=usesRagflow ? await taskDatasetScope(this.dataSource,task.id) : {ids:task.datasetIds,ownerScoped:false};
       const primary=usesRagflow&&this.config.knowledge?(await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id):undefined;
-      const datasetScope=primary?primary.filter(id=>(task.datasetIds===null||task.datasetIds.includes(id))&&scopes.every(s=>s.config.datasetIds.includes(id))):scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),task.datasetIds,scopes.map(s=>s.config.datasetIds)):task.datasetIds;
-      if((primary||scopes.length||feishu)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
+      const datasetScope=primary?primary.filter(id=>(grant.ids===null||grant.ids.includes(id))&&scopes.every(s=>s.config.datasetIds.includes(id))):scopes.length?intersectDatasets((this.config.environment?.RAGFLOW_DATASET_IDS??'').split(','),grant.ids,scopes.map(s=>s.config.datasetIds)):grant.ids;
+      if((primary||scopes.length||grant.ownerScoped)&&usesRagflow&&!datasetScope?.length) throw new Error('工厂、任务及装配版本没有共同授权的知识库。');
       const environmentFile = await this.writeEnvironmentFile(instanceId, envelopePath,usesRagflow,datasetScope,
-        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()),feishu?leaseToken:undefined);
+        nativeScope(scopes,nativeImageEnabled()),runtimeNativeScope(scopes,nativeRuntimeEnabled()),grant.ownerScoped?leaseToken:undefined);
       attemptId = randomUUID();
       await this.dataSource.query(`INSERT INTO task_attempts (id, task_node_id, instance_id, attempt_number, lease_token, lease_expires_at, state, transaction_work_files)
         VALUES ($1,$2,$3,$4,$5,$6,'leased',$7)`, [attemptId,node.id,instanceId,attemptNumber,leaseToken,deadlineAt,!!workOrderContext.workFiles]);

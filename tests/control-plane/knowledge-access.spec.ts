@@ -32,12 +32,12 @@ it('requires a current native lease and intersects ancestors with the authoritat
   await expect(api.invoke('i', body)).rejects.toThrow('stopped');
 });
 
-it('stops a Feishu knowledge response when the owner loses access during retrieval',async()=>{
+it.each(['feishu','qizhi_desktop'])('stops a %s knowledge response when the owner loses access during retrieval',async(source)=>{
   vi.mocked(activeTaskLease).mockResolvedValue({nodeId:'node',taskId:'order'} as any);
   vi.mocked(assemblyScopes).mockResolvedValue([{current:true,config:{datasetIds:['a','b'],useRuntimeNative:true}}] as any);
-  const query = vi.fn().mockResolvedValueOnce([{source:'feishu',ids:['a','b'],personal:['a']}])
-    .mockResolvedValueOnce([{source:'feishu',ids:['a','b'],personal:[]}])
-    .mockResolvedValue([{source:'feishu',ids:['a','b'],personal:null}]);
+  const query = vi.fn().mockResolvedValueOnce([{source,role:'user',ids:['a','b'],personal:['a']}])
+    .mockResolvedValueOnce([{source,role:'user',ids:['a','b'],personal:[]}])
+    .mockResolvedValue([{source,role:'user',ids:['a','b'],personal:null}]);
   const call = vi.fn().mockResolvedValue({privateResult:'withdrawn'});
   const controller = new KnowledgeController({manager:{},query} as any,{knowledge:{call}} as any);
   const body = {leaseToken:'lease',tool:'knowledge_search',args:{datasetId:'a',query:'test'}};

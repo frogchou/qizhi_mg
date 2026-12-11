@@ -73,7 +73,7 @@ it('freezes selected files and versions, excludes withdrawn sources from new ord
   expect(new Set(owners.map((r:{owner_token_id:string})=>r.owner_token_id))).toEqual(new Set([a.id,b.id]));
   expect(owners.every((r:{transaction_id:string})=>r.transaction_id===tx)).toBe(true);
   const privateRoot=await workspaces.resolveTaskRoot(third.taskId);
-  expect(privateRoot).toBe(join(root,'work','.feishu-orders',third.taskId));
+  expect(privateRoot).toBe(join(root,'work',third.taskId));
   const [record]=await db.query('SELECT id FROM feishu_group_memory WHERE transaction_id=$1',[tx]);
   expect(await readFile(join(privateRoot,'shared-snapshot',record.id,'定稿.txt'),'utf8')).toBe('群共享样本');
   await db.query("INSERT INTO task_plans(id,task_id,version,plan,state) VALUES('notes-plan',$1,1,'{}','compiled')",[first.taskId]);

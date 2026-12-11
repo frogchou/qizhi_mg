@@ -80,7 +80,7 @@ export async function lock(db: Sql, key: unknown[]) {
   await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [canonical(key)]);
 }
 export async function binding(db: Sql, c: Chat, occurredAt?: Date) {
-  const [row] = await db.query<{id:string;bindingId:string;datasetIds:string[]}[]>(`SELECT t.id,b.binding_id AS "bindingId",t.dataset_ids AS "datasetIds"
+  const [row] = await db.query<{id:string;bindingId:string}[]>(`SELECT t.id,b.binding_id AS "bindingId"
     FROM feishu_bindings b JOIN console_tokens t ON t.id=b.token_id
     WHERE b.app_id=$1 AND b.tenant_key=$2 AND b.open_id=$3 AND t.enabled AND t.role='user'
     AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) AND ($4::timestamptz IS NULL OR b.bound_at <= $4)
@@ -114,15 +114,17 @@ export async function origin(db: Sql, c: Chat, taskId: string, ownerRequired = f
 export class Command<T> {
   private readonly params: string[];
   private readonly hash: string;
-  constructor(c: Chat, operation: string, key: string, request: unknown) {
+  private readonly legacyHash?: string;
+  constructor(c: Chat, operation: string, key: string, request: unknown, legacyRequest?: unknown) {
     this.params = [...chatKey(c),operation,key];
     this.hash = digest(canonical([c.chatType,c.openId,request]));
+    if (legacyRequest) this.legacyHash = digest(canonical([c.chatType,c.openId,legacyRequest]));
   }
   async prior(db: Sql): Promise<T|undefined> {
     await lock(db,['command',...this.params]);
     const [row] = await db.query<{request_hash:string;result:T}[]>(`SELECT request_hash,result FROM feishu_commands
       WHERE app_id=$1 AND tenant_key=$2 AND chat_id=$3 AND operation=$4 AND operation_key=$5`,this.params);
-    if (row && row.request_hash !== this.hash) throw new ConflictException('同一操作键已用于其他请求。');
+    if (row && row.request_hash !== this.hash && row.request_hash !== this.legacyHash) throw new ConflictException('同一操作键已用于其他请求。');
     return row?.result;
   }
   async save(db: Sql, result: T) {

@@ -6,6 +6,7 @@ import { IntakeGateway } from './gateway.js';
 import type { Actor, BinaryResource, ChannelCard, Conversation, FeishuTransport, GatewayOptions, IncomingEvent, IncomingMessage } from './ports.js';
 import { FeishuResourceError } from './ports.js';
 import { actorOf, digest, draftAnchor, interactionAnchor, roomKey } from './store.js';
+import { datasetScope } from './workflow.js';
 import { requiredTestDatabaseUrl } from '../../../tests/control-plane/test-database.js';
 
 const databaseUrl = requiredTestDatabaseUrl();
@@ -181,6 +182,14 @@ class Fixture {
   }
 }
 
+it('distinguishes the account default, an explicit selection and malformed dataset directives',()=>{
+  expect(datasetScope('查询知识库，介绍湾里庙')).toBeUndefined();
+  expect(datasetScope('介绍湾里庙\n知识库 ID：one, source:two')).toEqual(['one','source:two']);
+  expect(datasetScope('介绍湾里庙\n知识库 ID：无')).toEqual([]);
+  expect(datasetScope('介绍湾里庙\n知识库 ID：')).toBeNull();
+  expect(datasetScope('介绍湾里庙\n知识库 ID：/incorrect')).toBeNull();
+});
+
 describe('Feishu durable intake with a dedicated PostgreSQL database', () => {
   let f: Fixture;
   beforeEach(async () => { f = new Fixture(); await f.start(); });
@@ -205,10 +214,10 @@ describe('Feishu durable intake with a dedicated PostgreSQL database', () => {
     await f.drain();
     expect(f.pairs[0]).toMatch(/^[0-9a-f]{64}$/);
     expect(f.cardNamed('已提交配对')[1].lines.join(' ')).toContain('飞书用户 ID：guest');
-    const newDemand = f.message('guest','整理周报',{chatId:'dm',chatType:'p2p'});
+    const newDemand = f.message('guest','用我的知识库整理周报',{chatId:'dm',chatType:'p2p'});
     await f.send(newDemand); await f.drain();
     expect(f.creates).toHaveLength(1);
-    expect(f.creates[0].command.datasetIds).toEqual([]);
+    expect(f.creates[0].command).not.toHaveProperty('datasetIds');
     expect(f.creates[0].actor.chatType).toBe('p2p');
     f.boundAt.set('guest',now());
     const delayed = f.message('guest','之前尚未绑定的需求',{mentionsBot:true,occurredAt:new Date(Date.now()-60_000).toISOString()});

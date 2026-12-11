@@ -89,6 +89,18 @@ describe('TaskWorkspaceService', () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it('resolves stored Feishu orders after restart without moving historical folders',async()=>{
+    const {root}=await workspace(), id='old-order';
+    const stored={transaction_id:'group',source_system:'feishu',workspace_path:join(root,'.feishu-orders',id)};
+    const db={query:vi.fn().mockResolvedValue([stored])};
+    const restarted=new TaskWorkspaceService({root,db});
+    expect(await restarted.resolveTaskRoot(id)).toBe(stored.workspace_path);
+    stored.workspace_path=join(root,id);
+    expect(await restarted.resolveTaskRoot(id)).toBe(stored.workspace_path);
+    stored.workspace_path=join(root,'unrelated');
+    await expect(restarted.resolveTaskRoot(id)).rejects.toThrow('已登记');
+  });
+
   it('keeps pre-existing task directories when a worker view is subsequently configured', async () => {
     const { service, root } = await workspace();
     vi.stubEnv('MG_WORKSPACE_ENCODE_NODE_KEYS', '');

@@ -16,7 +16,7 @@ export type TaskWorkspace = {
   qualityPath: string;
 };
 
-export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string; transactionId?: string; privateWorkspace?: boolean };
+export type TaskWorkspaceInput = { id: string; goal: string; acceptanceMode: string; transactionId?: string };
 type WorkspaceDatabase = Pick<DataSource, 'query'>;
 
 /** Owns the safe, durable on-disk layout for one control-plane task. */
@@ -34,21 +34,19 @@ export class TaskWorkspaceService {
   }
 
   public async create(task: TaskWorkspaceInput): Promise<TaskWorkspace> {
-    const workspace = this.describe(task.id, task.transactionId,task.privateWorkspace);
+    const workspace = this.describe(task.id, task.transactionId);
     if (task.transactionId) {
       const transaction = await canonicalDirectory(this.transactionRoot(task.transactionId));
       await ensureDirectory(transaction, 'tasks');
-      await mkdir(workspace.root, {mode:0o700});
-    } else if (task.privateWorkspace) {
-      await mkdir(this.root,{recursive:true});
-      await ensureDirectory(await canonicalDirectory(this.root),'.feishu-orders');
-      await mkdir(workspace.root,{mode:0o700});
+    } else {
+      await mkdir(this.root, {recursive:true});
     }
+    await mkdir(workspace.root, {mode:0o700});
     try {
       await this.initializeWorkspace(workspace, task);
       return workspace;
     } catch (error) {
-      if (task.transactionId || task.privateWorkspace) await this.removeTaskWorkspace(task.id, task.transactionId,task.privateWorkspace);
+      await this.removeTaskWorkspace(task.id, task.transactionId);
       throw error;
     }
   }
@@ -74,23 +72,30 @@ export class TaskWorkspaceService {
     await this.writeJson(join(workspace.root, 'state.json'), { taskId: task.id, state: 'received', updatedAt: new Date().toISOString() });
   }
 
-  public taskRoot(taskId: string, transactionId?: string, privateWorkspace=false): string {
+  public taskRoot(taskId: string, transactionId?: string): string {
     if (['transactions','.feishu-orders'].includes(safeSegment(taskId).toLowerCase())) throw new Error('Reserved task identifier.');
-    if (privateWorkspace) return join(this.root,'.feishu-orders',taskId);
     return transactionId ? join(this.transactionRoot(transactionId), 'tasks', taskId) : join(this.root, taskId);
   }
 
   /** Reconstruct the platform-owned path using the persisted relationship, including after restart. */
   public async resolveTaskRoot(taskId: string, db = this.db): Promise<string> {
-    const [task] = db ? await db.query<{transaction_id:string|null;source_system:string|null}[]>(
-      'SELECT transaction_id,source_system FROM tasks WHERE id=$1', [taskId]) : [];
-    return this.taskRoot(taskId, task?.transaction_id ?? undefined,task?.source_system==='feishu');
+    const [task] = db ? await db.query<{transaction_id:string|null;source_system:string|null;workspace_path:string}[]>(
+      'SELECT transaction_id,source_system,workspace_path FROM tasks WHERE id=$1', [taskId]) : [];
+    if (task?.source_system === 'feishu') {
+      // Group context comes from the frozen snapshot inside the order. Keep previously stored orders readable.
+      const root = this.taskRoot(taskId);
+      const legacy = join(this.root,'.feishu-orders',taskId);
+      if (task.workspace_path === legacy) return legacy;
+      if (task.workspace_path !== root) throw new Error('工单工作目录与已登记的位置不符。');
+      return root;
+    }
+    return this.taskRoot(taskId, task?.transaction_id ?? undefined);
   }
 
   /** Removes only the freshly-created workspace for an aborted task creation. */
-  public async removeTaskWorkspace(taskId: string, transactionId?: string, privateWorkspace=false): Promise<void> {
+  public async removeTaskWorkspace(taskId: string, transactionId?: string): Promise<void> {
     if (transactionId) await canonicalDirectory(join(this.transactionRoot(transactionId),'tasks'));
-    await rm(this.taskRoot(taskId, transactionId,privateWorkspace), { recursive: true, force: true });
+    await rm(this.taskRoot(taskId, transactionId), { recursive: true, force: true });
   }
 
   public async createNodeWorkspace(taskId: string, nodeKey: string, revisionNumber=0): Promise<string> {
@@ -196,8 +201,8 @@ export class TaskWorkspaceService {
     return candidate;
   }
 
-  private describe(taskId: string, transactionId?: string, privateWorkspace=false): TaskWorkspace {
-    const root = this.taskRoot(taskId, transactionId,privateWorkspace);
+  private describe(taskId: string, transactionId?: string): TaskWorkspace {
+    const root = this.taskRoot(taskId, transactionId);
     return {
       taskId,
       root,

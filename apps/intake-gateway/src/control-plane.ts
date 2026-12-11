@@ -21,7 +21,7 @@ export interface CreateCommand {
   goal: string;
   uploadIds: string[];
   documentUploadIds?: string[];
-  datasetIds: string[];
+  datasetIds?: string[];
   candidates: CandidateInput[];
 }
 

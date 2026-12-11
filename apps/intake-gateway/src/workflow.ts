@@ -48,8 +48,12 @@ function related(m: IncomingMessage, i: Interaction) {
   });
 }
 export function datasetScope(text: string) {
-  const match = /(?:^|\n)\s*知识库\s*ID(?:s)?\s*[：:]\s*([a-z\d_,，\s-]+)\s*$/i.exec(text);
-  return match ? [...new Set(match[1].split(/[\s,，]+/).filter(Boolean))] : [];
+  const directive = /(?:^|\n)[ \t]*知识库[ \t]*IDs?[ \t]*[：:][ \t]*([\s\S]*)$/i.exec(text);
+  if (!directive) return undefined;
+  const selection = directive[1].trim();
+  if (selection === '无') return [];
+  const ids = [...new Set(selection.split(/[\s,，]+/))];
+  return ids.length <= 128 && ids.every(id => /^[a-z\d_-]+(?::[a-z\d_-]+)?$/i.test(id) && id.length <= 160) ? ids : null;
 }
 type ReceivedAction = Extract<IncomingEvent, { kind: 'action' }>;
 type Button = NonNullable<ChannelCard['buttons']>[number];
@@ -168,8 +172,8 @@ export class Workflow {
     if (!preview(m)) return;
     const identity = await this.api.identity(actor, m.occurredAt);
     if (!identity.bound) return this.note(actor, 'unbound/' + m.messageId, '请先绑定飞书', [unbound]);
-    if (/用(?:我的|个人)知识库/.test(m.text) && !datasetScope(m.text).length) {
-      return this.note(actor, m.eventId, '请指定本单使用的知识库', ['请重新发送完整需求，末行写“知识库 ID：库 ID”，多个库用逗号分隔。']);
+    if (datasetScope(m.text) === null) {
+      return this.note(actor, m.eventId, '请检查知识库 ID', ['在末行填写“知识库 ID：库 ID”，多个 ID 用逗号分隔。删除这行即可使用账号已获授权的知识库。']);
     }
     const recent = m.chatType === 'group' ? await this.db.candidates(m, undefined, m.occurredAt) : [];
     const browse = /从近期群消息选资料/.test(m.text) || recent.some(c => c.suggested);
@@ -386,8 +390,10 @@ export class Workflow {
           text: this.sourceText(source) || source.attachments.map(a => a.filename).join('、'),
           uploadIds: resources.uploads, documentUploadIds: resources.documentUploadIds });
       }
+      const datasets = datasetScope(m.text);
+      if (datasets === null) return this.note(actor, op, '请检查知识库 ID', ['请修正末行的库 ID 后重新发送需求。']);
       command = { operationKey: op, occurredAt: m.occurredAt, bindingId: draft.binding_id || undefined, messageId: m.messageId, goal: this.sourceText(m) || `处理附件：${m.attachments.map(a => a.filename).join('、')}`,
-        uploadIds: original.uploads, documentUploadIds: original.documentUploadIds, datasetIds: datasetScope(m.text), candidates };
+        uploadIds: original.uploads, documentUploadIds: original.documentUploadIds, ...(datasets !== undefined ? {datasetIds:datasets} : {}), candidates };
       if (notices.length) await this.note(actor, 'input-notices/' + op, '资料读取结果', notices,
         { gate: { kind: 'bound', bindingId: draft.binding_id || undefined, occurredAt: m.occurredAt } });
       if (!this.sourceText(m) && !original.uploads.length) return;

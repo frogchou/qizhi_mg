@@ -19,7 +19,7 @@ export class FeishuLeaseKnowledgeController {
       JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
       WHERE n.id=$1 AND (n.agent_id='ragflow-knowledge' OR (v.manifest->'resources'->'connections') ? 'ragflow')`,[lease.nodeId]);
     const task = await taskDatasetScope(this.db, lease.taskId);
-    if (!provider || !task.feishu) throw new ForbiddenException('此节点没有知识库租约。');
+    if (!provider || !task.ownerScoped) throw new ForbiddenException('此节点没有知识库租约。');
     const scopes = await assemblyScopes(this.db,lease.nodeId);
     const primary = this.config.knowledge ? (await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id) : this.config.datasetIds;
     return (task.ids ?? []).filter(id=>primary.includes(id) && scopes.every(scope=>scope.config.datasetIds.includes(id)));

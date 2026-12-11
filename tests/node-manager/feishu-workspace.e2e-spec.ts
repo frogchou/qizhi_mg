@@ -35,27 +35,48 @@ it.skipIf(!systemd)('runs ordinary and stored Feishu jobs with the same OS login
     for (const file of [desktop,notes,siblingNode,defaultStore,extraStore]) await writeFile(file,'fixture');
     await Promise.all([writeFile(snapshot,'approved'),writeFile(neighbor,'other'),writeFile(staged,'upload')]);
     await chown(snapshot,Number(uid),gid);
-    for (const task of [join(workspaces,randomUUID()),order]) {
+    const transaction = join(workspaces,'transactions',randomUUID());
+    const transactionIndex = join(transaction,'memory','transaction.json');
+    await mkdir(dirname(transactionIndex),{recursive:true}); await writeFile(transactionIndex,'transaction');
+    for (const task of [join(workspaces,randomUUID()),order,join(transaction,'tasks',randomUUID())]) {
       const instance=randomUUID(), node=join(task,'revisions','1','nodes','film'), env=join(runtime,instance+'.env');
       await mkdir(node,{recursive:true}); await chown(node,Number(uid),gid); await writeFile(env,'');
-      const script = `const fs=require('fs');const [snapshot,neighbor,staged,lease,desktop,notes,siblingNode,defaultStore,extraStore]=process.argv.slice(1);
+      const taskFile=join(task,'task.json'), stateFile=join(task,'state.json');
+      await writeFile(taskFile,JSON.stringify({id:task})); await writeFile(stateFile,'state');
+      const script = `const fs=require('fs');const [snapshot,neighbor,staged,lease,desktop,notes,siblingNode,defaultStore,extraStore,taskFile,stateFile,txIndex]=process.argv.slice(1);
         const readable=p=>{try{fs.readFileSync(p);return true}catch{return false}};
         const visible=readable(snapshot);
-        const result={home:process.env.HOME,uid:process.getuid(),cwd:process.cwd(),sibling:readable(neighbor)||readable(siblingNode),
+        const result={home:process.env.HOME,uid:process.getuid(),cwd:process.cwd(),task:JSON.parse(fs.readFileSync(taskFile)).id,
+          state:fs.readFileSync(stateFile,'utf8'),transaction:readable(txIndex),sibling:readable(neighbor)||readable(siblingNode),
           desktop:readable(desktop),notes:readable(notes),credentials:readable(defaultStore)||readable(extraStore),
           staging:readable(staged)||readable(lease),shared:visible?fs.readFileSync(snapshot,'utf8'):null};
         if(visible){try{fs.writeFileSync(snapshot,'changed')}catch{}}
         fs.writeFileSync('result.json',JSON.stringify(result));`;
       try {
-        await supervisor.start({instanceId:instance,workingDirectory:node,environmentFile:env,command:[process.execPath,'-e',script,snapshot,neighbor,staged,env,desktop,notes,siblingNode,defaultStore,extraStore]});
+        await supervisor.start({instanceId:instance,workingDirectory:node,environmentFile:env,command:[process.execPath,'-e',script,snapshot,neighbor,staged,env,desktop,notes,siblingNode,defaultStore,extraStore,taskFile,stateFile,transactionIndex]});
         const result=join(node,'result.json');
         for (let i=0;i<100 && !existsSync(result);i++) await delay(100);
-        expect(JSON.parse(await readFile(result,'utf8'))).toEqual({home,uid:Number(uid),cwd:node,sibling:false,desktop:task!==order,notes:task!==order,credentials:false,staging:false,shared:task===order?'approved':null});
+        expect(JSON.parse(await readFile(result,'utf8'))).toEqual({home,uid:Number(uid),cwd:node,task,state:'state',transaction:task.startsWith(transaction+'/'),sibling:false,desktop:false,notes:false,credentials:false,staging:false,shared:task===order?'approved':null});
         expect(await readFile(snapshot,'utf8')).toBe('approved');
       } finally {await supervisor.stop(instance);}
     }
   } finally {await rm(root,{recursive:true,force:true});}
 },30_000);
+
+it.skipIf(process.platform !== 'linux')('mounts the same order metadata, approved materials and writable node for ordinary and legacy paths',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'channel-layout-'));
+  vi.stubEnv('MG_WORKSPACE_ROOT',root);
+  try {
+    for (const base of [root,join(root,'.feishu-orders'),join(root,'transactions',randomUUID(),'tasks')]) {
+      const task=join(base,randomUUID()), node=join(task,'nodes','research');
+      await mkdir(node,{recursive:true});
+      await writeFile(join(task,'task.json'),'{}');
+      const args=await workspaceMounts(node,'1001');
+      expect(args).toContain('--property=BindReadOnlyPaths="'+join(task,'task.json').replace(/\\/g,'\\\\')+'"');
+      expect(args).toContain('--property=BindPaths="'+node.replace(/\\/g,'\\\\')+'"');
+    }
+  } finally {await rm(root,{recursive:true,force:true});}
+});
 
 it('requires a valid per-order node directory and ordinary worker for stored personal orders', async () => {
   const root=await mkdtemp(join(tmpdir(),'shared-path-'));

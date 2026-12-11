@@ -51,7 +51,7 @@ export class KnowledgeController {
     if (task.ids !== null) limits.push(task.ids);
     const result = await this.config.knowledge.call(body.tool, body.args, limits);
     await activeTaskLease(this.db.manager, id, body.leaseToken);
-    if (task.feishu) {
+    if (task.ownerScoped) {
       const current = await taskDatasetScope(this.db, lease.taskId);
       if (task.ids?.some(dataset => !current.ids?.includes(dataset))) throw new ForbiddenException('知识库授权已变更。');
     }

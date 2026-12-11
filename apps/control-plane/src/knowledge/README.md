@@ -22,7 +22,7 @@
 
 - 主连接取自 RAGFLOW_BASE_URL 与 RAGFLOW_API_KEY。两项均可省略，此时也应省略 RAGFLOW_DATASET_IDS。配置旧白名单时默认沿用它，MG_KNOWLEDGE_ALL=1 则发现主连接凭据可见的全部库。旧版专用检索节点继续使用主连接。
 - 主连接的库沿用原 ID，其他连接使用 `系统标识:库ID`。将 `system:系统标识` 作为选择项可覆盖该系统后续新增的库。选择项不计入实际库数量。
-- 原生装配版本 datasetIds 为空表示不进一步缩小范围。工单 authorizedDatasetIds 缺省表示使用系统范围，显式空数组表示无权访问。每级非空版本选择与工单范围逐级取交集。限制作用于中台工具。
+- 原生装配版本 datasetIds 为空表示不进一步缩小范围。个人令牌在飞书和桌面建单时，缺省的 authorizedDatasetIds 取发起人当前获准的库，显式空数组表示本单不用知识库。管理员和系统单沿用工厂默认范围。个人单调用知识工具时还会复核令牌的有效期和现有授权。每级非空版本选择与工单范围逐级取交集。限制作用于中台工具。
 - 管理员 GET /v1/factory/knowledge-systems 获取 providers、tools、version、systems。POST 同一路径，action 为 refresh，或 enable / disable 并指定 id。test / save 提交 id、name、provider、baseUrl 和 apiKey。相同类型且地址不变时可留空密钥沿用。主连接由环境维护。
 - 新增连接写入 MG_KNOWLEDGE_FILE，默认在工作区根目录的上一级。需单个中台写入，目录应仅供服务账号使用。文件按 0600 原子替换，含明文凭据，备份时按密钥文件管理。管理响应不返回密钥。
 

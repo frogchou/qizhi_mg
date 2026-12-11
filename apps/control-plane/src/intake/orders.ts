@@ -37,11 +37,15 @@ export class FeishuOrders {
   async create(c: Chat, body: Body) {
     const key = id(body.operationKey,'operationKey'), messageId = id(body.messageId,'messageId');
     const goal = str(body.goal,'goal',32000).trim(), selected = candidates(body.candidates,c);
-    const directFiles = sourceFiles(body,goal), {uploadIds:direct,documentUploadIds} = directFiles, datasets = ids(body.datasetIds,'datasetIds');
+    const directFiles = sourceFiles(body,goal), {uploadIds:direct,documentUploadIds} = directFiles;
+    const datasets = body.datasetIds === undefined ? undefined : ids(body.datasetIds,'datasetIds');
     const inputIds = [...direct,...selected.flatMap(i=>i.uploadIds)];
     const expectedBinding = body.bindingId === undefined ? undefined : id(body.bindingId,'bindingId');
     const occurredAt = eventDate(body.occurredAt);
-    const command = new Command<Created>(c,'create',key,{messageId,goal,selected,direct,documentUploadIds,datasets,expectedBinding,occurredAt:occurredAt.toISOString()});
+    const request = {messageId,goal,selected,direct,documentUploadIds,datasets:datasets ?? [],expectedBinding,occurredAt:occurredAt.toISOString()};
+    // Older commands hashed omitted and explicitly empty lists identically. Replay their original receipt.
+    const command = datasets?.length ? new Command<Created>(c,'create',key,request)
+      : new Command<Created>(c,'create',key,{...request,datasetMode:datasets ? 'selected' : 'owner'},request);
     let ownerTokenId: string, transactionId: string|undefined;
     const created = await this.tasks.createFeishuTask({
       goal,inputIds,uploadSubject:uploadSubject(c,messageId),
@@ -67,7 +71,7 @@ export class FeishuOrders {
           WHERE w.app_id=$1 AND w.tenant_key=$2 AND w.chat_id=$3`,
           [...chatKey(c),[messageId,...selected.map(i=>i.messageId)],['',...selected.map(i=>i.version)]]);
         if (withdrawn) throw new ConflictException('来源消息已撤回或编辑，请重新确认候选。');
-        return {ownerTokenId,transactionId,scope:{authorizedDatasetIds:datasets.filter(k => user.datasetIds.includes(k))}};
+        return {ownerTokenId,transactionId,scope:{authorizedDatasetIds:datasets}};
       },
       commit: async (db: EntityManager, taskId: string, frozen: TaskInputSummary[]) => {
         await db.query(`INSERT INTO feishu_origins(task_id,app_id,tenant_key,chat_id,chat_type,open_id,owner_token_id,message_id)

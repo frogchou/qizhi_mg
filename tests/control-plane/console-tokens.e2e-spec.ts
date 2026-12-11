@@ -65,7 +65,7 @@ describe('console access tokens',() => {
     const path = '/v1/tasks/'+created.json().taskId;
     const detail = (await request(a.secret,'GET',path)).json();
     expect(detail.task.owner_token_id).toBe(a.token.id);
-    expect(detail.task.authorized_dataset_ids).toBeNull();
+    expect(detail.task.authorized_dataset_ids).toEqual(['one']);
     expect((await request(admin,'GET',path)).statusCode).toBe(200);
     expect((await request(b.secret,'GET','/v1/tasks')).json()).toEqual([]);
     expect((await request(b.secret,'GET',path)).statusCode).toBe(404);

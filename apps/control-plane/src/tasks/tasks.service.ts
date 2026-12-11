@@ -100,10 +100,7 @@ export class TaskService {
           if ('replay' in prepared) return prepared;
           taskOwner = prepared.ownerTokenId;
           transactionId = prepared.transactionId;
-          const [token] = await manager.query(`SELECT dataset_ids FROM console_tokens WHERE id=$1 AND role='user' AND enabled
-            AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE`,[taskOwner]);
-          if (!token) throw new NotFoundException('未找到有效的工单发起人。');
-          scope = {...prepared.scope,authorizedDatasetIds:(prepared.scope?.authorizedDatasetIds??[]).filter(id=>token.dataset_ids.includes(id))};
+          scope = prepared.scope ?? {};
         }
         if (transactionId !== undefined) {
           const [transaction] = await manager.query('SELECT status,owner_token_id FROM factory_transactions WHERE id=$1 AND owner_kind=$2 AND test_candidate_id IS NULL ' +
@@ -119,9 +116,18 @@ export class TaskService {
           }
           if (transaction.status !== 'active') throw new ConflictException('事务已完成，请先重新打开再提工单。');
         }
+        if (taskOwner) {
+          const [owner] = await manager.query(`SELECT role,dataset_ids,enabled AND (expires_at IS NULL OR expires_at>clock_timestamp()) AS active
+            FROM console_tokens WHERE id=$1 FOR SHARE`,[taskOwner]);
+          if (!owner?.active || (submission && owner.role!=='user')) throw new NotFoundException('未找到有效的工单发起人。');
+          if (owner.role==='user') {
+            const allowed = new Set<string>(owner.dataset_ids);
+            scope = {...scope, authorizedDatasetIds:scope.authorizedDatasetIds?.filter(id=>allowed.has(id)) ?? owner.dataset_ids};
+          }
+        }
         const {grants,versions} = await authorizeIntake(manager, scope);
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
-        const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId:submission?undefined:transactionId,privateWorkspace:!!submission });
+        const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId:submission?undefined:transactionId });
         preparingWorkspace = true;
         await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash,owner_token_id)
           VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash,taskOwner??null]);
@@ -141,7 +147,7 @@ export class TaskService {
       }
       frozenInputs = creation.inputs;
     } catch (error) {
-      if (preparingWorkspace) await this.workspaces.removeTaskWorkspace(taskId, submission?undefined:transactionId,!!submission);
+      if (preparingWorkspace) await this.workspaces.removeTaskWorkspace(taskId, submission?undefined:transactionId);
       throw error;
     }
     await this.sessions.append(taskId, { kind: 'requirement_received', message: '已接收需求信号，正在由中台分析可用能力并编排任务。' });
