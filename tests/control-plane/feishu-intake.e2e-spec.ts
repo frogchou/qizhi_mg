@@ -160,7 +160,10 @@ describe('Feishu service and console boundaries',()=>{
     expect(rows).toHaveLength(4);
     await waiting(chat.taskId,'个人知识库结果');
     const groupStatus=ok(await channel('status',{...owner.actor,taskId:chat.taskId,forDelivery:true}));
-    expect(groupStatus).not.toHaveProperty('preview');
+    expect(groupStatus.preview).toBe('个人知识库结果');
+    expect(groupStatus.reviewItems).toEqual([{kind:'text',id:'text-0',text:'个人知识库结果'}]);
+    expect(ok(await channel('status',{...owner.actor,openId:'peer',taskId:chat.taskId})).preview).toBe('个人知识库结果');
+    expect((await channel('status',{...owner.actor,chatId:'other-room',taskId:chat.taskId})).statusCode).toBe(404);
     expect(groupStatus.deliveries).toEqual([]);
   });
 
@@ -314,7 +317,7 @@ describe('Feishu service and console boundaries',()=>{
     expect((await channel('question',privateRequest)).statusCode).toBe(403);
   });
 
-  it('records public group evidence but keeps private replies and their derived previews on the original order',async()=>{
+  it('keeps private evidence on the order and shares only its resulting deliverable with the original group',async()=>{
     const owner=await bind(), {taskId}=await create(owner.actor), {interactionId}=await asking(taskId);
     const target={taskId,interactionId,revision:0}, occurredAt=await eventAfterBinding();
     const {privateRef}=ok(await channel('private-question',{...owner.actor,...target,occurredAt,dmChatId:owner.p2p.chatId}));
@@ -340,7 +343,9 @@ describe('Feishu service and console boundaries',()=>{
     const [{attachments}]=await db.query("SELECT attachments FROM task_interaction_messages WHERE interaction_id=$1 AND role='user'",[interactionId]);
     expect(attachments.map((f:{displayName:string})=>f.displayName)).toContain('private.txt');
     await waiting(taskId,'根据私聊来源得出的机密排期');
-    expect(ok(await channel('status',{...owner.actor,taskId}))).not.toHaveProperty('preview');
+    const review=ok(await channel('status',{...owner.actor,taskId}));
+    expect(review.reviewItems).toEqual([{kind:'text',id:'text-0',text:'根据私聊来源得出的机密排期'}]);
+    expect(review.previewFiles).toBeUndefined();
     expect((await channel('question',request)).statusCode).toBe(409);
     ok(await me(owner.secret,'unbind',{}));
     expect((await channel('material',answer)).statusCode).toBe(403);
@@ -394,7 +399,7 @@ describe('Feishu service and console boundaries',()=>{
     expect(ok(await channel('material',answer))).toEqual({received:true,complete:true});
     expect(await previousReleaseCanPreview(taskId)).toBe(false);
     await waiting(taskId,'私聊内容形成的稿件');
-    expect(ok(await channel('status',{...owner.actor,taskId}))).not.toHaveProperty('preview');
+    expect(ok(await channel('status',{...owner.actor,taskId})).preview).toBe('私聊内容形成的稿件');
   });
 
   it('keeps exact material templates private when the task uses personal knowledge, private inputs or a review file',async()=>{
@@ -466,9 +471,13 @@ describe('Feishu service and console boundaries',()=>{
     await waiting(taskId,'本版定稿');
     await db.query('UPDATE tasks SET current_plan_version=1 WHERE id=$1',[taskId]);
     const status = ok(await channel('status',{...a.actor,taskId,forDelivery:true}));
-    expect(status).not.toHaveProperty('preview');expect(status).not.toHaveProperty('previewFiles');
+    expect(status.preview).toBe('本版定稿');
+    expect(status.previewFiles).toEqual([{id:file,filename:'final.txt'}]);
     const fileReq={...a.actor,taskId,revision:0,deliveryId:file};
-    expect((await channel('file',{...fileReq,preview:true})).statusCode).toBe(404);
+    expect((await channel('file',{...fileReq,preview:true})).body).toBe(content);
+    expect((await channel('file',{...fileReq,...a.p2p,preview:true})).statusCode).toBe(404);
+    expect((await channel('file',{...fileReq,preview:true,deliveryId:randomUUID()})).statusCode).toBe(404);
+    expect((await channel('receipt',{...fileReq,messageId:'draft'})).statusCode).toBe(409);
     const decision={...a.actor,taskId,operationKey:'accept',decision:'accept',reviewId:null,revision:0};
     expect((await channel('review',{...decision,...peer})).statusCode).toBe(403);
     expect((await channel('review',{...decision,revision:1})).statusCode).toBe(409);

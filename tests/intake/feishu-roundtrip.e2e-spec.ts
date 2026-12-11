@@ -183,11 +183,17 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
     await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2 WHERE id=$1",
       [task.id,JSON.stringify({mode:'direct_answer',summary:'季度总结定稿'})]);
     await settle(()=>Boolean(cardWith('验收并交付到本群')));
+    const [reviewMessage,reviewCard]=cardWith('验收并交付到本群')!;
+    expect(reviewCard.lines).toContain('季度总结定稿');
     await click(wang,'验收并交付到本群');
     await settle(()=>[...sent.values()].some(c=>c.title.includes('仅限发起人')));
     expect((await db.query('SELECT state FROM tasks WHERE id=$1',[task.id]))[0].state).toBe('awaiting_review');
     await click(li,'验收并交付到本群');
     await settle(async ()=>(await db.query('SELECT receipt_id FROM feishu_delivery_items WHERE task_id=$1 AND receipt_id IS NOT NULL',[task.id])).length>0);
+    expect(sent.get(reviewMessage)).toMatchObject({title:'工单已验收',lines:expect.arrayContaining(['季度总结定稿'])});
+    expect(sent.get(reviewMessage)?.buttons?.length ?? 0).toBe(0);
+    expect([...sent.values()].filter(c=>c.lines.includes('季度总结定稿'))).toHaveLength(1);
+    expect(await db.query('SELECT receipt_id FROM feishu_delivery_items WHERE task_id=$1',[task.id])).toEqual([{receipt_id:reviewMessage}]);
     const second = await pair(wang);
     await message(wang,'按本群定稿制作简报',true);
     await settle(async ()=>(await db.query('SELECT id FROM tasks WHERE owner_token_id=$1',[second.token.id])).length===1);
@@ -358,12 +364,15 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
     await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2 WHERE id=$1",
       [taskId,JSON.stringify({mode:'direct_answer',summary})]);
     await settle(()=>Boolean(cardWith('验收并接收')));
-    expect(renderCard(cardWith('验收并接收')![1]).body.elements).toContainEqual({tag:'markdown',content:summary});
+    const [reviewMessage,card]=cardWith('验收并接收')!;
+    expect(renderCard(card).body.elements).toContainEqual({tag:'markdown',content:summary});
     await click(privateOwner,'验收并接收','通过');
     await settle(async ()=>(await db.query('SELECT 1 FROM feishu_delivery_items WHERE task_id=$1 AND receipt_id IS NOT NULL',[taskId])).length>0);
     expect(await db.query('SELECT state FROM tasks WHERE id=$1',[taskId])).toEqual([{state:'accepted'}]);
     expect(await db.query('SELECT 1 FROM feishu_review_decisions WHERE task_id=$1',[taskId])).toHaveLength(1);
-    const delivered=[...sent.values()].find(c=>c.title==='已验收的交付内容')!;
+    const delivered=sent.get(reviewMessage)!;
+    expect(delivered.title).toBe('工单已验收');
+    expect([...sent.values()].filter(c=>c.lines.includes(summary))).toHaveLength(1);
     expect(renderCard(delivered).body.elements).toContainEqual({tag:'markdown',content:summary});
   },40_000);
 });

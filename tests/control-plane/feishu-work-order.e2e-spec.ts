@@ -122,7 +122,8 @@ it('runs a bound group order through two reviewed providers, then releases the t
     gaps:[],deliveryArtifactPaths:['article.md']},evidence,[{path:'article.md',sha256:digest(article)}]);
   const status=await channel('status',{...actor,taskId,forDelivery:true});
   expect(status).toMatchObject({state:'awaiting_review',revision:0,reviewId:expect.any(String),deliveries:[]});
-  expect(status).not.toHaveProperty('preview');
+  expect(status.preview).toBe(article);
+  expect(status.previewFiles).toEqual([{id:expect.any(String),filename:'article.md'}]);
   expect(assess).toHaveBeenCalled();
   await channel('review',{...actor,taskId,revision:0,reviewId:status.reviewId,decision:'accept',operationKey:'approve-1'});
   const accepted=await channel('status',{...actor,taskId,forDelivery:true});

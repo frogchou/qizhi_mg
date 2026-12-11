@@ -3,6 +3,7 @@ import { ChannelApiError, HttpChannelApi, type ChannelApi, type GroupCapability,
 import { FeishuResourceError, type Actor, type Conversation, type FeishuTransport, type Gateway, type GatewayOptions, type IncomingEvent, type UnscopedRecall } from './ports.js';
 import { accountKey, actorOf, digest, GatewayStore, roomKey, type OutboxRow, type StoredEvent, type TaskRow } from './store.js';
 import { rejected, reviewPreview, terminal, Workflow } from './workflow.js';
+import { fullTextFile, longReviewText, renderReview } from './review-workflow.js';
 import { cardEditWindowClosed } from './feishu.js';
 
 function errorClass(error: unknown) {
@@ -268,6 +269,19 @@ export class IntakeGateway implements Gateway {
     }
     if (target.privateRef) return {allowed:false};
     const status = await this.api.status(actor, target.taskId, gate?.kind !== 'manual' || actor.chatType === 'p2p');
+    if (gate?.kind==='reviewCard' || gate?.kind==='reviewItem' || gate?.kind==='reviewClosed') {
+      const same = status.revision===gate.revision && status.reviewId===gate.reviewId;
+      const active = !!status.reviewItems && (status.state==='awaiting_review' || status.state==='accepted');
+      if (gate.kind==='reviewClosed') return {allowed:!(same && (active || status.state==='awaiting_review')) &&
+        !!await this.store.byAnchor(actor,row.payload.anchor),status};
+      if (!same || !active) return {allowed:false};
+      if (gate.kind==='reviewItem') {
+        const item = status.reviewItems?.find(i=>i.id===delivery?.id);
+        return {allowed:!!item && digest(item)===gate.version &&
+          (status.state==='awaiting_review' || status.deliveries.some(i=>i.id===item.id)),status};
+      }
+      return {allowed:true,status};
+    }
     if (delivery) {
       const allowed = status.revision === revision && (previewFile
         ? status.state === 'awaiting_review' && (status.previewFiles || []).some(f => f.id === delivery.id) && (gate?.kind !== 'state' || gate.reviewId === status.reviewId)
@@ -313,7 +327,7 @@ export class IntakeGateway implements Gateway {
 
   private async send(row: OutboxRow) {
     const p = row.payload;
-    if (row.sent_id && p.delivery && !p.previewFile && p.target?.taskId && p.revision !== undefined) {
+    if (row.sent_id && p.delivery && !p.previewFile && p.gate?.kind!=='reviewItem' && p.target?.taskId && p.revision !== undefined) {
       await this.api.receipt(p.actor, p.target.taskId, p.revision, p.delivery.id, row.sent_id);
       await this.store.finishOut(row.operation, 'done');
       await this.store.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE task_id=$1', [p.target.taskId]);
@@ -326,8 +340,11 @@ export class IntakeGateway implements Gateway {
     const anchorMessage = p.replaceMessageId ? undefined : linkedMessage;
     if (!anchorMessage && row.attempted_at && Date.now() - row.attempted_at.valueOf() >= 55 * 60_000) {
       const found = await this.transport.reconcileSend(p.actor, row.uuid, row.attempted_at.toISOString()).catch(() => null);
-      if (found) await this.store.sent(row, found);
-      else await this.store.finishOut(row.operation, 'uncertain');
+      if (found) {
+        // A UUID can identify a card sent just before a state change. A fresh projection must verify its contents.
+        if (p.gate?.kind==='reviewCard' && p.target) delete p.target.reviewView;
+        await this.store.sent(row, found);
+      } else await this.store.finishOut(row.operation, 'uncertain');
       return;
     }
     const auth = await this.authorized(row);
@@ -339,6 +356,10 @@ export class IntakeGateway implements Gateway {
     if (p.card && auth.status && p.gate?.kind === 'state' && p.gate.state === 'awaiting_review') {
       Object.assign(p.card,reviewPreview(auth.status));
     }
+    if (p.gate?.kind==='reviewCard' && auth.status && p.target) {
+      p.card = renderReview(auth.status,p.actor.chatType,p.card?.buttons);
+      p.target = {...p.target,reviewView:digest(p.card),reviewBody:digest(reviewPreview(auth.status)),closed:auth.status.state==='accepted'};
+    }
     if (anchorMessage && p.card) {
       try {
         await this.transport.updateCard(p.actor, anchorMessage, p.card);
@@ -346,10 +367,15 @@ export class IntakeGateway implements Gateway {
         return;
       } catch (error) {
         if (!cardEditWindowClosed(error)) throw error;
-        if (p.gate?.kind === 'questionClosed') {
+        if (p.gate?.kind === 'questionClosed' || p.gate?.kind==='reviewClosed') {
           // Retain the reply target and retire buttons when Feishu can no longer display a closure.
           await this.store.rows(`UPDATE intake_gateway.messages SET anchor=NULL,target=target || '{"closed":true}'::jsonb
             WHERE scope=$1 AND message_id=$2 AND anchor=$3`, [roomKey(p.actor),anchorMessage,p.anchor]);
+          return this.store.finishOut(row.operation,'stale');
+        }
+        if (p.gate?.kind==='reviewCard') {
+          // Keep the original anchor until Feishu confirms the replacement, including across a restart.
+          await this.store.enqueue(p.anchor+'/replace/'+anchorMessage,{...p,replaceMessageId:anchorMessage});
           return this.store.finishOut(row.operation,'stale');
         }
         const review = p.gate?.kind === 'state' && p.gate.state === 'awaiting_review' && p.anchor.startsWith('review/');
@@ -370,22 +396,38 @@ export class IntakeGateway implements Gateway {
         if (!await this.store.isActive(p.actor)) throw new GroupPausedBeforeSend();
         if (!(await this.authorized(row)).allowed) throw new ChannelApiError(403);
       };
-      const delivery = p.previewFile ? p.delivery : auth.status?.deliveries.find(d => d.id === p.delivery!.id);
+      const reviewItem = p.gate?.kind==='reviewItem';
+      const delivery = reviewItem ? auth.status?.reviewItems?.find(i=>i.id===p.delivery!.id) :
+        p.previewFile ? p.delivery : auth.status?.deliveries.find(d => d.id === p.delivery!.id);
       if (!delivery) return this.store.finishOut(row.operation, 'stale');
       if (delivery.kind === 'file') {
-        const file = await this.api.file(p.actor, p.target.taskId, p.revision, delivery, p.previewFile,
-          p.previewFile ? p.target.interactionId : undefined, p.target.privateRef);
+        const taskId = p.target.taskId, revision = p.revision;
+        const preview = reviewItem ? auth.status?.state==='awaiting_review' : p.previewFile;
+        const file = await this.api.file(p.actor,taskId,revision,delivery,preview,
+          p.previewFile ? p.target.interactionId : undefined,p.target.privateRef).catch(async error => {
+          // Acceptance can commit between the status and file requests. Reopen only this exact approved artifact.
+          if (!reviewItem || !preview || !(error instanceof ChannelApiError) || ![404,409].includes(error.status)) throw error;
+          const now = await this.authorized(row);
+          if (!now.allowed || now.status?.state!=='accepted') throw error;
+          return this.api.file(p.actor,taskId,revision,delivery);
+        });
         id = await this.transport.sendFile(p.actor, file, row.uuid, beforeSend);
       } else {
         const text = delivery.text || '';
-        if (Buffer.byteLength(text) <= 8_000) id = await this.transport.sendCard(p.actor, { title: '已验收的交付内容', lines: [text], markdownAt:0 }, row.uuid);
-        else {
+        if (reviewItem && !longReviewText(delivery)) {
+          id = await this.transport.sendCard(p.actor,{title:'工单成果',lines:[`工单 ${p.target.taskId} · 第 ${p.revision} 版`,text],markdownAt:1},row.uuid);
+        } else if (!reviewItem && Buffer.byteLength(text) <= 8_000) {
+          id = await this.transport.sendCard(p.actor,{title:'已验收的交付内容',lines:[text],markdownAt:0},row.uuid);
+        } else {
           const bytes = Buffer.from(text);
-          id = await this.transport.sendFile(p.actor, { filename: '工单交付.txt', mimeType: 'text/plain', size: bytes.length, body: Readable.from([bytes]) }, row.uuid, beforeSend);
+          id = await this.transport.sendFile(p.actor, { filename: reviewItem ? fullTextFile(p.target.taskId,p.revision,delivery.id) : '工单交付.txt', mimeType: 'text/plain', size: bytes.length, body: Readable.from([bytes]) }, row.uuid, beforeSend);
         }
       }
-    } else if (p.card) id = await this.transport.sendCard(p.actor, p.card, row.uuid);
-    else throw new Error('Invalid outbox intent');
+    } else if (p.card) {
+      id = await this.transport.sendCard(p.actor,p.card,row.uuid);
+      // A replay can acknowledge the original pending body. Patch before recording this version as visible.
+      if (row.attempted_at && p.gate?.kind==='reviewCard') await this.transport.updateCard(p.actor,id,p.card);
+    } else throw new Error('Invalid outbox intent');
     if (!id) throw new Error('Missing channel receipt');
     await this.store.sent(row, id);
   }

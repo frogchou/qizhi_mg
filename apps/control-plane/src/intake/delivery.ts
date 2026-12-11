@@ -53,18 +53,22 @@ export class FeishuDelivery {
     const taskId = id(b.taskId,'taskId'), forDelivery = b.forDelivery === true;
     return this.db.transaction(async db => {
       const task = await origin(db,c,taskId,forDelivery);
-      const [round] = task.state === 'awaiting_review' ? await db.query(`SELECT id,decision FROM task_acceptance_rounds
+      const reviewing = task.state === 'awaiting_review';
+      const release = await released(db,c,task);
+      const [round] = reviewing || (forDelivery && release) ? await db.query(`SELECT id,decision FROM task_acceptance_rounds
         WHERE task_id=$1 AND revision_number=$2 ORDER BY round DESC LIMIT 1`,[taskId,task.revision_number]) : [];
       const questions = await pendingQuestions(db,task), personal = c.chatType === 'p2p';
-      const show = personal || ((questions.length > 0 || task.state === 'awaiting_review') && await publicSources(db,task));
+      const show = personal || (questions.length > 0 && await publicSources(db,task));
       const interactions = questions.map(q=>projectQuestion(q,personal,show));
-      const preview = task.state === 'awaiting_review' && show ? await deliverables(db,taskId) : [];
-      const records = await released(db,c,task) ? await manifest(db,task) : [];
+      // The original conversation can review the same primary deliverables as the desktop. Question grants remain separate.
+      const preview = reviewing ? await deliverables(db,taskId) : [];
+      const records = release ? await manifest(db,task) : [];
+      const reviewItems = reviewing ? preview : forDelivery && release ? records.map(project) : undefined;
       const deliveries = records.filter(r => forDelivery ? !r.receipt_id : c.chatType==='p2p' || r.receipt_id).map(project);
       const text = preview.filter((i):i is TextItem=>i.kind==='text').map(i=>i.text).join('\n\n');
       const previewFiles = preview.filter((i):i is FileItem=>i.kind==='file').map(({id,filename})=>({id,filename}));
-      return {taskId,state:task.state,revision:task.revision_number,reviewId:round && !round.decision ? round.id : null,
-        interactions,deliveries,...(text?{preview:text.slice(0,4000)}:{}),...(previewFiles.length?{previewFiles}:{})};
+      return {taskId,state:task.state,revision:task.revision_number,reviewId:round && (reviewing ? !round.decision : round.decision==='accept') ? round.id : null,
+        interactions,deliveries,...(reviewItems ? {reviewItems} : {}),...(text?{preview:text.slice(0,4000)}:{}),...(previewFiles.length?{previewFiles}:{})};
     });
   }
   async privateQuestion(c: Chat, b: Body) {
@@ -91,7 +95,7 @@ export class FeishuDelivery {
       const task = await origin(db,c,taskId,true);
       if (task.revision_number !== number) throw new ConflictException('交付版本已经变化。');
       if (b.preview === true) {
-        const files = task.state === 'awaiting_review' && (c.chatType === 'p2p' || await publicSources(db,task)) ? await deliverables(db,taskId) : [];
+        const files = task.state === 'awaiting_review' ? await deliverables(db,taskId) : [];
         if (!files.some(f => f.kind==='file' && f.id===itemId)) throw new NotFoundException('此会话没有这份预览。');
       } else {
         const items = await released(db,c,task) ? await manifest(db,task) : [];

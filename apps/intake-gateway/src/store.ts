@@ -21,7 +21,7 @@ export type StoredEvent = IncomingEvent | (Actor & {
 });
 
 export interface QuestionTarget { taskId: string; interactionId: string; revision: number; privateRef?: string }
-export interface Target extends Partial<QuestionTarget> { draftId?: string; sourceVersion?: string; closed?: boolean }
+export interface Target extends Partial<QuestionTarget> { draftId?: string; sourceVersion?: string; closed?: boolean; reviewView?: string; reviewBody?: string }
 export type ButtonAction =
   | { kind: 'progress'; taskId: string }
   | { kind: 'stop'; taskId: string; revision: number }
@@ -37,6 +37,9 @@ export type Gate =
   | { kind: 'state'; state: string; revision: number; reviewId?: string | null }
   | { kind: 'status'; state: string; revision: number }
   | { kind: 'interaction'; id: string; version: string }
+  | { kind: 'reviewCard'; revision: number; reviewId: string | null }
+  | { kind: 'reviewItem'; revision: number; reviewId: string | null; version: string }
+  | { kind: 'reviewClosed'; revision: number; reviewId: string | null }
   | { kind: 'questionClosed'; id: string; revision: number }
   | { kind: 'manual' }
   | { kind: 'bound'; bindingId?: string; occurredAt?: string };
@@ -384,8 +387,18 @@ export class GatewayStore {
     return (await this.rows<{ target: Target; anchor: string | null }>(`SELECT target,anchor FROM intake_gateway.messages
       WHERE scope=$1 AND message_id=ANY($2) ORDER BY array_position($2::text[],message_id) LIMIT 1`, [roomKey(chat), ids]))[0];
   }
+  async anchorLink(chat: Conversation, anchor: string) {
+    return (await this.rows<{message_id:string; target:Target}>(
+      'SELECT message_id,target FROM intake_gateway.messages WHERE scope=$1 AND anchor=$2',[roomKey(chat),anchor]))[0];
+  }
   async byAnchor(chat: Conversation, anchor: string) {
-    return (await this.rows<{ message_id: string }>('SELECT message_id FROM intake_gateway.messages WHERE scope=$1 AND anchor=$2', [roomKey(chat), anchor]))[0]?.message_id;
+    return (await this.anchorLink(chat,anchor))?.message_id;
+  }
+  async hasLegacyDelivery(chat: Conversation, taskId: string, revision: number) {
+    const prefix = `deliver/${taskId}/${revision}/%`;
+    return (await this.rows(`SELECT 1 FROM intake_gateway.messages WHERE scope=$1 AND anchor LIKE $2
+      UNION ALL SELECT 1 FROM intake_gateway.outbox WHERE scope=$1 AND state IN ('pending','uncertain','blocked')
+        AND payload->>'anchor' LIKE $2 LIMIT 1`,[roomKey(chat),prefix])).length>0;
   }
   async questionCardToReplace(chat: Conversation, anchor: string) {
     const [row] = await this.rows<{message_id:string}>(`SELECT m.message_id FROM intake_gateway.messages m
@@ -424,7 +437,8 @@ export class GatewayStore {
     if (!/^[0-9a-f-]{36}$/i.test(event.actionRef)) return undefined;
     const [row] = await this.rows<{ action: ButtonAction; owner_id: string | null; anchor: string }>(`SELECT a.action,a.owner_id,a.anchor FROM intake_gateway.actions a
       JOIN intake_gateway.messages m ON m.scope=a.scope AND m.anchor=a.anchor
-      WHERE a.scope=$1 AND a.ref::text=$2 AND m.message_id=$3`, [roomKey(event), event.actionRef, event.messageId]);
+      WHERE a.scope=$1 AND a.ref::text=$2 AND m.message_id=$3
+        AND (a.action->>'kind'<>'review' OR NOT (m.target @> '{"closed":true}'))`, [roomKey(event), event.actionRef, event.messageId]);
     if (row && (row.action.kind==='questionForm' || row.action.kind==='openPrivateQuestion') &&
         await this.questionCardToReplace(event,row.anchor)===event.messageId) return undefined;
     return row;
@@ -443,9 +457,12 @@ export class GatewayStore {
           ON CONFLICT(scope,message_id) DO UPDATE SET observed_at=now()`,[roomKey(p.actor),p.replaceMessageId]);
       }
       if (p.card || p.delivery) await this.link(p.actor, messageId, p.target || {}, p.anchor, c);
+      if ((p.gate?.kind==='reviewCard' || p.gate?.kind==='reviewItem') && p.target?.taskId) {
+        await c.query('UPDATE intake_gateway.tasks SET poll_at=now() WHERE scope=$1 AND task_id=$2',[roomKey(p.actor),p.target.taskId]);
+      }
       await c.query(`UPDATE intake_gateway.outbox SET sent_id=$2,state=$3,ready_at=now(),
         finished_at=CASE WHEN $3='done' THEN now() END,payload=CASE WHEN $3='done' THEN NULL ELSE payload END
-        WHERE operation=$1`, [row.operation, messageId, p.delivery && !p.previewFile ? 'pending' : 'done']);
+        WHERE operation=$1`, [row.operation, messageId, p.delivery && !p.previewFile && p.gate?.kind!=='reviewItem' ? 'pending' : 'done']);
     });
   }
   async finishOut(operation: string, state: 'done' | 'stale' | 'uncertain' | 'blocked') {

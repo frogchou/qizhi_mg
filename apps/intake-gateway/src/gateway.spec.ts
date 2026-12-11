@@ -103,7 +103,7 @@ class Fixture {
       this.actions.push(command.decision);
       const t = this.statuses.get(command.taskId)!;
       t.state = command.decision === 'accept' ? 'accepted' : 'planning';
-      t.reviewId = null;
+      if (command.decision==='revise') t.reviewId = null;
     },
     upload: async (actor, target, key, file) => {
       const chunks: Buffer[] = [];
@@ -651,11 +651,14 @@ describe('Feishu durable intake with a dedicated PostgreSQL database', () => {
     const [old] = f.cardNamed('工单待验收');
     await f.click({...owner,openId:'guest'}, old,'验收并交付到本群'); await f.drain();
     expect(f.actions).toEqual([]);
+    const oldRef=f.cards.get(old)!.buttons!.find(b=>b.label==='验收并交付到本群')!.ref;
     await f.click(owner,old,'要求修改',{input:'请补充对比'}); await f.drain();
     expect(f.actions).toEqual(['revise']);
     s.state='awaiting_review'; s.revision=2; s.reviewId=null;
     await f.poll(); const [fresh] = f.cardNamed('工单待验收');
-    await f.click(owner,old,'验收并交付到本群'); await f.drain(); expect(f.actions).toEqual(['revise']);
+    expect(f.cards.get(old)?.buttons?.length ?? 0).toBe(0);
+    await f.gateway.receive({...actorOf(owner),kind:'action',actionRef:oldRef,messageId:old,eventId:'old-accept',occurredAt:now()});
+    await f.drain(); expect(f.actions).toEqual(['revise']);
     await f.click(owner,fresh,'验收并交付到本群'); await f.drain(); expect(f.actions).toEqual(['revise','accept']);
     const dm = f.message('alice','私人需求',{chatType:'p2p',chatId:'private'}); await f.send(dm); await f.drain();
     const privateTask = [...f.statuses.values()][1]; privateTask.state='awaiting_review'; privateTask.preview='仅发起人可见的正文';
@@ -663,6 +666,101 @@ describe('Feishu durable intake with a dedicated PostgreSQL database', () => {
     f.bindings.delete('alice'); await f.drain();
     expect([...f.cards.values()].some(c=>c.lines.join('').includes('仅发起人可见的正文'))).toBe(false);
     await expect(f.gateway.receive({...dm,tenantKey:'other-tenant'})).rejects.toThrow();
+  });
+
+  it('shows every review item before acceptance and reuses each confirmed Feishu message after a restart', async()=>{
+    const owner=f.message('alice','交付知识库报告',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=f.statuses.values();
+    const long='知识库全文'.repeat(1800)+'末尾标记';
+    const items=[{id:'text-0',kind:'text' as const,text:long},{id:'text-1',kind:'text' as const,text:'第二项结论'},
+      {id:'report',kind:'file' as const,filename:'报告.pdf'}];
+    Object.assign(s,{state:'awaiting_review',reviewId:'round-a',reviewItems:items,preview:long.slice(0,4000),previewFiles:[{id:'report',filename:'报告.pdf'}]});
+    await f.poll();
+    const [id,card]=f.cardNamed('工单待验收');
+    expect(card.lines.join('')).toContain('完整正文');
+    expect([...f.fileSends.values()]).toContain(long);
+    expect([...f.fileSends.values()]).toContain('delivery-report');
+    const sibling=[...f.cards].find(([,c])=>c.lines.includes('第二项结论'))!;
+    expect(sibling).toBeDefined();
+    expect(f.receipts.size).toBe(0);
+    const previous=new Map(f.sent);
+    await f.restart();
+    s.deliveries=items; f.lostReceipt=true;
+    await f.click(owner,id,'验收并交付到本群'); await f.poll(); await f.poll();
+    expect(f.cards.get(id)?.title).toBe('工单已验收');
+    expect(f.cards.get(id)?.buttons).toBeUndefined();
+    const byContent=(v:string)=>[...f.fileSends].find(([,body])=>body===v)![0];
+    expect(f.receipts).toEqual(new Map([['text-0',byContent(long)],['text-1',sibling[0]],['report',byContent('delivery-report')]]));
+    expect(f.sent).toEqual(previous);
+  });
+
+  it('finishes a preview file if approval happens between checking the round and opening the bytes',async()=>{
+    const owner=f.message('alice','交付附件',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=f.statuses.values();
+    const file={id:'only-file',kind:'file' as const,filename:'成果.pdf'};
+    Object.assign(s,{state:'awaiting_review',reviewItems:[file]});
+    const open=f.api.file;
+    f.api.file=async (...args)=>{
+      if (args[4] && s.state==='awaiting_review') {
+        Object.assign(s,{state:'accepted',deliveries:[file]});
+        throw new ChannelApiError(404);
+      }
+      return open(...args);
+    };
+    await f.poll(); await f.poll();
+    expect(f.fileSends.size).toBe(1);
+    expect(f.receipts.get(file.id)).toBe([...f.fileSends.keys()][0]);
+    expect(f.cardNamed('工单已验收')[1].lines.join('')).toContain('成果.pdf');
+  });
+
+  it('upgrades a waiting legacy card in place and replaces its expired message once on acceptance',async()=>{
+    const owner=f.message('alice','升级旧卡',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=f.statuses.values(), item={id:'text-0',kind:'text' as const,text:'原群完整结果'};
+    s.state='awaiting_review'; s.reviewId='round-b';
+    await f.poll(); const [old]=f.cardNamed('工单待验收');
+    Object.assign(s,{reviewItems:[item]}); await f.poll();
+    expect(f.cards.get(old)?.lines).toContain(item.text);
+    const patch=f.transport.updateCard;
+    f.transport.updateCard=async (actor,id,card)=>{
+      if (id===old && card.title==='工单已验收') throw Object.assign(new Error('expired'),{code:230072});
+      await patch(actor,id,card);
+    };
+    const send=f.transport.sendCard;
+    let lost=false;
+    f.transport.sendCard=async (actor,card,uuid)=>{
+      const id=await send(actor,card,uuid);
+      if (!lost && card.title==='工单已验收') { lost=true; throw Error('lost replacement response'); }
+      return id;
+    };
+    s.deliveries=[item]; await f.click(owner,old,'验收并交付到本群'); await f.poll();
+    expect(lost).toBe(true);
+    expect(await f.gateway.store.byAnchor(owner,`review/${s.taskId}/0/round-b`)).toBe(old);
+    expect(f.receipts.size).toBe(0);
+    await f.restart();
+    await f.gateway.store.rows("UPDATE intake_gateway.outbox SET ready_at=now() WHERE account=$1 AND state='pending'",[f.gateway.store.account]);
+    await f.poll(); await f.poll();
+    expect([...f.cards.values()].filter(c=>c.title==='工单已验收')).toHaveLength(1);
+    const [replacement]=f.cardNamed('工单已验收');
+    expect(replacement).not.toBe(old); expect(f.receipts.get(item.id)).toBe(replacement);
+    const total=f.sent.size; await f.restart(); await f.poll(); expect(f.sent.size).toBe(total);
+  });
+
+  it('preserves delivered history and closes a group preview after desktop-only approval without creating a release',async()=>{
+    const owner=f.message('alice','查看部门制度',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=f.statuses.values(), item={id:'text-0',kind:'text' as const,text:'本群成果'};
+    Object.assign(s,{state:'awaiting_review',reviewItems:[item]}); await f.poll();
+    const [id]=f.cardNamed('工单待验收'), count=f.sent.size;
+    s.state='accepted'; delete s.reviewItems; await f.poll();
+    expect(f.cards.get(id)?.title).toBe('工单已验收'); expect(f.cards.get(id)?.buttons).toBeUndefined();
+    expect(f.cards.get(id)?.lines).toContain('本群成果');
+    expect(f.sent.size).toBe(count); expect(f.receipts.size).toBe(0);
+    // A historical release with existing receipts is never a reason to send a new review.
+    s.reviewItems=[item]; await f.restart(); await f.poll();
+    expect(f.sent.size).toBe(count); expect(f.receipts.size).toBe(0);
   });
 
   it('retries individual files and receipts, keeps long text intact, and quarantines an unprovable send outside the UUID window', async () => {

@@ -2,6 +2,8 @@ import { Readable } from 'node:stream';
 import type { Actor, ChannelCard, Conversation, FeishuTransport, IncomingEvent, IncomingMessage } from './ports.js';
 import { FeishuResourceError } from './ports.js';
 import { ChannelApiError, type CandidateInput, type ChannelApi, type CreateCommand, type GroupCapability, type Interaction, type MaterialCommand, type TaskResult, type TaskStatus } from './control-plane.js';
+import { reviewPreview, ReviewWorkflow } from './review-workflow.js';
+export { reviewPreview } from './review-workflow.js';
 import { questionFields, readQuestionForm } from './question-form.js';
 import { formKeys, privateGroupQuestion, questionPage, questionTitle, QuestionWorkflow } from './question-workflow.js';
 import { actorOf, digest, draftAnchor, roomKey, sourceVersion, taskAnchor, type ButtonAction, type Candidate, type Draft, type DraftRecord, type GatewayStore, type Outgoing, type StoredEvent } from './store.js';
@@ -17,20 +19,6 @@ export const terminal = (s: string) => ['accepted', 'planning_failed', 'failed',
 export const stateLabel = (s: string) => states[s] || '处理中';
 export const commandKey = (chat: Actor, kind: string, source: string) => digest([roomKey(chat), chat.openId, kind, source]);
 const compact = (s: string, size = 120) => s.length > size ? s.slice(0, size - 1) + '…' : s;
-export function reviewPreview(status: TaskStatus): Pick<ChannelCard,'lines'|'markdownAt'> {
-  const lines = [`工单 ${status.taskId} · 第 ${status.revision} 版`];
-  if (!status.preview) return {lines:[...lines,'请发起人在栖知查看本版交付内容。'],markdownAt:undefined};
-  if (status.preview.length <= 3000) return {lines:[...lines,status.preview],markdownAt:1};
-  const excerpt = status.preview.slice(0,3000).replace(/[\uD800-\uDBFF]$/u,'');
-  const lineEnd = status.preview.lastIndexOf('\n',excerpt.length);
-  if (lineEnd > 0) {
-    lines.push(excerpt.slice(0,lineEnd));
-    // Preserve a long paragraph after a short heading without interpreting a cut-off link or tag.
-    if (lineEnd < excerpt.length / 2) lines.push(excerpt.slice(lineEnd+1));
-  } else lines.push(excerpt);
-  lines.push('此处展示节选，完整内容可在栖知「交付成果」查看。');
-  return {lines,markdownAt:lineEnd > 0 ? 1 : undefined};
-}
 const preview = (m: IncomingMessage) => [m.text, ...m.attachments.map(a => a.filename), ...m.documentUrls.filter(u => !m.text.includes(u))].filter(Boolean).join(' ');
 const progress = /^(?:查询?进度|查看进度|工单进度|查状态|进度)(?:\s+([\w-]+))?[?？。！!]?$/u;
 const materialCue = /^(?:补(?:交|充|料)|提供(?:资料|材料)|资料[：:]|材料[：:]|回答\s)/u;
@@ -62,8 +50,10 @@ type KnownTarget = { taskId: string; interaction: Interaction };
 export class Workflow {
   capability: GroupCapability = 'unverified';
   private readonly questions: QuestionWorkflow;
+  private readonly reviews: ReviewWorkflow;
   constructor(readonly db: GatewayStore, readonly api: ChannelApi, readonly transport: FeishuTransport) {
     this.questions = new QuestionWorkflow(db,api,transport);
+    this.reviews = new ReviewWorkflow(db,api);
   }
 
   async note(actor: Actor, key: string, title: string, lines: string[], options: Partial<Outgoing> = {}) {
@@ -78,6 +68,7 @@ export class Workflow {
     const anchor = 'welcome/' + activation;
     await this.note(actor, anchor + '/' + this.capability, '栖知已加入本群', [
       received, '@ 机器人并写下需求即可开单。开单前请在栖知绑定飞书。回复指定待补卡可直接给该单补资料。',
+      '群工单的待验收成果将发到本群，所有成员可查看，只有发起人可验收。',
       '群内讨论、链接和附件可成为近期候选。由发起人勾选后才会进入本群共享记忆。',
       '如需从普通讨论中补选，请在需求中写“从近期群消息选资料”。',
     ], { anchor });
@@ -238,7 +229,7 @@ export class Workflow {
       if (a.decision === 'revise' && !decision.message) return this.note(actor, event.eventId, '请填写修改意见', ['填写验收卡上的修改意见后，点击“要求修改”。']);
       await this.api.review(actor, { taskId: a.taskId, decision: a.decision, revision: a.revision, reviewId: a.reviewId, operationKey: decision.operationKey, message: decision.message });
       await this.db.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE task_id=$1 AND scope=$2', [a.taskId, roomKey(actor)]);
-      return this.note(actor, 'review/' + event.actionRef, a.decision === 'accept' ? '已验收本版' : '已提交修改意见', [`工单 ${a.taskId} · 第 ${a.revision} 版`], { target: { taskId: a.taskId }, gate: { kind: 'manual' } });
+      return;
     }
     if (a.kind === 'material') {
       const [source] = await this.db.candidates(actor, [a.sourceId]);
@@ -577,12 +568,16 @@ export class Workflow {
       title: '栖知工单', lines: this.progressLines(status,actor), buttons,
     }, gate: { kind: 'status', state: status.state, revision: status.revision } });
     await this.questions.project(current.owner,status,current.status?.revision);
-    if (status.state === 'awaiting_review') {
+    await this.reviews.closePrevious(current.owner,current.status,status);
+    const legacyDelivery = status.state==='accepted' && status.deliveries.length>0 && await this.db.hasLegacyDelivery(actor,status.taskId,status.revision);
+    const sharedReview = !!status.reviewItems && !legacyDelivery && ['awaiting_review','accepted'].includes(status.state);
+    if (sharedReview) await this.reviews.project(current.owner,status,current.status);
+    if (!status.reviewItems && status.state === 'awaiting_review') {
       const anchor = `review/${status.taskId}/${status.revision}/${status.reviewId || 'direct'}`;
       const a = { kind: 'review' as const, ...task, revision: status.revision, reviewId: status.reviewId };
       const buttons = [
-        await this.button(actor, anchor, actor.chatType === 'group' ? '验收并交付到本群' : '验收并接收', { ...a, decision: 'accept' }, actor.openId, 'primary'),
-        await this.button(actor, anchor, '要求修改', { ...a, decision: 'revise' }, actor.openId),
+        await this.button(actor, anchor, actor.chatType === 'group' ? '验收并交付到本群' : '验收并接收', { ...a, decision: 'accept' }, current.owner.openId, 'primary'),
+        await this.button(actor, anchor, '要求修改', { ...a, decision: 'revise' }, current.owner.openId),
       ];
       await this.db.enqueue(anchor + '/markdown/' + digest(status.preview ?? null), { actor, anchor, target: task, card: { title: '工单待验收',
         ...reviewPreview(status),
@@ -597,7 +592,7 @@ export class Workflow {
       const key = `end/${status.taskId}/${status.revision}/${status.state}`;
       await this.note(actor, key, stateLabel(status.state), [`工单 ${status.taskId}，发起人可在栖知查看详情。`], { target: task, gate: { kind: 'state', state: status.state, revision: status.revision } });
     }
-    for (const delivery of status.deliveries) {
+    for (const delivery of sharedReview ? [] : status.deliveries) {
       const key = `deliver/${status.taskId}/${status.revision}/${delivery.id}`;
       await this.db.enqueue(key, { actor, anchor: key, target: task, delivery, revision: status.revision });
     }

@@ -71,6 +71,8 @@ export interface TaskStatus {
   reviewId: string | null;
   interactions: Interaction[];
   deliveries: Delivery[];
+  /** Full primary items of the review round, or its frozen manifest after authorized release. */
+  reviewItems?: Delivery[];
   preview?: string;
   previewFiles?: { id: string; filename: string }[];
 }
