@@ -1,7 +1,8 @@
-import { Controller, Get, Headers, Inject, Param, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
-import type { FastifyReply, FastifyRequest } from 'fastify';
+import { Controller, Get, Headers, Inject, Param, Post, Query, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 
-import { AdminAuthGuard } from '../config/auth.guard.js';
+import { ConsoleTokens, type ConsoleToken } from '../config/console-tokens.js';
+import { CurrentToken, TokenAuthGuard, TaskAccessGuard } from '../config/auth.guard.js';
 import { TaskActivityPublisher, TaskActivityService, type TaskActivity } from './task-activity.service.js';
 import { StreamTicketService } from './stream-ticket.service.js';
 
@@ -11,12 +12,13 @@ export class TaskEventStreamController {
     @Inject(TaskActivityService) private readonly activities: TaskActivityService,
     @Inject(TaskActivityPublisher) private readonly publisher: TaskActivityPublisher,
     @Inject(StreamTicketService) private readonly tickets: StreamTicketService,
+    @Inject(ConsoleTokens) private readonly tokens: ConsoleTokens,
   ) {}
 
   @Post(':taskId/events/stream-ticket')
-  @UseGuards(AdminAuthGuard)
-  public issueTicket(@Param('taskId') taskId: string): { ticket: string; expiresAt: string } {
-    return this.tickets.issue(taskId);
+  @UseGuards(TokenAuthGuard, TaskAccessGuard)
+  public issueTicket(@CurrentToken() token: ConsoleToken, @Param('taskId') taskId: string): { ticket: string; expiresAt: string } {
+    return this.tickets.issue(taskId, token.id);
   }
 
   @Get(':taskId/events/stream')
@@ -24,10 +26,11 @@ export class TaskEventStreamController {
     @Param('taskId') taskId: string,
     @Query('ticket') ticket: string | undefined,
     @Headers('last-event-id') lastEventId: string | string[] | undefined,
-    @Req() request: FastifyRequest,
     @Res() response: FastifyReply,
   ): Promise<void> {
-    if (!ticket || !this.tickets.consume(ticket, taskId)) throw new UnauthorizedException('A valid task stream ticket is required.');
+    const tokenId = ticket && this.tickets.consume(ticket, taskId);
+    if (!tokenId) throw new UnauthorizedException('A valid task stream ticket is required.');
+    const token = await this.tokens.byId(tokenId);
     const afterId = parseEventId(lastEventId);
     response.hijack();
     response.raw.writeHead(200, {
@@ -50,13 +53,16 @@ export class TaskEventStreamController {
       if (ready) send(activity);
       else pending.push(activity);
     });
+    const unwatch = this.tokens.watch(token, () => { closed = true; response.raw.end(); });
     const cleanup = (): void => {
       closed = true;
       unsubscribe();
+      unwatch();
     };
-    request.raw.once('close', cleanup);
+    response.raw.once('close', cleanup);
 
     const historical = await this.activities.listAfter(taskId, afterId);
+    if (closed) return;
     response.raw.write(`event: snapshot\ndata: ${JSON.stringify({ taskId, lastEventId: afterId })}\n\n`);
     const replay = new Map<number, TaskActivity>();
     for (const activity of [...historical, ...pending]) replay.set(activity.id, activity);

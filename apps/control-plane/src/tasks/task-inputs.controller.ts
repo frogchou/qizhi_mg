@@ -2,12 +2,12 @@ import { BadRequestException, Controller, Inject, Post, Req, UseGuards } from '@
 import type { FastifyRequest } from 'fastify';
 import '@fastify/multipart';
 
-import { AdminAuthGuard } from '../config/auth.guard.js';
+import { TokenAuthGuard } from '../config/auth.guard.js';
 import { TaskInputService, uploadOrigin } from './task-input.service.js';
 
 /** Accepts one streamed, short-lived upload before it is explicitly frozen into a task. */
 @Controller('/v1/task-inputs')
-@UseGuards(AdminAuthGuard)
+@UseGuards(TokenAuthGuard)
 export class TaskInputsController {
   public constructor(@Inject(TaskInputService) private readonly inputs: TaskInputService) {}
 

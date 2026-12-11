@@ -60,7 +60,7 @@ export class TaskService {
     }));
   }
 
-  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string): Promise<{ taskId: string; state: string }> {
+  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string): Promise<{ taskId: string; state: string }> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
     if (requestKey !== undefined && (!transactionId || !/^[A-Za-z0-9._-]{1,160}$/.test(requestKey))) {
@@ -74,9 +74,11 @@ export class TaskService {
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>>;
     try {
       const creation = await this.inputs.withFrozenUploads(taskId, inputIds, TASK_INPUT_OWNER, async (manager, freeze) => {
+        let taskOwner = ownerTokenId;
         if (transactionId !== undefined) {
-          const [transaction] = await manager.query('SELECT status FROM factory_transactions WHERE id=$1 AND test_candidate_id IS NULL ' + (requestKey ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId]);
+          const [transaction] = await manager.query('SELECT status,owner_token_id FROM factory_transactions WHERE id=$1 AND test_candidate_id IS NULL ' + (requestKey ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId]);
           if (!transaction) throw new NotFoundException('事务不存在。');
+          taskOwner = transaction.owner_token_id ?? ownerTokenId;
           if (requestKey) {
             const [prior] = await manager.query('SELECT id,state,transaction_request_hash FROM tasks WHERE transaction_id=$1 AND transaction_request_key=$2',[transactionId,requestKey]);
             if (prior) {
@@ -90,8 +92,8 @@ export class TaskService {
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
         const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId });
         preparingWorkspace = true;
-        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash)
-          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash]);
+        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash,owner_token_id)
+          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash,taskOwner??null]);
         return {inputs:await freeze()};
       });
       if (creation.replay) return creation.replay;
@@ -174,8 +176,8 @@ export class TaskService {
     return { state: 'cancelled' };
   }
 
-  public async listTasks(): Promise<unknown[]> {
-    return this.dataSource.query(`SELECT id, goal, state, transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks ORDER BY created_at DESC LIMIT 50`);
+  public async listTasks(ownerTokenId?:string): Promise<unknown[]> {
+    return this.dataSource.query(`SELECT id, goal, state, transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks ${ownerTokenId ? 'WHERE owner_token_id=$1' : ''} ORDER BY created_at DESC LIMIT 50`, ownerTokenId ? [ownerTokenId] : []);
   }
 
   public async getTaskDetail(taskId: string): Promise<unknown> {

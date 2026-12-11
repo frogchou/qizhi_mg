@@ -53,6 +53,16 @@ describe('task artifact download API', () => {
     expect(download.headers['x-content-type-options']).toBe('nosniff');
   });
 
+  it('allows a valid user token with the full artifact URL to download another owner’s artifact', async () => {
+    const issued = await app.inject({method:'POST',url:'/v1/tokens',headers:{authorization:`Bearer ${token}`},
+      payload:{role:'user',name:'下载测试',purpose:'',enabled:true,expiresAt:null,datasetIds:[]}});
+    const headers = {authorization:`Bearer ${issued.json().secret}`};
+    expect((await app.inject({method:'GET',url:'/v1/tasks/task-download',headers})).statusCode).toBe(404);
+    const download = await app.inject({method:'GET',url:'/v1/tasks/task-download/artifacts/artifact-download',headers});
+    expect(download.statusCode).toBe(200);
+    expect(download.body).toBe('presentation binary');
+  });
+
   it('rejects anonymous and cross-task artifact reads', async () => {
     const anonymous = await app.inject({ method: 'GET', url: '/v1/tasks/task-download/artifacts/artifact-download' });
     expect(anonymous.statusCode).toBe(401);

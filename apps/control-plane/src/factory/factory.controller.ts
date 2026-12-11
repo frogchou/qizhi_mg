@@ -1,6 +1,7 @@
+import type { ConsoleToken } from '../config/console-tokens.js';
 import { Controller, Get, Header, Inject, Query, Res, UseGuards } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
-import { AdminAuthGuard } from '../config/auth.guard.js';
+import { AdminAuthGuard, CurrentToken, TokenAuthGuard } from '../config/auth.guard.js';
 import { FactoryService } from './factory.service.js';
 import type { FactoryQuery } from './factory-query.js';
 
@@ -9,15 +10,8 @@ import type { FactoryQuery } from './factory-query.js';
 export class FactoryController {
   constructor(@Inject(FactoryService) private readonly factory: FactoryService) {}
 
-  @Get('overview') overview() { return this.factory.overview(); }
   @Get('agents') agents(@Query() query: FactoryQuery) { return this.factory.list('agents',query); }
-  @Get('tasks') tasks(@Query() query: FactoryQuery) { return this.factory.list('tasks',query); }
-  @Get('quality') quality(@Query() query: FactoryQuery) { return this.factory.list('quality',query); }
-  @Get('assets') assets(@Query() query: FactoryQuery) { return this.factory.assets(query); }
-  @Get('runtimes') runtimes(@Query() query: FactoryQuery) { return this.factory.runtimes(query); }
   @Get('sources') sources(@Query() query: FactoryQuery) { return this.factory.list('sources',query); }
-  @Get('monitor') monitor(@Query() query: FactoryQuery) { return this.factory.list('monitor',query); }
-  @Get('deliveries') deliveries(@Query() query: FactoryQuery) { return this.factory.list('deliveries',query); }
 
   @Get('changes')
   @Header('Cache-Control', 'private, no-store')
@@ -27,5 +21,33 @@ export class FactoryController {
     reply.raw.once('close', closed);
     try { return await this.factory.changesAfter(query,cancellation.signal); }
     finally { reply.raw.removeListener('close', closed); }
+  }
+}
+
+@Controller('/v1/factory')
+@UseGuards(TokenAuthGuard)
+export class FactoryReadController {
+  constructor(@Inject(FactoryService) private readonly factory: FactoryService) {}
+
+  @Get('overview') overview(@CurrentToken() token: ConsoleToken) {
+    return this.factory.overview(token.role === 'user' ? token : undefined);
+  }
+  @Get('assets') assets(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.assets(query, token.role === 'user' ? token : undefined);
+  }
+  @Get('runtimes') runtimes(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.runtimes(query, token.role === 'user' ? token.id : undefined);
+  }
+  @Get('tasks') tasks(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.list('tasks',query, token.role === 'user' ? token.id : undefined);
+  }
+  @Get('quality') quality(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.list('quality',query,token.role === 'user' ? token.id : undefined);
+  }
+  @Get('monitor') monitor(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.list('monitor',query, token.role === 'user' ? token.id : undefined);
+  }
+  @Get('deliveries') deliveries(@Query() query: FactoryQuery, @CurrentToken() token: ConsoleToken) {
+    return this.factory.list('deliveries',query, token.role === 'user' ? token.id : undefined);
   }
 }

@@ -1,4 +1,6 @@
 import './task-capabilities.css';
+import { loadDatasets } from './KnowledgeAccess';
+import type { TaskApi } from './RetryFailedNode';
 import {useState} from 'react';
 
 export type CapabilityOption = {capability:string;displayName:string;description?:string;defaultDelegation:boolean};
@@ -26,19 +28,13 @@ export function CapabilityHistory({calls}:{calls:CapabilityCall[]}) {
 }
 
 type Dataset = {id:string;name:string};
-export function DatasetScope({api,selection,change}:{api:<T>(path:string)=>Promise<T>;selection:string[]|undefined;change:(ids:string[]|undefined)=>void}) {
+export function DatasetScope({api,selection,change}:{api:TaskApi;selection:string[]|undefined;change:(ids:string[]|undefined)=>void}) {
   const [options,setOptions]=useState<Dataset[]>([]);
   const [status,setStatus]=useState('');
   async function load() {
     setStatus('正在读取知识库目录…');
     try {
-      const all:Dataset[]=[];
-      let page:{items:Dataset[];connection?:{status:string;message:string}};
-      do {
-        page=await api('/v1/factory/assets?limit=100&offset='+all.length);
-        if(page.connection?.status!=='connected') throw new Error(page.connection?.message||'知识库目录不可用。');
-        all.push(...page.items);
-      } while(page.items.length===100);
+      const all = await loadDatasets(api);
       setOptions(all);setStatus(all.length?'':'暂无可用知识库。');
     } catch(e) {setStatus(e instanceof Error?e.message:'知识库目录不可用。');}
   }

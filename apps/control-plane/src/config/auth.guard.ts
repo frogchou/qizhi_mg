@@ -1,22 +1,56 @@
-import { CanActivate, ExecutionContext, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, createParamDecorator, ExecutionContext, ForbiddenException, Inject, Injectable, SetMetadata } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { ConsoleTokens, type ConsoleToken } from './console-tokens.js';
+export { ADMIN_TOKEN_HASH } from './console-tokens.js';
 
-export const ADMIN_TOKEN_HASH = Symbol('ADMIN_TOKEN_HASH');
+type ConsoleRequest = { headers: { authorization?: string }; principal: ConsoleToken; params: {taskId?:string; id?:string} };
+export const CurrentToken = createParamDecorator((_: unknown, context: ExecutionContext) =>
+  context.switchToHttp().getRequest<ConsoleRequest>().principal);
 
 @Injectable()
-export class AdminAuthGuard implements CanActivate {
-  public constructor(@Inject(ADMIN_TOKEN_HASH) private readonly expectedHash: string) {}
+export class TokenAuthGuard implements CanActivate {
+  constructor(@Inject(ConsoleTokens) protected readonly tokens: ConsoleTokens) {}
+  async canActivate(context: ExecutionContext) {
+    const request = context.switchToHttp().getRequest<ConsoleRequest>();
+    request.principal = await this.tokens.authenticate(request.headers.authorization);
+    return true;
+  }
+}
+@Injectable()
+export class AdminAuthGuard extends TokenAuthGuard {
+  async canActivate(context: ExecutionContext) {
+    await super.canActivate(context);
+    if (context.switchToHttp().getRequest<ConsoleRequest>().principal.role !== 'admin') throw new ForbiddenException('此操作需要管理员权限。');
+    return true;
+  }
+}
 
-  public canActivate(context: ExecutionContext): boolean {
-    const authorization = context.switchToHttp().getRequest<{ headers: Record<string, string | undefined> }>().headers.authorization;
-    const token = authorization?.match(/^Bearer (.+)$/i)?.[1];
-    if (!token || !matchesHash(token, this.expectedHash)) throw new UnauthorizedException('Administrator bearer token required.');
+@Injectable()
+export class TransactionAccessGuard extends TokenAuthGuard {
+  async canActivate(context: ExecutionContext) {
+    await super.canActivate(context);
+    const {principal, params} = context.switchToHttp().getRequest<ConsoleRequest>();
+    if (params.id && principal.role === 'user') await this.tokens.checkTransaction(principal.id, params.id);
+    return true;
+  }
+}
+
+const sharedDownload = Symbol('shared-download');
+export const SharedDownload = () => SetMetadata(sharedDownload, true);
+@Injectable()
+export class TaskAccessGuard implements CanActivate {
+  constructor(@Inject(ConsoleTokens) private tokens: ConsoleTokens, @Inject(Reflector) private reflector: Reflector) {}
+  async canActivate(context: ExecutionContext) {
+    const request = context.switchToHttp().getRequest<ConsoleRequest>();
+    if (request.params.taskId && !this.reflector.get(sharedDownload, context.getHandler()))
+      await this.tokens.checkTask(request.principal, request.params.taskId);
     return true;
   }
 }
 
 export function matchesHash(token: string, expectedHash: string): boolean {
-  const actual = Buffer.from(createHash('sha256').update(token).digest('hex'), 'hex');
+  const actual = createHash('sha256').update(token).digest();
   const expected = Buffer.from(expectedHash, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }

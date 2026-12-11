@@ -47,8 +47,8 @@ export class TransactionsService implements OnApplicationBootstrap, OnModuleDest
     }
   }
 
-  async list(): Promise<FactoryTransaction[]> {
-    return this.db.query(`SELECT ${fields} FROM factory_transactions WHERE test_candidate_id IS NULL ORDER BY updated_at DESC,id`);
+  async list(owner?: string): Promise<FactoryTransaction[]> {
+    return this.db.query(`SELECT ${fields} FROM factory_transactions WHERE test_candidate_id IS NULL ${owner ? 'AND owner_token_id=$1' : ''} ORDER BY updated_at DESC,id`,owner ? [owner] : []);
   }
 
   /** The candidate owns this durable test history across independent trial requests and restarts. */
@@ -73,12 +73,12 @@ export class TransactionsService implements OnApplicationBootstrap, OnModuleDest
     return id;
   }
 
-  async create(raw: unknown) {
+  async create(raw: unknown, owner?: string) {
     const draft = await initializeTransaction(this.runner,raw);
     const id = randomUUID();
     await this.db.transaction(async db=>{
-      await db.query('INSERT INTO factory_transactions(id,name,description,directories) VALUES($1,$2,$3,$4::jsonb)',
-        [id,draft.name,draft.description,JSON.stringify([...systemDirectories,...draft.directories])]);
+      await db.query('INSERT INTO factory_transactions(id,name,description,directories,owner_token_id) VALUES($1,$2,$3,$4::jsonb,$5)',
+        [id,draft.name,draft.description,JSON.stringify([...systemDirectories,...draft.directories]),owner ?? null]);
       await this.addMemory(db,id,'initialized','已建立事务：'+draft.name,'active',
         {originalDescription:draft.brief,description:draft.description,directories:[...systemDirectories,...draft.directories]});
     });

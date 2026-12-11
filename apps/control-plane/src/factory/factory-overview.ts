@@ -4,17 +4,28 @@ import { activeAttempt, activelyManaged, currentLineAttempt, currentPlan, lineAt
 import { qualityTotals } from './factory-quality.js';
 import type { FactoryDatasets } from './factory-resources.js';
 
-async function counts(db: EntityManager, sql: string): Promise<Record<string, number>> {
-  const [row] = await db.query<Record<string, string | number>[]>(sql);
+// Every task-derived relation used by the shared snapshot is restricted before aggregation.
+function ownerRelations(owner?: string) {
+  if (!owner) return '';
+  return `WITH tasks AS (SELECT * FROM tasks WHERE owner_token_id=$1),
+    task_activity_events AS (SELECT * FROM task_activity_events WHERE task_id IN (SELECT id FROM tasks)),
+    task_inputs AS (SELECT * FROM task_inputs WHERE task_id IN (SELECT id FROM tasks)),
+    task_artifacts AS (SELECT * FROM task_artifacts WHERE task_id IN (SELECT id FROM tasks)),
+    task_plans AS (SELECT * FROM task_plans WHERE task_id IN (SELECT id FROM tasks)),
+    agent_versions AS (SELECT * FROM agent_versions WHERE status='ready') `;
+}
+async function counts(db: EntityManager, sql: string, owner?: string): Promise<Record<string, number>> {
+  const [row] = await db.query<Record<string, string | number>[]>(ownerRelations(owner) + sql, owner ? [owner] : []);
   return Object.fromEntries(Object.entries(row).map(([key,value]) => [key,Number(value)]));
 }
 
-export const localAssetCounts = (db: EntityManager) => counts(db,`SELECT
+export const localAssetCounts = (db: EntityManager, owner?: string) => counts(db,`SELECT
   (SELECT count(*) FROM task_inputs) AS inputs,(SELECT count(*) FROM task_artifacts) AS artifacts,
-  (SELECT count(*) FROM tasks WHERE workspace_path <> '') AS sessions`);
+  (SELECT count(*) FROM tasks WHERE workspace_path <> '') AS sessions`,owner);
 
-export async function overviewFacts(db: EntityManager) {
-  const task = await counts(db,`SELECT count(*) AS tasks,count(*) FILTER (WHERE state='received') AS received,
+export async function overviewFacts(db: EntityManager, owner?: string) {
+  const aggregate = (sql: string) => counts(db,sql,owner);
+  const task = await aggregate(`SELECT count(*) AS tasks,count(*) FILTER (WHERE state='received') AS received,
     count(*) FILTER (WHERE state='planning') AS planning,count(*) FILTER (WHERE state='planned') AS planned,
     count(*) FILTER (WHERE ${activelyManaged}) AS "activeTasks",count(*) FILTER (WHERE state='running') AS running,
     count(*) FILTER (WHERE state='awaiting_user_input') AS "awaitingUserInput",count(*) FILTER (WHERE state='awaiting_review') AS "awaitingReview",
@@ -23,26 +34,26 @@ export async function overviewFacts(db: EntityManager) {
     count(*) FILTER (WHERE state='accepted') AS accepted,count(*) FILTER (WHERE source_system IS NULL) AS unknown,
     count(*) FILTER (WHERE source_system='qizhi_desktop') AS "qizhiDesktop",count(*) FILTER (WHERE source_system='api') AS api,
     count(*) FILTER (WHERE source_system='console') AS console FROM tasks t`);
-  const versions = await counts(db,`SELECT count(DISTINCT agent_id) AS agents,count(*) FILTER (WHERE status='ready') AS "readyVersions",
+  const versions = await aggregate(`SELECT count(DISTINCT agent_id) AS agents,count(*) FILTER (WHERE status='ready') AS "readyVersions",
     count(*) FILTER (WHERE status='pending_review') AS "pendingReviewVersions",count(*) FILTER (WHERE status='offline') AS "offlineVersions",
     count(DISTINCT manifest->>'runtime') FILTER (WHERE status='ready') AS "readyRuntimes" FROM agent_versions WHERE status<>'deleted'`);
-  const line = await counts(db,`SELECT (SELECT count(*) ${lineAttemptsFrom} WHERE ${currentLineAttempt}) AS "runningInstances",
+  const line = await aggregate(`SELECT (SELECT count(*) ${lineAttemptsFrom} WHERE ${currentLineAttempt}) AS "runningInstances",
     count(*) AS "runningNodes",count(DISTINCT n.agent_id) AS "runningAgents",
     count(DISTINCT t.id) AS "activeTasks",count(*) FILTER (WHERE n.capability='knowledge.retrieve') AS "retrievingNodes"
     FROM task_nodes n JOIN task_plans p ON n.plan_id=p.id JOIN tasks t ON p.task_id=t.id
     WHERE ${currentPlan} AND n.state='running' AND t.state IN ('planned','running','awaiting_user_input','stopping')`);
-  const jobs = await counts(db,`SELECT count(*) AS attempts,count(*) FILTER (WHERE ${activeAttempt}) AS active,
+  const jobs = await aggregate(`SELECT count(*) AS attempts,count(*) FILTER (WHERE ${activeAttempt}) AS active,
     count(*) FILTER (WHERE j.state='leased' AND n.state='running' AND t.state IN ('planned','running') AND
       ((j.last_heartbeat_at IS NULL AND j.created_at < now()-interval '20 seconds') OR j.last_heartbeat_at < now()-interval '45 seconds')) AS "staleInstances"
     FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id JOIN task_plans p ON p.id=n.plan_id JOIN tasks t ON t.id=p.task_id`);
-  const events = await counts(db,`SELECT count(*) AS events,count(*) FILTER (WHERE kind='agent_heartbeat') AS heartbeats,
+  const events = await aggregate(`SELECT count(*) AS events,count(*) FILTER (WHERE kind='agent_heartbeat') AS heartbeats,
     count(*) FILTER (WHERE kind='agent_liveness_lost') AS "livenessLost" FROM task_activity_events`);
-  const extra = await counts(db,`SELECT (SELECT count(*) FROM task_plans) AS plans,
+  const extra = await aggregate(`SELECT (SELECT count(*) FROM task_plans) AS plans,
     (SELECT count(*) FROM tasks t WHERE t.state='accepted' AND EXISTS(SELECT 1 FROM task_artifacts a WHERE a.task_id=t.id)) AS "withArtifacts",
     (SELECT count(*) FROM task_artifacts a JOIN tasks t ON t.id=a.task_id WHERE t.state='accepted') AS "acceptedArtifacts"`);
-  const quality = await counts(db,qualityTotals);
-  const assets = await localAssetCounts(db);
-  const recent = await db.query<ActivityRow[]>(`SELECT ${activityColumns} FROM task_activity_events e ORDER BY e.id DESC LIMIT 3`);
+  const quality = await aggregate(qualityTotals);
+  const assets = await localAssetCounts(db,owner);
+  const recent = await db.query<ActivityRow[]>(ownerRelations(owner) + `SELECT ${activityColumns} FROM task_activity_events e ORDER BY e.id DESC LIMIT 3`,owner ? [owner] : []);
   return { task, versions, line, jobs, events, extra, quality, assets, recentActivities: recent.map(activity), observedAt: new Date().toISOString() };
 }
 

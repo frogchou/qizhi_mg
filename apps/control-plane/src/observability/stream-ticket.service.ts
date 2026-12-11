@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-type StreamTicket = { taskId: string; expiresAt: number };
+type StreamTicket = { taskId: string; tokenId: string; expiresAt: number };
 
 /** Short-lived, single-use credentials for EventSource, which cannot send Bearer headers. */
 export class StreamTicketService {
@@ -11,23 +11,23 @@ export class StreamTicketService {
     this.ttlMs = options.ttlMs ?? 60_000;
   }
 
-  public issue(taskId: string): { ticket: string; expiresAt: string } {
+  public issue(taskId: string, tokenId: string): { ticket: string; expiresAt: string } {
     this.clearExpired();
     const ticket = randomBytes(32).toString('base64url');
     const expiresAt = Date.now() + this.ttlMs;
-    this.tickets.set(ticket, { taskId, expiresAt });
+    this.tickets.set(ticket, { taskId, tokenId, expiresAt });
     return { ticket, expiresAt: new Date(expiresAt).toISOString() };
   }
 
-  public consume(ticket: string, taskId: string): boolean {
+  public consume(ticket: string, taskId: string): string | undefined {
     const record = this.tickets.get(ticket);
     if (!record || record.expiresAt <= Date.now()) {
       this.tickets.delete(ticket);
-      return false;
+      return undefined;
     }
-    if (record.taskId !== taskId) return false;
+    if (record.taskId !== taskId) return undefined;
     this.tickets.delete(ticket);
-    return true;
+    return record.tokenId;
   }
 
   private clearExpired(): void {

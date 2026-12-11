@@ -41,8 +41,9 @@ export async function sources(db: EntityManager, query: FactoryQuery, paging: Pa
   return { items: all.slice(paging.offset, paging.offset + paging.limit), total: all.length, ...paging, observedAt: new Date().toISOString() };
 }
 
-export function tasks(db: EntityManager, query: FactoryQuery, paging: Page) {
+export function tasks(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
+  c.equals('t.owner_token_id',owner);
   c.equals('t.id',filter(query,'taskId'));
   c.equals('t.state',filter(query,'state'));
   c.equals("coalesce(t.source_system,'unknown')",filter(query,'sourceSystem'));
@@ -120,8 +121,9 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     from, 'a.id,v.created_at DESC,v.id', c, paging);
 }
 
-export function quality(db: EntityManager, query: FactoryQuery, paging: Page) {
+export function quality(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
+  if (owner) c.terms.push('q.id IN (SELECT id FROM tasks WHERE owner_token_id=' + c.bind(owner) + ')');
   c.equals('q.id',filter(query,'taskId'));
   const status = filter(query,'status');
   if (status === 'pending_quality') c.terms.push("q.status IN ('pending_review','checking')");
@@ -131,12 +133,13 @@ export function quality(db: EntityManager, query: FactoryQuery, paging: Page) {
   return readPage(db, 'q.*', 'FROM (' + qualityProjection + ') q', `(q.status='pending_review') DESC,q."updatedAt" DESC,q.id`, c, paging);
 }
 
-export async function monitor(db: EntityManager, query: FactoryQuery, paging: Page) {
+export async function monitor(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
+  c.equals('t.owner_token_id',owner);
   c.equals('e.task_id',filter(query,'taskId'));
   c.equals('e.kind',filter(query,'kind'));
   c.equals('e.source',filter(query,'source'));
-  const result = await readPage<ActivityRow>(db, activityColumns, 'FROM task_activity_events e', 'e.id DESC', c, paging);
+  const result = await readPage<ActivityRow>(db, activityColumns, owner ? 'FROM task_activity_events e JOIN tasks t ON t.id=e.task_id' : 'FROM task_activity_events e', 'e.id DESC', c, paging);
   return { ...result, items: result.items.map(activity) };
 }
 
@@ -144,8 +147,9 @@ export const activeAttempt = "j.state IN ('leased','stopping')";
 export const attemptsFrom = `FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id JOIN task_plans p ON p.id=n.plan_id
   JOIN tasks t ON t.id=p.task_id LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version`;
 
-export function productionLineInstances(db: EntityManager, paging: Page) {
+export function productionLineInstances(db: EntityManager, paging: Page, owner?: string) {
   const conditions = new Conditions();
+  conditions.equals('t.owner_token_id',owner);
   conditions.terms.push(currentLineAttempt);
   const from = `${lineAttemptsFrom}
     LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
@@ -167,8 +171,9 @@ export type RuntimeRow = {
   runtime: string | null; state: string; unitName: string | null; lastHeartbeatAt: Date | null;
   createdAt: Date; updatedAt: Date; attemptNumber: number;
 };
-export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page) {
+export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
+  c.equals('t.owner_token_id',owner);
   c.equals('n.agent_id',filter(query,'agentId'));
   c.equals('n.agent_version',filter(query,'version'));
   c.equals('t.id',filter(query,'taskId'));
@@ -182,26 +187,27 @@ export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page
   return readPage<RuntimeRow>(db, columns, attemptsFrom, '(' + activeAttempt + ') DESC,j.created_at DESC,j.id DESC', c, paging);
 }
 
-export function runtimeInventory(db: EntityManager) {
+export function runtimeInventory(db: EntityManager, owner?: string) {
   // Codex is also the configured control-plane planner; provider execution is evidenced by its own status events.
   return db.query(`WITH ready AS (
     SELECT manifest->>'runtime' AS runtime,count(*)::integer AS versions FROM agent_versions WHERE status='ready' GROUP BY 1
   ), jobs AS (
     SELECT v.manifest->>'runtime' AS runtime,count(*)::integer AS jobs,count(*) FILTER (WHERE ${activeAttempt})::integer AS active
-      ${attemptsFrom} GROUP BY 1
+      ${attemptsFrom} ${owner ? 'WHERE t.owner_token_id=$1' : ''} GROUP BY 1
   ), planner AS (
-    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' AND EXISTS(
+    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' ${owner ? 'AND t.owner_token_id=$1' : ''} AND EXISTS(
       SELECT 1 FROM task_activity_events e WHERE e.task_id=t.id AND e.kind='planning_codex_status')
   ), runtimes AS (SELECT 'codex' AS runtime UNION SELECT runtime FROM ready UNION SELECT runtime FROM jobs)
     SELECT coalesce(r.runtime,'unknown') AS id, CASE r.runtime WHEN 'codex' THEN 'Codex' WHEN 'native' THEN 'Native' WHEN 'pi' THEN 'Pi'
       ELSE coalesce(r.runtime,'运行时未记录') END AS name,coalesce(ready.versions,0) AS "readyVersionCount",coalesce(jobs.jobs,0) AS "attemptCount",
       coalesce(jobs.active,0) AS "activeCount",CASE WHEN r.runtime='codex' THEN planner.n ELSE 0 END AS "planningCount"
       FROM runtimes r CROSS JOIN planner LEFT JOIN ready ON ready.runtime IS NOT DISTINCT FROM r.runtime
-      LEFT JOIN jobs ON jobs.runtime IS NOT DISTINCT FROM r.runtime ORDER BY id`);
+      LEFT JOIN jobs ON jobs.runtime IS NOT DISTINCT FROM r.runtime ORDER BY id`,owner ? [owner] : []);
 }
 
-export async function deliveries(db: EntityManager, query: FactoryQuery, paging: Page) {
+export async function deliveries(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
   const c = new Conditions();
+  c.equals('t.owner_token_id',owner);
   c.terms.push("t.state='accepted'");
   c.equals('t.id',filter(query,'taskId'));
   const page = await readPage<{id:string}>(db, `t.id,t.id AS "taskId",t.goal,t.state,t.acceptance_mode AS "acceptanceMode",t.updated_at AS "updatedAt"`,

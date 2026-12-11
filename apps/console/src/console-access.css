@@ -1,0 +1,13 @@
+.access-panel { background: white; padding: clamp(16px,3vw,32px); border-radius: 12px; min-width: 0; }
+.access-panel header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.access-panel h2 { margin: 0 0 12px; font-size: 22px; }
+.access-panel form { display: grid; gap: 14px; max-width: 600px; margin: 18px 0; }
+.access-panel label { display: grid; gap: 5px; font-size: 14px; }
+.access-panel input:not([type=checkbox]), .access-panel select { width: 100%; padding: 8px; border: 1px solid #bbc7d3; border-radius: 5px; font: inherit; }
+.access-panel .access-check { display: flex; align-items: center; gap: 8px; }
+.access-panel fieldset { border: 1px solid #d1dbe5; padding: 12px; }
+.access-panel form > button { justify-self: start; }
+.token-table { overflow-x: auto; margin-top: 18px; }
+.token-table table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.token-table th,.token-table td { text-align: left; padding: 10px; border-bottom: 1px solid #dce3ea; overflow-wrap: anywhere; }
+.knowledge-hit p { white-space: pre-wrap; overflow-wrap: anywhere; }

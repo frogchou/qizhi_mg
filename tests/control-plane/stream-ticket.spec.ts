@@ -6,11 +6,11 @@ import { StreamTicketService } from '../../apps/control-plane/src/observability/
 describe('task stream tickets', () => {
   it('scopes a one-time ticket to one task and refuses reuse or a different task', () => {
     const tickets = new StreamTicketService({ ttlMs: 60_000 });
-    const { ticket } = tickets.issue('task-a');
+    const { ticket } = tickets.issue('task-a','token-1');
 
-    expect(tickets.consume(ticket, 'task-b')).toBe(false);
-    expect(tickets.consume(ticket, 'task-a')).toBe(true);
-    expect(tickets.consume(ticket, 'task-a')).toBe(false);
+    expect(tickets.consume(ticket, 'task-b')).toBeUndefined();
+    expect(tickets.consume(ticket, 'task-a')).toBe('token-1');
+    expect(tickets.consume(ticket, 'task-a')).toBeUndefined();
   });
 
   it('writes a snapshot and ordered replay to an SSE response before subscribing for live activity', async () => {
@@ -23,12 +23,11 @@ describe('task stream tickets', () => {
     };
     const publisher = { subscribe: vi.fn().mockReturnValue(() => undefined) };
     const writes: string[] = [];
-    const request = { headers: {}, raw: { once: vi.fn() } };
-    const response = { hijack: vi.fn(), raw: { writeHead: vi.fn(), write: vi.fn((chunk: string) => writes.push(chunk)) } };
-    const { ticket } = tickets.issue('task-a');
-    const controller = new TaskEventStreamController(activities as any, publisher as any, tickets);
+    const response = { hijack: vi.fn(), raw: { once: vi.fn(), writeHead: vi.fn(), write: vi.fn((chunk: string) => writes.push(chunk)) } };
+    const { ticket } = tickets.issue('task-a','token-1');
+    const controller = new TaskEventStreamController(activities as any, publisher as any, tickets, { byId: async () => ({id:'token-1'}), watch: () => () => undefined } as any);
 
-    await controller.stream('task-a', ticket, undefined, request as any, response as any);
+    await controller.stream('task-a', ticket, undefined, response as any);
 
     expect((response.raw.writeHead as ReturnType<typeof vi.fn>).mock.calls[0][1]['content-type']).toContain('text/event-stream');
     expect(writes.join('')).toContain('event: snapshot');

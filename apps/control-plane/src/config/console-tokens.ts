@@ -1,0 +1,93 @@
+import { BadRequestException, Inject, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import type { DataSource } from 'typeorm';
+import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
+
+export const ADMIN_TOKEN_HASH = Symbol('ADMIN_TOKEN_HASH');
+export type ConsoleToken = {
+  id: string; role: 'admin' | 'user'; name: string; purpose: string;
+  expiresAt: Date | null; enabled: boolean; datasetIds: string[]; status: 'active' | 'expired' | 'disabled';
+};
+const fields = `id, role, name, purpose, expires_at AS "expiresAt", enabled, dataset_ids AS "datasetIds",
+  CASE WHEN NOT enabled THEN 'disabled' WHEN expires_at <= now() THEN 'expired' ELSE 'active' END AS status`;
+function digest(secret: string) { return createHash('sha256').update(secret).digest('hex'); }
+
+function settings(body: Record<string,unknown>) {
+  if (!body || typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 100 ||
+      typeof body.purpose !== 'string' || /\u0000/.test(body.name + body.purpose) || body.purpose.length > 500 || typeof body.enabled !== 'boolean')
+    throw new BadRequestException('请检查使用者名称、用途和启用状态。');
+  if (body.expiresAt !== null && (typeof body.expiresAt !== 'string' ||
+      !/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(body.expiresAt) || !Number.isFinite(Date.parse(body.expiresAt))))
+    throw new BadRequestException('有效期须为带时区的日期时间。');
+  if (!Array.isArray(body.datasetIds) || body.datasetIds.length > 4096 || body.datasetIds.some(id =>
+      typeof id !== 'string' || id.startsWith('system:') || !/^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/.test(id) || id.length > 160))
+    throw new BadRequestException('请选择具体知识库。');
+  return [body.name.trim(), body.purpose.trim(), typeof body.expiresAt === 'string' ? new Date(body.expiresAt) : null, body.enabled, [...new Set(body.datasetIds)]];
+}
+
+@Injectable()
+export class ConsoleTokens {
+  private readonly changes = new EventEmitter().setMaxListeners(0);
+  constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private db: DataSource,
+              @Inject(ADMIN_TOKEN_HASH) private adminHash: string) {}
+
+  async authenticate(header?: string): Promise<ConsoleToken> {
+    const secret = header?.match(/^Bearer (.+)$/i)?.[1];
+    if (!secret) throw new UnauthorizedException('请输入访问令牌。');
+    const hash = digest(secret);
+    const bootstrap = hash === this.adminHash.toLowerCase();
+    const [token] = await this.db.query<ConsoleToken[]>(`SELECT ${fields} FROM console_tokens WHERE ${bootstrap ? 'id=$1' : 'secret_hash=$1'}`, [bootstrap ? 'bootstrap-admin' : hash]);
+    return this.active(token);
+  }
+
+  async byId(id: string) {
+    const [token] = await this.db.query<ConsoleToken[]>(`SELECT ${fields} FROM console_tokens WHERE id=$1`, [id]);
+    return this.active(token);
+  }
+  private active(token?: ConsoleToken) {
+    if (token?.status !== 'active') throw new UnauthorizedException('令牌无效、已停用或已到期。');
+    return token;
+  }
+  async checkTask(token: ConsoleToken, taskId: string) {
+    if (token.role === 'admin') return;
+    const rows = await this.db.query('SELECT 1 FROM tasks WHERE id=$1 AND owner_token_id=$2', [taskId, token.id]);
+    if (!rows.length) throw new NotFoundException('工单不存在。');
+  }
+  async checkTransaction(owner: string, id: string) {
+    const rows = await this.db.query('SELECT 1 FROM factory_transactions WHERE owner_token_id=$1 AND id::text=lower($2) AND test_candidate_id IS NULL',[owner,id]);
+    if (!rows.length) throw new NotFoundException('事务不存在。');
+  }
+  list(): Promise<ConsoleToken[]> {
+    return this.db.query(`SELECT ${fields} FROM console_tokens ORDER BY created_at, id`);
+  }
+  async create(body: Record<string,unknown>) {
+    const values = settings(body);
+    if (body.role !== 'user' && body.role !== 'admin') throw new BadRequestException('未知令牌角色。');
+    const secret = 'mg_' + randomBytes(32).toString('base64url');
+    const [token] = await this.db.query(`INSERT INTO console_tokens (name,purpose,expires_at,enabled,dataset_ids,id,role,secret_hash)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${fields}`, [...values,randomUUID(),body.role,digest(secret)]);
+    return { token, secret };
+  }
+  async update(id: string, body: Record<string,unknown>) {
+    const values = settings(body);
+    // A CTE gives TypeORM a normal result set for RETURNING.
+    const [token] = await this.db.query(`WITH updated AS (UPDATE console_tokens SET name=$1,purpose=$2,expires_at=$3,
+      enabled=$4,dataset_ids=$5 WHERE id=$6 RETURNING *) SELECT ${fields} FROM updated`, [...values,id]);
+    if (!token) throw new NotFoundException('令牌不存在。');
+    this.changes.emit(id);
+    return token;
+  }
+  watch(token: ConsoleToken, close: () => void) {
+    let timer: NodeJS.Timeout | undefined;
+    const schedule = () => {
+      if (!token.expiresAt) return;
+      const remaining = token.expiresAt.getTime() - Date.now();
+      if (remaining <= 0) close();
+      else timer = setTimeout(schedule, Math.min(remaining, 2147483647));
+    };
+    this.changes.once(token.id, close);
+    schedule();
+    return () => { clearTimeout(timer); this.changes.off(token.id, close); };
+  }
+}

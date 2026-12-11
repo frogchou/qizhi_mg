@@ -3,6 +3,8 @@ import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useS
 import './task-activity.css';
 import './task-inputs.css';
 import './task-delivery.css';
+import { TokenManagement, type AccessToken } from './TokenManagement';
+import { KnowledgeAccess } from './KnowledgeAccess';
 import { DeliveryBody } from './DeliveryBody';
 import { AgentAssembly } from './AgentAssembly';
 import { RetryFailedNode, type TaskApi } from './RetryFailedNode';
@@ -39,10 +41,29 @@ type TaskDetail = {
 
 export function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem('mg-admin-token') ?? '');
-  const [draftToken, setDraftToken] = useState(token);
+  const [draftToken, setDraftToken] = useState('');
+  const [loginNotice,setLoginNotice] = useState('');
+  const logout = useCallback((previous:string, message = '') => {
+    if (sessionStorage.getItem('mg-admin-token') !== previous) return;
+    sessionStorage.removeItem('mg-admin-token');
+    setToken(''); setDraftToken(''); setLoginNotice(message);
+  },[]);
+  if (!token) return <LoginScreen draftToken={draftToken} notice={loginNotice} onDraftTokenChange={setDraftToken} onSubmit={event => {
+    event.preventDefault();
+    const next = draftToken.trim();
+    if (!next) return;
+    sessionStorage.setItem('mg-admin-token',next);
+    setToken(next); setDraftToken(''); setLoginNotice('');
+  }}/>;
+  return <SignedInConsole key={token} token={token} logout={logout}/>;
+}
+
+function SignedInConsole({token,logout}: {token:string;logout:(token:string,message?:string)=>void}) {
+  const [identity,setIdentity] = useState<AccessToken|null>(null);
+  const admin = identity?.role === 'admin';
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [page,setPage] = useState<'tasks'|'assembly'>('tasks');
+  const [page,setPage] = useState<'tasks'|'assembly'|'tokens'|'knowledge'>('tasks');
   const [options,setOptions] = useState<CapabilityOption[]>([]);
   const [scope,setScope] = useState<string[]|undefined>();
   const [datasetScope,setDatasetScope] = useState<string[]|undefined>();
@@ -63,14 +84,18 @@ export function App() {
     const hasJsonBody = options?.body !== undefined && options.body !== null && !(options.body instanceof FormData);
     const response = await fetch(path, { ...options, headers: { ...buildApiHeaders(token, hasJsonBody), ...(options?.headers ?? {}) } });
     if (response.status === 401) {
-      sessionStorage.removeItem('mg-admin-token');
-      setToken('');
-      throw new Error('管理令牌无效或已过期。');
+      logout(token,'令牌无效、已停用或已到期。');
+      throw new Error('请重新登录。');
     }
-    if (!response.ok) throw new Error((await response.text()) || `请求失败（${response.status}）`);
+    if (!response.ok) {
+      const message = await response.text();
+      let detail: string | undefined;
+      try { detail = JSON.parse(message).message; } catch { /* Non-JSON error response. */ }
+      throw new Error(detail || message || `请求失败（${response.status}）`);
+    }
     if (response.status === 204) return null as T;
     return response.json() as Promise<T>;
-  }, [token]);
+  }, [token,logout]);
 
   const updateDetail = useCallback(async (taskId: string, select = true) => {
     const next = await api<TaskDetail>(`/v1/tasks/${taskId}`);
@@ -89,7 +114,9 @@ export function App() {
   const refresh = useCallback(async (preferredTaskId?: string) => {
     if (!token) return;
     try {
-      const [nextTasks, nextAgents, nextOptions] = await Promise.all([api<Task[]>('/v1/tasks'), api<Agent[]>('/v1/agents'), api<CapabilityOption[]>('/v1/tasks/capability-options')]);
+      const principal = await api<AccessToken>('/v1/session');
+      setIdentity(principal);
+      const [nextTasks, nextAgents, nextOptions] = await Promise.all([api<Task[]>('/v1/tasks'), principal.role === 'admin' ? api<Agent[]>('/v1/agents') : [], api<CapabilityOption[]>('/v1/tasks/capability-options')]);
       setOptions(nextOptions);
       setTasks(nextTasks);
       setAgents(nextAgents);
@@ -264,36 +291,38 @@ export function App() {
   }
 
   const pendingAgents = useMemo(() => agents.filter((agent) => agent.status === 'pending_review'), [agents]);
-  if (!token) return <LoginScreen draftToken={draftToken} notice={notice} onDraftTokenChange={setDraftToken} onSubmit={(event) => {
-    event.preventDefault();
-    sessionStorage.setItem('mg-admin-token', draftToken.trim());
-    setToken(draftToken.trim());
-  }} />;
+  useEffect(() => {
+    if (!identity?.expiresAt) return;
+    const timer = window.setTimeout(() => {
+      void api<AccessToken>('/v1/session').then(setIdentity).catch(e=>setNotice(e.message));
+    }, Math.min(2147483647,Math.max(1,Date.parse(identity.expiresAt)-Date.now()+1)));
+    return () => window.clearTimeout(timer);
+  },[identity,api]);
 
   return <main className="console-shell">
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
-      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button></nav>
-      <div className="top-actions"><span className="online"><i />控制面在线</span><button className="text-button" onClick={() => { sessionStorage.removeItem('mg-admin-token'); setToken(''); }}>退出</button></div>
+      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
+      <div className="top-actions"><span className="online"><i />{identity?.name ?? '连接中'}</span><button className="text-button" onClick={() => logout(token)}>退出</button></div>
     </header>
 
     <aside className="task-sidebar">
       <div className="sidebar-heading"><h1>任务列表</h1><button className="primary-button compact" onClick={() => {setPage('tasks');requestAnimationFrame(()=>document.getElementById('goal')?.focus());}}>＋ 新建任务</button></div>
       <label className="search-placeholder"><span>⌕</span><input aria-label="筛选任务" placeholder="搜索任务（名称/编号/关键词）" /></label>
-      <div className="task-filter"><span>全部任务</span><span>最近更新</span></div>
+      <div className="task-filter"><span>{admin ? '全部任务' : '我的工单'}</span><span>最近更新</span></div>
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className="task-list">{tasks.map((task) => <button key={task.id} className={`task-card ${selectedId === task.id ? 'selected' : ''}`} onClick={() => {setPage('tasks');void loadDetail(task.id);}}>
         <strong>{task.goal}</strong><small><Status state={task.state} />{stateName(task.state)} · {formatTime(task.updatedAt)}</small>
       </button>)}{!tasks.length && <p className="empty-copy">尚无任务。提交第一条需求信号后将在此显示。</p>}</div>
-      <section className="agent-review"><div className="list-label">待审批智能体</div>{pendingAgents.map((agent) => <div className="agent-card" key={`${agent.agentId}-${agent.version}`}><div><strong>{agent.displayName}</strong><small>{agent.agentId} · {agent.version}</small></div><button className="outline-button" onClick={() => void approveAgent(agent)}>批准</button></div>)}{!pendingAgents.length && <p className="empty-copy">没有待审批的智能体版本。</p>}</section>
+      {admin && <section className="agent-review"><div className="list-label">待审批智能体</div>{pendingAgents.map((agent) => <div className="agent-card" key={`${agent.agentId}-${agent.version}`}><div><strong>{agent.displayName}</strong><small>{agent.agentId} · {agent.version}</small></div><button className="outline-button" onClick={() => void approveAgent(agent)}>批准</button></div>)}{!pendingAgents.length && <p className="empty-copy">没有待审批的智能体版本。</p>}</section>}
     </aside>
 
     <section className="execution-main">
-      {page==='assembly' ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
+      {page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
       <form className="new-task-form" onSubmit={submit}>
         <label htmlFor="goal">输入需求信号</label>
         <textarea id="goal" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="例如：基于知识库中的 438c 项目资料，生成一份项目介绍 PPT" />
-        <div className="task-input-picker"><label htmlFor="task-input-files" className="outline-button">＋ 附加本任务资料</label><input id="task-input-files" type="file" multiple onChange={addInputFiles} /><span>仅当前任务可见；提交后将冻结为任务快照。</span></div>
+        <div className="task-input-picker"><label htmlFor="task-input-files" className="outline-button">＋ 附加本任务资料</label><input id="task-input-files" type="file" multiple onChange={addInputFiles} /><span>提交后随工单保存。</span></div>
         {inputFiles.length > 0 && <ul className="pending-input-list">{inputFiles.map((file) => <li key={`${file.name}-${file.size}-${file.lastModified}`}><span>▣</span><div><strong>{file.name}</strong><small>{formatBytes(file.size)}</small></div><button type="button" className="text-button" disabled={loading} onClick={() => setInputFiles((current) => current.filter((item) => item !== file))}>移除</button></li>)}</ul>}
         {uploadStatus && <p className="upload-status" role="status">{uploadStatus}</p>}
         <TaskScope options={options} selected={scope} change={setScope}/>
@@ -406,7 +435,7 @@ function AgentConsole({ entries, onClose }: { entries: TaskPresentation['console
 function ArtifactPreview({ preview, onClose }: { preview: { fileName: string; content: string }; onClose: () => void }) { return <div className="agent-console-backdrop" role="presentation" onMouseDown={onClose}><section className="agent-console" role="dialog" aria-modal="true" aria-label="产物内容预览" onMouseDown={(event) => event.stopPropagation()}><header><div><strong>{preview.fileName}</strong><small>已认证读取的文本型交付物</small></div><button className="text-button" onClick={onClose}>关闭</button></header><pre className="console-output">{preview.content}</pre></section></div>; }
 
 export function LoginScreen({ draftToken, notice, onDraftTokenChange, onSubmit }: { draftToken: string; notice: string; onDraftTokenChange: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
-  return <main className="login"><section><div className="login-mark">◇</div><p className="eyebrow">企业级 AI 智能体编排控制台</p><h1>进入控制台</h1><p>输入管理员令牌以连接控制面。令牌仅保存在当前浏览器会话。</p>{notice && <p className="notice" role="status">{notice}</p>}<form onSubmit={onSubmit}><input aria-label="管理员令牌" type="password" value={draftToken} onChange={(event) => onDraftTokenChange(event.target.value)} placeholder="管理员令牌" autoFocus /><button className="primary-button">进入控制台</button></form></section></main>;
+  return <main className="login"><section><div className="login-mark">◇</div><p className="eyebrow">企业级 AI 智能体编排控制台</p><h1>进入控制台</h1><p>输入访问令牌以连接控制面。令牌仅保存在当前浏览器会话。</p>{notice && <p className="notice" role="status">{notice}</p>}<form onSubmit={onSubmit}><input aria-label="访问令牌" type="password" value={draftToken} onChange={(event) => onDraftTokenChange(event.target.value)} placeholder="访问令牌" autoFocus /><button className="primary-button">进入控制台</button></form></section></main>;
 }
 
 function EmptyExecution() { return <section className="empty-execution"><span>◇</span><h2>从一条需求信号开始</h2><p>中台会读取已经审核并就绪的智能体能力，生成可审计的任务图，并在这里展示每一个节点的实际执行状态。</p></section>; }

@@ -13,8 +13,10 @@ import { AssemblyPlatformTrialsController } from './assembly-platform/trials.con
 import type { DataSource } from 'typeorm';
 
 import { CodexCliRunner, type CodexRunner } from '../../../packages/codex-runtime/src/index.js';
-import { ADMIN_TOKEN_HASH, AdminAuthGuard } from './config/auth.guard.js';
-import { FactoryController } from './factory/factory.controller.js';
+import { TokensController, AccessController } from './config/tokens.controller.js';
+import { ConsoleTokens } from './config/console-tokens.js';
+import { ADMIN_TOKEN_HASH, AdminAuthGuard, TaskAccessGuard, TokenAuthGuard, TransactionAccessGuard } from './config/auth.guard.js';
+import { FactoryController, FactoryReadController } from './factory/factory.controller.js';
 import { FactoryService } from './factory/factory.service.js';
 import { FactoryReleaseController } from './registry/factory-releases.controller.js';
 import { InstanceEventsController } from './internal/instance-events.controller.js';
@@ -57,8 +59,8 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
-        TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
+      controllers: [TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+        TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryReadController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
         AssemblyPlatformAuthGuard,
         PlatformReleases,
@@ -86,7 +88,7 @@ export class AppModule {
           inject: [CONTROL_PLANE_DATA_SOURCE,TaskWorkspaceService,TaskArtifactService,CODEX_RUNNER,OperationalLogger] },
         { provide: CodexPlannerService, useFactory: (runner: CodexRunner, config: TaskRuntimeConfig) => new CodexPlannerService(runner, config.codexPlannerTimeoutMs), inject: [CODEX_RUNNER, TASK_RUNTIME_CONFIG] },
         { provide: ADMIN_TOKEN_HASH, useValue: options.adminTokenHash },
-        AdminAuthGuard,
+        ConsoleTokens, TokenAuthGuard, TaskAccessGuard, AdminAuthGuard, TransactionAccessGuard,
         RegistryService,
         { provide: AgentPackageDiscoveryService, useFactory: (registry: RegistryService, config: TaskRuntimeConfig) => new AgentPackageDiscoveryService(registry, { root: config.agentPackageRoot ?? join(process.cwd(), 'agents') }), inject: [RegistryService, TASK_RUNTIME_CONFIG] },
         CapabilityCatalogService,

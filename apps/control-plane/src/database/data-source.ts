@@ -27,11 +27,15 @@ import { AssemblyPlatformTrials1764432000000 } from './migrations/0022-assembly-
 import { ExternalAssemblyReceipt1764518400000 } from './migrations/0023-external-assembly-receipt';
 import { ManualAssemblySubmission1764604800000 } from './migrations/0024-manual-assembly-submission';
 
+import { ConsoleTokens1764691200000 } from './migrations/0025-console-tokens';
+
+import { TransactionOwner1764777600000 } from './migrations/0026-transaction-owner';
+
 export function createControlPlaneDataSource(databaseUrl: string): DataSource {
   return new DataSource({
     type: 'postgres',
     url: databaseUrl,
-    migrations: [InitialControlPlaneMigration, AgentOrchestrationMigration, TaskObservabilityMigration, TaskArtifactsAndReworkMigration, TaskInputsMigration, TaskInteractionsMigration, TaskAcceptance1763136000000, FactoryIntake1763222400000, AgentRetirement1763308800000, TaskRevisions1763395200000, InputOrigin1763481600000, CapabilityCalls1763568000000, AgentAssembly1763654400000, RunOptimization1763740800000, CandidateTrialConcerns1763827200000, AssemblyDraftWorkspace1763913600000, AssemblyCriterionPolicies1764000000000, FactoryTransactions1764086400000, TaskWorkNotes1764172800000, AssemblyTestTransactions1764259200000, TransactionWorkFiles1764345600000, AssemblyPlatformTrials1764432000000, ExternalAssemblyReceipt1764518400000, ManualAssemblySubmission1764604800000],
+    migrations: [InitialControlPlaneMigration, AgentOrchestrationMigration, TaskObservabilityMigration, TaskArtifactsAndReworkMigration, TaskInputsMigration, TaskInteractionsMigration, TaskAcceptance1763136000000, FactoryIntake1763222400000, AgentRetirement1763308800000, TaskRevisions1763395200000, InputOrigin1763481600000, CapabilityCalls1763568000000, AgentAssembly1763654400000, RunOptimization1763740800000, CandidateTrialConcerns1763827200000, AssemblyDraftWorkspace1763913600000, AssemblyCriterionPolicies1764000000000, FactoryTransactions1764086400000, TaskWorkNotes1764172800000, AssemblyTestTransactions1764259200000, TransactionWorkFiles1764345600000, AssemblyPlatformTrials1764432000000, ExternalAssemblyReceipt1764518400000, ManualAssemblySubmission1764604800000, ConsoleTokens1764691200000, TransactionOwner1764777600000],
     synchronize: false,
   });
 }

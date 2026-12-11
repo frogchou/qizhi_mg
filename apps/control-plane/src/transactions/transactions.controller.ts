@@ -1,6 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Headers, Inject, Param, ParseUUIDPipe, Patch, Post, Res, UseGuards } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
-import { AdminAuthGuard } from '../config/auth.guard.js';
+import type { ConsoleToken } from '../config/console-tokens.js';
+import { CurrentToken, TransactionAccessGuard } from '../config/auth.guard.js';
 import { TaskService } from '../tasks/tasks.service.js';
 import { createTaskFromBody } from '../tasks/tasks.controller.js';
 import { TransactionsService } from './transactions.service.js';
@@ -9,12 +10,14 @@ import { TransactionsService } from './transactions.service.js';
 const transactionId = () => Param('id', ParseUUIDPipe, {transform:(id:string)=>id.toLowerCase()});
 
 @Controller('/v1/transactions')
-@UseGuards(AdminAuthGuard)
+@UseGuards(TransactionAccessGuard)
 export class TransactionsController {
   constructor(@Inject(TransactionsService) private readonly transactions: TransactionsService,
     @Inject(TaskService) private readonly tasks: TaskService) {}
-  @Get() list() { return this.transactions.list(); }
-  @Post() create(@Body() body: unknown) { return this.transactions.create(body); }
+  @Get() list(@CurrentToken() token: ConsoleToken) {
+    return this.transactions.list(token.role === 'user' ? token.id : undefined);
+  }
+  @Post() create(@CurrentToken() token: ConsoleToken, @Body() body: unknown) { return this.transactions.create(body,token.id); }
   @Get(':id') detail(@transactionId() id:string) { return this.transactions.detail(id); }
   @Get(':id/pages/:kind/:cursor')
   page(@transactionId() id:string,@Param('kind') kind:string,@Param('cursor', ParseUUIDPipe) cursor:string) {
@@ -24,9 +27,9 @@ export class TransactionsController {
   @Post(':id/materials') material(@transactionId() id:string,@Body() body:unknown) {
     return this.transactions.registerMaterial(id,body);
   }
-  @Post(':id/tasks') order(@transactionId() id:string,@Body() body: Parameters<typeof createTaskFromBody>[1],
+  @Post(':id/tasks') order(@CurrentToken() token: ConsoleToken, @transactionId() id:string,@Body() body: Parameters<typeof createTaskFromBody>[1],
     @Headers('idempotency-key') key?:string) {
-    return createTaskFromBody(this.tasks,body,id,key);
+    return createTaskFromBody(this.tasks,body,id,key,token);
   }
   @Get(':id/results/:memoryId/:index')
   async download(@transactionId() id:string,@Param('memoryId', ParseUUIDPipe) memoryId:string,
