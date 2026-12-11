@@ -80,8 +80,8 @@ it('runs a bound group order through two reviewed providers, then releases the t
   const planner=vi.spyOn(app.get(CodexPlannerService),'plan').mockResolvedValue({
     intent:'检索并撰写',summary:'从授权数据集检索证据，向项目群交付报告',assumptions:[],risks:[],deliverables:['article.md'],
     nodeReasons:{research:'查阅项目样本',write:'整理有来源的报告'},plan:{version:'v1',nodes:[
-      {id:'research',type:'agent_call',capability:'knowledge.retrieve',input:{query:goal,datasetIds:['kb1']}},
-      {id:'write',type:'agent_call',capability:'document.longform.write',dependsOn:['research'],input:{brief:goal,referenceMaterials:[]},
+      {id:'research',type:'agent_call',capability:'knowledge.retrieve',workspace:{mode:'isolated'},input:{query:goal,datasetIds:['kb1']}},
+      {id:'write',type:'agent_call',capability:'document.longform.write',workspace:{mode:'isolated'},dependsOn:['research'],input:{brief:goal,referenceMaterials:[]},
         inputBindings:[{target:'referenceMaterials',fromNode:'research',source:'evidence',format:'evidence_markdown'}]},
       {id:'finish',type:'end',dependsOn:['write']},
     ]}} as PlannerOutput);
@@ -92,6 +92,7 @@ it('runs a bound group order through two reviewed providers, then releases the t
   const pairing=await json('/v1/me/feishu/pair',{},user.secret);
   await channel('bind',{...actor,chatType:'p2p',chatId:'direct',codeDigest:digest(pairing.code)});
   await json('/v1/me/feishu/confirm',{id:pairing.id},user.secret);
+  await channel('group',{...actor,event:'join',occurredAt:new Date().toISOString(),displayName:'华东项目'});
   const {taskId}=await channel('create',{...actor,goal,messageId:'request-1',operationKey:'open-1',
     occurredAt:new Date().toISOString(),datasetIds:['kb1','kb2']});
   const first=await launched(0,taskId,'research','ragflow-knowledge');
