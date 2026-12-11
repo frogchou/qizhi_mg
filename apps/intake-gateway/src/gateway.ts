@@ -3,6 +3,7 @@ import { ChannelApiError, HttpChannelApi, type ChannelApi, type GroupCapability,
 import { FeishuResourceError, type Actor, type Conversation, type FeishuTransport, type Gateway, type GatewayOptions, type IncomingEvent, type UnscopedRecall } from './ports.js';
 import { accountKey, actorOf, digest, GatewayStore, roomKey, type OutboxRow, type StoredEvent, type TaskRow } from './store.js';
 import { rejected, terminal, Workflow } from './workflow.js';
+import { cardEditWindowClosed } from './feishu.js';
 
 function errorClass(error: unknown) {
   if (error instanceof ChannelApiError) return 'http-' + error.status;
@@ -242,6 +243,30 @@ export class IntakeGateway implements Gateway {
       if (actor.chatType === 'group') return { allowed: await this.api.group(actor, 'seen', new Date().toISOString()) };
       return { allowed: true };
     }
+    if (gate?.kind === 'questionClosed' || (target.privateRef && gate?.kind === 'manual')) {
+      let origin=actor;
+      if (target.privateRef) {
+        const source=await this.store.sourceTask(actor,target.taskId);
+        if (actor.chatType!=='p2p' || !source || source.owner.chatType!=='group' ||
+            source.owner.openId!==actor.openId || source.owner.tenantKey!==actor.tenantKey || source.owner.appId!==actor.appId) return {allowed:false};
+        origin=source.owner;
+      }
+      // Closed cards and private acknowledgements contain only the handling status. The full question needs its live grant.
+      const status=await this.api.status(origin,target.taskId,true);
+      if (gate.kind==='manual') return {allowed:true};
+      const linked=await this.store.byAnchor(actor,row.payload.anchor);
+      const previous=linked && await this.store.byMessage(actor,[linked]);
+      if (!previous || previous.target.interactionId!==gate.id || previous.target.privateRef!==target.privateRef ||
+          (previous.target.revision!==undefined && previous.target.revision!==gate.revision)) return {allowed:false};
+      return {allowed:status.revision!==gate.revision || !status.interactions.some(i=>i.id===gate.id)};
+    }
+    const questionRevision=revision ?? target.revision;
+    if (gate?.kind==='interaction' && target.interactionId===gate.id && questionRevision!==undefined && this.api.question) {
+      const {interaction}=await this.api.question(actor,target.taskId,gate.id,questionRevision,target.privateRef);
+      if (delivery) return {allowed:previewFile===true && interaction.reviewFiles?.some(f=>f.id===delivery.id)===true};
+      return {allowed:digest(interaction)===gate.version};
+    }
+    if (target.privateRef) return {allowed:false};
     const status = await this.api.status(actor, target.taskId, gate?.kind !== 'manual' || actor.chatType === 'p2p');
     if (delivery) {
       const allowed = status.revision === revision && (previewFile
@@ -288,13 +313,17 @@ export class IntakeGateway implements Gateway {
 
   private async send(row: OutboxRow) {
     const p = row.payload;
-    if (row.sent_id && p.delivery && p.target?.taskId && p.revision !== undefined) {
+    if (row.sent_id && p.delivery && !p.previewFile && p.target?.taskId && p.revision !== undefined) {
       await this.api.receipt(p.actor, p.target.taskId, p.revision, p.delivery.id, row.sent_id);
       await this.store.finishOut(row.operation, 'done');
       await this.store.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE task_id=$1', [p.target.taskId]);
       return;
     }
-    const anchorMessage = await this.store.byAnchor(p.actor, p.anchor);
+    const linkedMessage = await this.store.byAnchor(p.actor,p.anchor);
+    if (p.replaceMessageId && linkedMessage!==p.replaceMessageId) return this.store.finishOut(row.operation,'stale');
+    // A renewal is a new UUID-backed send, including reconciliation after its retry window.
+    // Keep the old message linked until the new send is acknowledged.
+    const anchorMessage = p.replaceMessageId ? undefined : linkedMessage;
     if (!anchorMessage && row.attempted_at && Date.now() - row.attempted_at.valueOf() >= 55 * 60_000) {
       const found = await this.transport.reconcileSend(p.actor, row.uuid, row.attempted_at.toISOString()).catch(() => null);
       if (found) await this.store.sent(row, found);
@@ -305,16 +334,31 @@ export class IntakeGateway implements Gateway {
     if (!auth.allowed) return this.store.finishOut(row.operation, 'stale');
     if (!await this.store.isActive(p.actor)) return;
     if (p.card && auth.status && (p.gate?.kind === 'status' || p.anchor.startsWith('progress/'))) {
-      p.card.lines = this.workflow.progressLines(auth.status);
+      p.card.lines = this.workflow.progressLines(auth.status,p.actor);
     }
     if (p.card && auth.status && p.gate?.kind === 'state' && p.gate.state === 'awaiting_review') {
       p.card.lines = [`工单 ${auth.status.taskId} · 第 ${auth.status.revision} 版`,
         auth.status.preview?.slice(0, 3000) || '请发起人在栖知查看本版交付内容。'];
     }
     if (anchorMessage && p.card) {
-      await this.transport.updateCard(p.actor, anchorMessage, p.card);
-      await this.store.sent(row, anchorMessage);
-      return;
+      try {
+        await this.transport.updateCard(p.actor, anchorMessage, p.card);
+        await this.store.sent(row, anchorMessage);
+        return;
+      } catch (error) {
+        if (!cardEditWindowClosed(error)) throw error;
+        if (p.gate?.kind === 'questionClosed') {
+          // Retain the reply target and retire buttons when Feishu can no longer display a closure.
+          await this.store.rows(`UPDATE intake_gateway.messages SET anchor=NULL,target=target || '{"closed":true}'::jsonb
+            WHERE scope=$1 AND message_id=$2 AND anchor=$3`, [roomKey(p.actor),anchorMessage,p.anchor]);
+          return this.store.finishOut(row.operation,'stale');
+        }
+        if (p.gate?.kind !== 'interaction') throw error;
+        // An uneditable card keeps its reply target; only the replacement may run its buttons.
+        await this.store.rows('UPDATE intake_gateway.messages SET anchor=NULL WHERE scope=$1 AND message_id=$2 AND anchor=$3',
+          [roomKey(p.actor),anchorMessage,p.anchor]);
+        if (!(await this.authorized(row)).allowed) return this.store.finishOut(row.operation,'stale');
+      }
     }
     if (anchorMessage && p.delivery) { await this.store.sent(row, anchorMessage); return; }
     // Commit the attempted time before the irreversible send. A response lost after the UUID
@@ -329,7 +373,8 @@ export class IntakeGateway implements Gateway {
       const delivery = p.previewFile ? p.delivery : auth.status?.deliveries.find(d => d.id === p.delivery!.id);
       if (!delivery) return this.store.finishOut(row.operation, 'stale');
       if (delivery.kind === 'file') {
-        const file = await this.api.file(p.actor, p.target.taskId, p.revision, delivery, p.previewFile);
+        const file = await this.api.file(p.actor, p.target.taskId, p.revision, delivery, p.previewFile,
+          p.previewFile ? p.target.interactionId : undefined, p.target.privateRef);
         id = await this.transport.sendFile(p.actor, file, row.uuid, beforeSend);
       } else {
         const text = delivery.text || '';

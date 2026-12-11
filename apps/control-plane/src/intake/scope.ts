@@ -60,8 +60,9 @@ export function chatScope(body: Body): Chat {
   return {...scope, chatId:id(body.chatId,'chatId'), chatType:body.chatType, openId:id(body.openId,'openId')};
 }
 export function chatKey(c: Chat) { return [c.appId,c.tenantKey,c.chatId]; }
-export function uploadSubject(c: Chat, target: string) {
-  return 'feishu:' + digest(canonical([...chatKey(c),c.chatType,c.openId,target]));
+export function uploadSubject(c: Chat, target: string, privateRef?: string) {
+  const prefix = privateRef ? 'feishu-private:' : 'feishu:';
+  return prefix + digest(canonical([...chatKey(c),c.chatType,c.openId,target,...(privateRef ? [privateRef] : [])]));
 }
 
 @Injectable()
@@ -93,20 +94,20 @@ export async function group(db: Sql, c: Chat) {
   if (!row?.active) throw new ForbiddenException('机器人未加入此群或群已停用。');
   return row.transaction_id;
 }
-export type Origin = {task_id:string;owner_token_id:string;open_id:string;state:string;revision_number:number;transaction_id:string|null;authorized_dataset_ids:string[]|null};
+export type Origin = {task_id:string;owner_token_id:string;binding_id:string|null;open_id:string;state:string;revision_number:number;transaction_id:string|null;authorized_dataset_ids:string[]|null};
 export async function origin(db: Sql, c: Chat, taskId: string, ownerRequired = false, occurredAt?: Date) {
   // Enforce the speaker and the original chat separately. Group membership grants access only to this public projection.
-  const [row] = await db.query<Origin[]>(`SELECT o.task_id,o.open_id,o.owner_token_id,t.state,t.revision_number,t.transaction_id,t.authorized_dataset_ids
+  const [row] = await db.query<Origin[]>(`SELECT o.task_id,o.open_id,o.owner_token_id,o.binding_id,t.state,t.revision_number,t.transaction_id,t.authorized_dataset_ids
     FROM feishu_origins o JOIN tasks t ON t.id=o.task_id AND t.owner_token_id=o.owner_token_id AND t.source_system='feishu'
     WHERE o.app_id=$1 AND o.tenant_key=$2 AND o.chat_id=$3 AND o.chat_type=$4 AND t.id=$5 FOR SHARE OF t,o`,
     [...chatKey(c),c.chatType,taskId]);
   if (!row) throw new NotFoundException('此会话中没有该工单。');
   const transactionId = await group(db,c);
   if ((transactionId ?? null) !== row.transaction_id) throw new NotFoundException('工单不属于此会话。');
-  if (ownerRequired || c.chatType === 'p2p') {
-    if (row.open_id !== c.openId || (await binding(db,c,occurredAt))?.id !== row.owner_token_id) {
-      throw new ForbiddenException('该操作需要仍然有效的原发起人绑定。');
-    }
+  const owner = await binding(db,{...c,openId:row.open_id},occurredAt);
+  if (!owner || owner.id !== row.owner_token_id || owner.bindingId !== row.binding_id ||
+      ((ownerRequired || c.chatType === 'p2p') && row.open_id !== c.openId)) {
+    throw new ForbiddenException('该操作需要仍然有效的原发起人绑定。');
   }
   return row;
 }

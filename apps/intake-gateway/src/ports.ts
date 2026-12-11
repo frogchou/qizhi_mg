@@ -25,6 +25,7 @@ export type IncomingEvent =
   | (Actor & {
       kind: 'action'; eventId: string; occurredAt: string; messageId: string; actionRef: string;
       input?: string;
+      formValues?: Record<string, unknown>;
     })
   | (Conversation & {
       kind: 'membership'; eventId: string; occurredAt: string; change: 'join' | 'leave' | 'rename';
@@ -38,10 +39,22 @@ export type IncomingMessage = Extract<IncomingEvent, { kind: 'message' }>;
 export type HistoryEvent = Extract<IncomingEvent, {kind: 'message' | 'recall'}>;
 export type UnscopedRecall = Pick<Conversation, 'appId' | 'tenantKey' | 'chatId'> & { messageId: string; eventId: string; occurredAt: string };
 
+export type QuestionField = { key: string; name: string; label: string; required: boolean } & (
+  | { kind: 'select'; choices: {label: string; value: string}[] }
+  | { kind: 'text' | 'number' | 'list'; placeholder: string; maxLength: number;
+      continuations?: {name: string; maxLength: number}[]; collapseContinuations?: boolean }
+);
+
+export interface QuestionForm {
+  fields: QuestionField[];
+  button: NonNullable<ChannelCard['buttons']>[number];
+}
+
 export interface ChannelCard {
   title: string;
   lines: string[];
   buttons?: Array<{ label: string; ref: string; style?: 'primary' | 'danger'; confirm?: {title: string; text: string} }>;
+  forms?: QuestionForm[];
   /** A Feishu form text input submitted by a button, if supplied. */
   inputLabel?: string;
 }
@@ -61,6 +74,7 @@ export class FeishuResourceError extends Error {
 }
 
 export interface FeishuTransport {
+  openPrivateChat?(actor: Actor, uuid: string): Promise<string>;
   sendCard(chat: Conversation, card: ChannelCard, uuid: string): Promise<string>;
   updateCard(chat: Conversation, messageId: string, card: ChannelCard): Promise<void>;
   sendFile(chat: Conversation, file: BinaryResource, uuid: string, beforeSend?: () => Promise<void>): Promise<string>;

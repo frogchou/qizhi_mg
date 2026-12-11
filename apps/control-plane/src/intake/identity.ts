@@ -38,7 +38,7 @@ export class FeishuIdentity {
       const code = 'QZ-' + randomBytes(6).toString('hex').toUpperCase();
       const [row] = await db.query(`INSERT INTO feishu_pairings(id,app_id,tenant_key,token_id,code_hash,expires_at)
         VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '10 minutes') ON CONFLICT(app_id,tenant_key,token_id)
-        DO UPDATE SET id=EXCLUDED.id,code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,open_id=NULL
+        DO UPDATE SET id=EXCLUDED.id,code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,open_id=NULL,dm_chat_id=NULL
         RETURNING id,expires_at AS "expiresAt"`,[randomUUID(),...scope,token.id,digest(code)]);
       return {...row, code};
     });
@@ -49,10 +49,11 @@ export class FeishuIdentity {
     const hash = code && /^QZ-[0-9A-F]{12}$/.test(code) ? digest(code) : body.codeDigest;
     if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new BadRequestException('配对码格式无效。');
     const [row] = await this.db.query(`WITH claimed AS (
-      UPDATE feishu_pairings p SET open_id=$4 FROM console_tokens t WHERE p.app_id=$1 AND p.tenant_key=$2
+      UPDATE feishu_pairings p SET open_id=$4,dm_chat_id=$5 FROM console_tokens t WHERE p.app_id=$1 AND p.tenant_key=$2
       AND p.code_hash=$3 AND p.token_id=t.id AND t.role='user' AND t.enabled AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp())
-      AND p.expires_at>clock_timestamp() AND (p.open_id IS NULL OR p.open_id=$4) RETURNING p.id)
-      SELECT id FROM claimed`,[c.appId,c.tenantKey,hash,c.openId]);
+      AND p.expires_at>clock_timestamp() AND (p.open_id IS NULL OR p.open_id=$4)
+      AND (p.dm_chat_id IS NULL OR p.dm_chat_id=$5) RETURNING p.id)
+      SELECT id FROM claimed`,[c.appId,c.tenantKey,hash,c.openId,c.chatId]);
     if (!row) throw new ConflictException('配对码不可用，请在栖知重新生成。');
     return {claimed:true};
   }
@@ -61,12 +62,12 @@ export class FeishuIdentity {
     const scope = consoleTenant();
     return this.db.transaction(async db => {
       await activeUser(db,token);
-      const [pending] = await db.query(`SELECT open_id FROM feishu_pairings WHERE id::text=$1 AND app_id=$2 AND tenant_key=$3
+      const [pending] = await db.query(`SELECT open_id,dm_chat_id FROM feishu_pairings WHERE id::text=$1 AND app_id=$2 AND tenant_key=$3
         AND token_id=$4 AND expires_at>clock_timestamp() FOR UPDATE`,[id,...scope,token.id]);
       if (!pending?.open_id) throw new ConflictException('尚无可确认的飞书身份。');
-      const [bound] = await db.query(`INSERT INTO feishu_bindings(app_id,tenant_key,open_id,token_id)
-        VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING open_id AS "openId",tenant_key AS "tenantKey"`,
-        [...scope,pending.open_id,token.id]);
+      const [bound] = await db.query(`INSERT INTO feishu_bindings(app_id,tenant_key,open_id,token_id,dm_chat_id)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING open_id AS "openId",tenant_key AS "tenantKey"`,
+        [...scope,pending.open_id,token.id,pending.dm_chat_id]);
       if (!bound) throw new ConflictException('此飞书身份或栖知身份已绑定。');
       await db.query('DELETE FROM feishu_pairings WHERE id=$1',[id]);
       return {binding:bound};

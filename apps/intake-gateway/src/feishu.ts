@@ -17,6 +17,12 @@ function permanentResourceFailure(error: unknown): boolean {
 function assertResponse(code: number | undefined) {
   if (code) throw Object.assign(new Error('飞书 API 请求未成功'), {code});
 }
+/** Feishu has definitively retired the target message. Network and payload errors remain retryable. */
+export function cardEditWindowClosed(error: unknown): boolean {
+  const value=fields(error);
+  const code=Number(fields(fields(value.response).data).code ?? value.code);
+  return [230011,230031,230072,230110].includes(code);
+}
 function cardContent(card: ChannelCard, marker?: string) {
   const json = JSON.stringify(renderCard(card, marker));
   if (Buffer.byteLength(json) > 30 * 1024) throw new FeishuResourceError('too_large');
@@ -52,6 +58,23 @@ export class FeishuApi implements FeishuTransport {
   }
   sendCard(chat: Conversation, card: ChannelCard, uuid: string) {
     return this.send(chat, 'interactive', cardContent(card,markerFor(uuid)), uuid);
+  }
+  async openPrivateChat(owner: Actor, uuid: string): Promise<string> {
+    this.same(owner);
+    const reply=await this.client.im.message.create({params:{receive_id_type:'open_id'},data:{
+      receive_id:owner.openId, msg_type:'text', uuid,
+      content:JSON.stringify({text:'你已选择私下填写。待补卡将发送到本会话。'}),
+    }});
+    assertResponse(reply.code);
+    if (reply.data?.chat_id) return reply.data.chat_id;
+    // When a send is replayed the SDK may return just its original message ID.
+    if (reply.data?.message_id) {
+      const message=await this.client.im.message.get({path:{message_id:reply.data.message_id}});
+      assertResponse(message.code);
+      const item=message.data?.items?.find(m=>m.message_id===reply.data!.message_id);
+      if (item?.chat_id) return item.chat_id;
+    }
+    throw new Error('飞书尚未返回发起人单聊的会话标识。');
   }
   async updateCard(chat: Conversation, messageId: string, card: ChannelCard) {
     this.same(chat);

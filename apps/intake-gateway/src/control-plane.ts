@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import type { InteractionRequest } from '../../../packages/agent-protocol/src/index.js';
 import { FeishuResourceError, type Actor, type BinaryResource, type Conversation } from './ports.js';
 
 export interface CandidateInput {
@@ -35,6 +36,11 @@ export interface MaterialCommand {
   uploadIds: string[];
   documentUploadIds?: string[];
   ownerAction?: boolean;
+  deferCompletion?: boolean;
+  skippedFields?: string[];
+  revision?: number;
+  privateRef?: string;
+  occurredAt?: string;
   linkOnly?: boolean;
 }
 
@@ -45,6 +51,10 @@ export interface Interaction {
   ownerOnly?: boolean;
   ownerFields?: string[];
   prompt?: string;
+  responseSchema?: InteractionRequest['responseSchema'];
+  privateOnly?: boolean;
+  reviewFiles?: { id: string; filename: string }[];
+  suppliedFields?: string[];
 }
 
 export interface Delivery {
@@ -75,13 +85,15 @@ export interface ChannelApi {
   group(actor: Actor, event: 'seen' | 'join' | 'leave', occurredAt: string, displayName?: string): Promise<boolean>;
   create(actor: Actor, command: CreateCommand): Promise<TaskResult>;
   result(actor: Actor, operationKey: string): Promise<TaskResult | null>;
-  upload(actor: Actor, target: string, key: string, file: BinaryResource): Promise<string>;
+  upload(actor: Actor, target: string, key: string, file: BinaryResource, privateRef?: string): Promise<string>;
   retract(actor: Actor, messageId: string, version?: string): Promise<void>;
   status(actor: Actor, taskId: string, forDelivery?: boolean): Promise<TaskStatus>;
+  question?(actor: Actor, taskId: string, interactionId: string, revision: number, privateRef?: string): Promise<{interaction: Interaction}>;
+  openPrivateQuestion?(actor: Actor, taskId: string, interactionId: string, revision: number, dmChatId: string, occurredAt: string): Promise<{privateRef: string}>;
   stop(actor: Actor, taskId: string, revision: number, occurredAt: string): Promise<{ state: 'cancelled' }>;
   material(actor: Actor, command: MaterialCommand): Promise<{ complete: boolean }>;
   review(actor: Actor, decision: { taskId: string; operationKey: string; revision: number; reviewId: string | null; decision: 'accept' | 'revise'; message?: string }): Promise<void>;
-  file(actor: Actor, taskId: string, revision: number, delivery: Delivery, preview?: boolean): Promise<BinaryResource>;
+  file(actor: Actor, taskId: string, revision: number, delivery: Delivery, preview?: boolean, interactionId?: string, privateRef?: string): Promise<BinaryResource>;
   receipt(actor: Actor, taskId: string, revision: number, deliveryId: string, messageId: string): Promise<void>;
   heartbeat(account: Account, connected: boolean, groupMessages: GroupCapability, details: string[]): Promise<void>;
   listActive(account: Account, after?: string): Promise<{ items: (Actor & { taskId: string })[]; next?: string }>;
@@ -135,13 +147,19 @@ export class HttpChannelApi implements ChannelApi {
   async result(actor: Actor, operationKey: string) { return (await this.json<{ result: TaskResult | null }>('result', { ...actor, operationKey })).result; }
   async retract(actor: Actor, messageId: string, version?: string) { await this.json('retract', { ...actor, messageId, version }); }
   status(actor: Actor, taskId: string, forDelivery = false) { return this.json<TaskStatus>('status', { ...actor, taskId, forDelivery }); }
+  question(actor: Actor, taskId: string, interactionId: string, revision: number, privateRef?: string) {
+    return this.json<{interaction:Interaction}>('question',{...actor,taskId,interactionId,revision,privateRef});
+  }
+  openPrivateQuestion(actor: Actor, taskId: string, interactionId: string, revision: number, dmChatId: string, occurredAt: string) {
+    return this.json<{privateRef:string}>('private-question',{...actor,taskId,interactionId,revision,dmChatId,occurredAt});
+  }
   stop(actor: Actor, taskId: string, revision: number, occurredAt: string) {
     return this.json<{ state: 'cancelled' }>('stop', { ...actor, taskId, revision, occurredAt });
   }
   material(actor: Actor, command: MaterialCommand) { return this.json<{ complete: boolean }>('material', { ...actor, ...command }); }
   async review(actor: Actor, decision: Parameters<ChannelApi['review']>[1]) { await this.json('review', { ...actor, ...decision }); }
 
-  async upload(actor: Actor, target: string, key: string, file: BinaryResource) {
+  async upload(actor: Actor, target: string, key: string, file: BinaryResource, privateRef?: string) {
     if (file.size !== undefined && file.size > this.maxFileBytes) throw new FeishuResourceError('too_large');
     const boundary = 'qizhi-' + randomUUID();
     const init = {
@@ -149,6 +167,7 @@ export class HttpChannelApi implements ChannelApi {
         'content-type': 'multipart/form-data; boundary=' + boundary, 'x-feishu-app-id': actor.appId,
         'x-feishu-tenant-key': actor.tenantKey, 'x-feishu-chat-id': actor.chatId, 'x-feishu-chat-type': actor.chatType,
         'x-feishu-open-id': actor.openId, 'x-feishu-target': target, 'x-feishu-upload-key': key,
+        ...(privateRef ? {'x-feishu-private-ref':privateRef} : {}),
       },
       body: Readable.toWeb(Readable.from(multipart(file, boundary, this.maxFileBytes))) as ReadableStream<Uint8Array>,
       duplex: 'half',
@@ -164,10 +183,10 @@ export class HttpChannelApi implements ChannelApi {
     }
   }
 
-  async file(actor: Actor, taskId: string, revision: number, delivery: Delivery, preview = false) {
+  async file(actor: Actor, taskId: string, revision: number, delivery: Delivery, preview = false, interactionId?: string, privateRef?: string) {
     const response = await this.request('file', {
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...actor, taskId, revision, deliveryId: delivery.id, preview }),
+      body: JSON.stringify({ ...actor, taskId, revision, deliveryId: delivery.id, preview, interactionId, privateRef }),
     }, 180_000);
     if (!response.body) throw new Error('Missing delivery body');
     const length = response.headers.get('content-length');

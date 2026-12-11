@@ -1,4 +1,4 @@
-import type { Attachment, ChannelCard, Conversation, IncomingEvent, IncomingMessage, UnscopedRecall } from './ports.js';
+import type { Attachment, ChannelCard, Conversation, IncomingEvent, IncomingMessage, QuestionField, UnscopedRecall } from './ports.js';
 
 type Fields = Record<string, unknown>;
 export function fields(value: unknown): Fields {
@@ -109,7 +109,10 @@ export async function normalizeCallback(raw: unknown, app: Application, lookup: 
   const openId = str(operator.open_id), action = fields(event.action);
   const ref = str(fields(action.value).ref);
   if (!openId || !ref) return null;
-  return {...chat, kind: 'action', occurredAt, eventId, messageId, openId, actionRef:ref, input:str(fields(action.form_value).answer) || undefined};
+  const rawForm = action.form_value;
+  const formValues = rawForm && typeof rawForm === 'object' && !Array.isArray(rawForm) ? Object.fromEntries(Object.entries(rawForm)) : undefined;
+  return {...chat, kind: 'action', occurredAt, eventId, messageId, openId, actionRef:ref,
+    ...(formValues ? {formValues} : {}), input: str(formValues?.answer) || undefined};
 }
 
 export function historyMessage(item: Fields, app: Application, chat: Conversation): IncomingMessage | null {
@@ -123,13 +126,38 @@ export function historyMessage(item: Fields, app: Application, chat: Conversatio
   return event && item.updated === true ? {...event, edited: true} : event;
 }
 
+const plain = (value: string) => ({tag: 'plain_text', content: value});
+
+function renderButton(button: NonNullable<ChannelCard['buttons']>[number], name: string, submit = false) {
+  return {tag:'button', name, type:button.style ?? 'default', text:plain(button.label),
+    behaviors:[{type:'callback',value:{ref:button.ref}}], ...(submit ? {form_action_type:'submit'} : {}),
+    ...(button.confirm ? {confirm:{title:plain(button.confirm.title),text:plain(button.confirm.text)}} : {})};
+}
+
+export function renderQuestionField(field: QuestionField): Fields[] {
+  const base = {name:field.name, required:field.required, width:'fill'};
+  if (field.kind === 'select') return [
+    {tag:'div', text:plain(field.label)},
+    {tag:'select_static', ...base, placeholder:plain('请选择'),
+      options:field.choices.map(choice => ({text:plain(choice.label),value:choice.value}))},
+  ];
+  const input = {tag:'input', ...base, label:plain(field.label), placeholder:plain(field.placeholder), max_length:field.maxLength,
+    ...(field.kind === 'number' ? {input_type:'text'} : {input_type:'multiline_text',rows:3})};
+  const rest = (field.continuations ?? []).map((part,i) => ({...input,name:part.name,required:false,
+    label:plain(field.label + '（续 ' + (i+1) + '）'),placeholder:plain('接着上框填写'),max_length:part.maxLength}));
+  if (rest.length && field.collapseContinuations) return [input,
+    {tag:'collapsible_panel',expanded:false,header:{title:plain('超过 1000 字，可在此续写')},elements:rest}];
+  return [input,...rest];
+}
+
 export function renderCard(card: ChannelCard, marker?: string) {
-  const plain = (value: string) => ({tag: 'plain_text', content: value});
   const elements: Fields[] = [];
   if (card.lines.length || marker) elements.push({tag: 'div', ...(marker ? {element_id: marker} : {}), text: plain(card.lines.join('\n') || card.title)});
-  const buttons = (card.buttons ?? []).map((b, i) => ({tag:'button', name:'action_' + i, type:b.style ?? 'default',
-    ...(b.confirm ? {confirm:{title:plain(b.confirm.title),text:plain(b.confirm.text)}} : {}),
-    text:plain(b.label), behaviors:[{type:'callback',value:{ref:b.ref}}], ...(card.inputLabel ? {form_action_type:'submit'} : {})}));
+  for (const [index, form] of (card.forms ?? []).entries()) {
+    elements.push({tag:'form', name:'question_' + index, elements:[
+      ...form.fields.flatMap(renderQuestionField), renderButton(form.button,'submit_' + index,true)]});
+  }
+  const buttons = (card.buttons ?? []).map((b,i) => renderButton(b,'action_' + i,!!card.inputLabel));
   if (card.inputLabel) elements.push({tag:'form', name:'reply', elements:[
     {tag:'input',name:'answer',placeholder:plain(card.inputLabel),input_type:'multiline_text'}, ...buttons]});
   else elements.push(...buttons);

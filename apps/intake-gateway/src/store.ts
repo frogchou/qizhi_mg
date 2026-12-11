@@ -20,11 +20,14 @@ export type StoredEvent = IncomingEvent | (Actor & {
   kind: 'pair'; eventId: string; occurredAt: string; messageId: string; codeDigest: string;
 });
 
-export interface Target { taskId?: string; interactionId?: string; draftId?: string; sourceVersion?: string }
+export interface QuestionTarget { taskId: string; interactionId: string; revision: number; privateRef?: string }
+export interface Target extends Partial<QuestionTarget> { draftId?: string; sourceVersion?: string; closed?: boolean }
 export type ButtonAction =
   | { kind: 'progress'; taskId: string }
   | { kind: 'stop'; taskId: string; revision: number }
   | { kind: 'review'; taskId: string; revision: number; reviewId: string | null; decision: 'accept' | 'revise' }
+  | (QuestionTarget & { kind: 'questionForm'; version: string; ownerAction: boolean; keys:string[] })
+  | (QuestionTarget & { kind: 'openPrivateQuestion'; version: string })
   | { kind: 'draft'; id: string; version: number; command: 'toggle' | 'page' | 'open' | 'skip'; value?: string }
   | { kind: 'material'; sourceId: string; taskId: string; interactionId: string };
 
@@ -34,6 +37,7 @@ export type Gate =
   | { kind: 'state'; state: string; revision: number; reviewId?: string | null }
   | { kind: 'status'; state: string; revision: number }
   | { kind: 'interaction'; id: string; version: string }
+  | { kind: 'questionClosed'; id: string; revision: number }
   | { kind: 'manual' }
   | { kind: 'bound'; bindingId?: string; occurredAt?: string };
 
@@ -46,6 +50,7 @@ export interface Outgoing {
   delivery?: Delivery;
   previewFile?: boolean;
   revision?: number;
+  replaceMessageId?: string;
 }
 
 export interface Draft {
@@ -73,6 +78,15 @@ CREATE TABLE IF NOT EXISTS intake_gateway.chats (
   active boolean NOT NULL DEFAULT true, membership_at timestamptz, sync_at timestamptz NOT NULL,
   reconcile_until timestamptz, history_gap_at timestamptz, next_history_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE(account,chat_id)
+);
+CREATE TABLE IF NOT EXISTS intake_gateway.private_chats (
+  scope text PRIMARY KEY REFERENCES intake_gateway.chats(scope), account text NOT NULL, open_id text NOT NULL,
+  verified_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS private_chat_owner ON intake_gateway.private_chats(account,open_id,verified_at DESC);
+CREATE TABLE IF NOT EXISTS intake_gateway.private_questions (
+  scope text NOT NULL REFERENCES intake_gateway.private_chats(scope), task_id text NOT NULL, interaction_id text NOT NULL,
+  revision integer NOT NULL, private_ref text NOT NULL, PRIMARY KEY(task_id,interaction_id,revision,scope)
 );
 CREATE TABLE IF NOT EXISTS intake_gateway.inbox (
   seq bigserial PRIMARY KEY, account text NOT NULL, scope text NOT NULL, event_key text UNIQUE NOT NULL,
@@ -106,6 +120,8 @@ CREATE TABLE IF NOT EXISTS intake_gateway.messages (
   scope text NOT NULL, message_id text NOT NULL, anchor text, target jsonb NOT NULL,
   PRIMARY KEY(scope,message_id), UNIQUE(scope,anchor)
 );
+CREATE INDEX IF NOT EXISTS question_card_task ON intake_gateway.messages((target->>'taskId'))
+  WHERE target ? 'interactionId' AND anchor LIKE 'interaction/%';
 CREATE TABLE IF NOT EXISTS intake_gateway.thread_roots (
   scope text NOT NULL, message_id text NOT NULL, observed_at timestamptz NOT NULL, PRIMARY KEY(scope,message_id)
 );
@@ -121,6 +137,7 @@ CREATE TABLE IF NOT EXISTS intake_gateway.outbox (
   error_class text, finished_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON intake_gateway.outbox(account,ready_at,seq) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS outbox_sent_message ON intake_gateway.outbox(scope,sent_id) WHERE sent_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS intake_gateway.prepared (
   scope text NOT NULL, operation text NOT NULL, command jsonb NOT NULL, source_versions jsonb NOT NULL,
   expires_at timestamptz NOT NULL, PRIMARY KEY(scope,operation)
@@ -200,6 +217,9 @@ export class GatewayStore {
       if (!saved.length) return;
       await c.query(`INSERT INTO intake_gateway.chats(scope,account,chat_id,chat,sync_at)
         VALUES ($1,$2,$3,$4,$5) ON CONFLICT(scope) DO NOTHING`, [scope, this.account, event.chatId, conversation(event), event.occurredAt]);
+      if (event.chatType === 'p2p' && (event.kind === 'message' || event.kind === 'pair')) {
+        await this.rememberPrivateOwner(event, c);
+      }
       if (event.kind === 'message' && event.chatType === 'group' && (event.rootId || event.parentId)) {
         await c.query(`INSERT INTO intake_gateway.thread_roots(scope,message_id,observed_at) VALUES ($1,$2,$3)
           ON CONFLICT(scope,message_id) DO UPDATE SET observed_at=GREATEST(intake_gateway.thread_roots.observed_at,excluded.observed_at)`,
@@ -215,6 +235,11 @@ export class GatewayStore {
         await c.query(`INSERT INTO intake_gateway.candidates(scope,message_id,version,source,occurred_at,expires_at,withdrawn)
           VALUES ($1,$2,'',NULL,$3,$3::timestamptz+interval '30 days',true)
           ON CONFLICT(scope,message_id) DO UPDATE SET withdrawn=true,source=NULL`, [scope, event.messageId, event.occurredAt]);
+        await c.query(`UPDATE intake_gateway.tasks t SET poll_at=now() FROM intake_gateway.messages m
+          WHERE m.scope=$1 AND m.message_id=$2 AND m.target->>'taskId'=t.task_id AND t.account=$3
+            AND t.status->>'state' IN ('awaiting_user_input','planned','running')
+            AND m.anchor='interaction/' || t.task_id || '/' || (m.target->>'interactionId')`,
+          [scope,event.messageId,this.account]);
       }
     });
   }
@@ -222,6 +247,42 @@ export class GatewayStore {
   async chat(chatId: string) {
     const [c] = await this.rows<{ chat: Conversation }>('SELECT chat FROM intake_gateway.chats WHERE account=$1 AND chat_id=$2', [this.account, chatId]);
     return c?.chat || null;
+  }
+  private async rememberPrivateOwner(actor: Actor, c: Executor) {
+    const [known] = await this.rows(`INSERT INTO intake_gateway.private_chats(scope,account,open_id) VALUES ($1,$2,$3)
+      ON CONFLICT(scope) DO UPDATE SET verified_at=now() WHERE intake_gateway.private_chats.open_id=excluded.open_id
+      RETURNING scope`, [roomKey(actor),this.account,actor.openId], c);
+    if (!known) throw new Error('飞书私聊与原接收人不匹配。');
+  }
+  async trustedPrivateChat(owner: Actor): Promise<string | undefined> {
+    const [known] = await this.rows<{chat_id:string}>(`SELECT c.chat_id FROM intake_gateway.private_chats p
+      JOIN intake_gateway.chats c ON p.scope=c.scope WHERE p.account=$1 AND p.open_id=$2 ORDER BY p.verified_at DESC LIMIT 1`,
+      [this.account,owner.openId]);
+    if (known) return known.chat_id;
+    // Older databases kept the verified DM speaker on their original tasks.
+    const [previous] = await this.rows<{chat_id:string}>(`SELECT c.chat_id FROM intake_gateway.tasks t
+      JOIN intake_gateway.chats c ON c.scope=t.scope WHERE t.account=$1 AND t.owner->>'openId'=$2
+        AND t.owner->>'chatType'='p2p' ORDER BY c.sync_at DESC LIMIT 1`, [this.account,owner.openId]);
+    return previous?.chat_id;
+  }
+  async registerPrivateChat(actor: Actor) {
+    if (actor.chatType !== 'p2p') throw new Error('此操作需要机器人单聊。');
+    await this.tx(async c => {
+      await c.query(`INSERT INTO intake_gateway.chats(scope,account,chat_id,chat,sync_at) VALUES ($1,$2,$3,$4,now())
+        ON CONFLICT(scope) DO NOTHING`, [roomKey(actor),this.account,actor.chatId,conversation(actor)]);
+      await this.rememberPrivateOwner(actor,c);
+    });
+  }
+  async rememberPrivateQuestion(actor: Actor, target: QuestionTarget & {privateRef:string}) {
+    await this.rows(`INSERT INTO intake_gateway.private_questions(scope,task_id,interaction_id,revision,private_ref)
+      VALUES ($1,$2,$3,$4,$5) ON CONFLICT(task_id,interaction_id,revision,scope) DO UPDATE SET private_ref=excluded.private_ref`,
+      [roomKey(actor),target.taskId,target.interactionId,target.revision,target.privateRef]);
+  }
+  async privateQuestions(taskId: string, revision: number) {
+    return this.rows<{actor:Actor;interaction_id:string;private_ref:string}>(`SELECT c.chat || jsonb_build_object('openId',p.open_id) AS actor,
+      q.interaction_id,q.private_ref FROM intake_gateway.private_questions q JOIN intake_gateway.private_chats p USING(scope)
+      JOIN intake_gateway.chats c USING(scope) WHERE p.account=$1 AND q.task_id=$2 AND q.revision=$3`,
+      [this.account,taskId,revision]);
   }
   async recallUnknown(e: UnscopedRecall) {
     await this.rows(`INSERT INTO intake_gateway.unscoped_recalls(account,chat_id,message_id,event_id,occurred_at)
@@ -303,6 +364,17 @@ export class GatewayStore {
   async task(chat: Conversation, id: string) {
     return (await this.rows<TaskRow>('SELECT * FROM intake_gateway.tasks WHERE scope=$1 AND task_id=$2', [roomKey(chat), id]))[0];
   }
+  async sourceTask(chat: Conversation, id: string) {
+    return (await this.rows<TaskRow>('SELECT * FROM intake_gateway.tasks WHERE account=$1 AND task_id=$2', [accountKey(chat),id]))[0];
+  }
+  async questionCards(owner: Actor, taskId: string) {
+    return this.rows<{actor:Actor;target:Target;anchor:string}>(`SELECT c.chat || jsonb_build_object('openId',$3::text) AS actor,
+      m.target,m.anchor FROM intake_gateway.messages m JOIN intake_gateway.chats c USING(scope)
+      WHERE c.account=$1 AND m.target->>'taskId'=$2 AND m.target ? 'interactionId' AND m.anchor LIKE 'interaction/%'
+        AND m.anchor='interaction/' || $2 || '/' || (m.target->>'interactionId')
+        AND (m.scope=$4 OR m.target ? 'privateRef') AND NOT (m.target @> '{"closed":true}')`,
+      [this.account,taskId,owner.openId,roomKey(owner)]);
+  }
   async link(chat: Conversation, messageId: string, target: Target, anchor: string | null = null, client?: Executor) {
     await this.rows(`INSERT INTO intake_gateway.messages(scope,message_id,anchor,target) VALUES ($1,$2,$3,$4)
       ON CONFLICT(scope,message_id) DO UPDATE SET target=excluded.target,anchor=COALESCE(excluded.anchor,intake_gateway.messages.anchor)`,
@@ -315,10 +387,20 @@ export class GatewayStore {
   async byAnchor(chat: Conversation, anchor: string) {
     return (await this.rows<{ message_id: string }>('SELECT message_id FROM intake_gateway.messages WHERE scope=$1 AND anchor=$2', [roomKey(chat), anchor]))[0]?.message_id;
   }
+  async questionCardToReplace(chat: Conversation, anchor: string) {
+    const [row] = await this.rows<{message_id:string}>(`SELECT m.message_id FROM intake_gateway.messages m
+      WHERE m.scope=$1 AND m.anchor=$2 AND NOT (m.target @> '{"closed":true}') AND (
+        EXISTS (SELECT 1 FROM intake_gateway.outbox o WHERE o.scope=m.scope AND o.sent_id=m.message_id
+          AND o.state='done' AND LEAST(o.attempted_at,o.finished_at)<=now()-interval '14 days')
+        OR EXISTS (SELECT 1 FROM intake_gateway.candidates c WHERE c.scope=m.scope AND c.message_id=m.message_id AND c.withdrawn)
+        OR EXISTS (SELECT 1 FROM intake_gateway.unscoped_recalls r WHERE r.account=$3 AND r.chat_id=$4 AND r.message_id=m.message_id))`,
+      [roomKey(chat),anchor,this.account,chat.chatId]);
+    return row?.message_id;
+  }
   async visibleInteractions(chat: Conversation) {
     const rows = await this.rows<{ target: Target; status: TaskStatus }>(`SELECT m.target,t.status FROM intake_gateway.messages m
       JOIN intake_gateway.tasks t ON t.scope=m.scope AND t.task_id=m.target->>'taskId'
-      WHERE m.scope=$1 AND m.anchor IS NOT NULL AND m.target ? 'interactionId'
+      WHERE m.scope=$1 AND m.anchor='interaction/' || t.task_id || '/' || (m.target->>'interactionId')
         AND t.status->>'state'='awaiting_user_input'`, [roomKey(chat)]);
     return rows.flatMap(({ target, status }) => status.interactions.filter(i => i.id === target.interactionId).map(i => ({ taskId: status.taskId, interaction: i })));
   }
@@ -340,9 +422,12 @@ export class GatewayStore {
   }
   async action(event: Extract<IncomingEvent, { kind: 'action' }>) {
     if (!/^[0-9a-f-]{36}$/i.test(event.actionRef)) return undefined;
-    return (await this.rows<{ action: ButtonAction; owner_id: string | null; anchor: string }>(`SELECT a.action,a.owner_id,a.anchor FROM intake_gateway.actions a
+    const [row] = await this.rows<{ action: ButtonAction; owner_id: string | null; anchor: string }>(`SELECT a.action,a.owner_id,a.anchor FROM intake_gateway.actions a
       JOIN intake_gateway.messages m ON m.scope=a.scope AND m.anchor=a.anchor
-      WHERE a.scope=$1 AND a.ref::text=$2 AND m.message_id=$3`, [roomKey(event), event.actionRef, event.messageId]))[0];
+      WHERE a.scope=$1 AND a.ref::text=$2 AND m.message_id=$3`, [roomKey(event), event.actionRef, event.messageId]);
+    if (row && (row.action.kind==='questionForm' || row.action.kind==='openPrivateQuestion') &&
+        await this.questionCardToReplace(event,row.anchor)===event.messageId) return undefined;
+    return row;
   }
   async enqueue(key: string, payload: Outgoing) {
     await this.rows(`INSERT INTO intake_gateway.outbox(operation,account,scope,payload,uuid) VALUES ($1,$2,$3,$4,$5)
@@ -351,6 +436,12 @@ export class GatewayStore {
   async sent(row: OutboxRow, messageId: string) {
     const p = row.payload;
     await this.tx(async c => {
+      if (p.replaceMessageId && p.replaceMessageId!==messageId) {
+        await c.query('UPDATE intake_gateway.messages SET anchor=NULL WHERE scope=$1 AND anchor=$2 AND message_id=$3',
+          [roomKey(p.actor),p.anchor,p.replaceMessageId]);
+        if (p.actor.chatType==='group') await c.query(`INSERT INTO intake_gateway.thread_roots(scope,message_id,observed_at) VALUES ($1,$2,now())
+          ON CONFLICT(scope,message_id) DO UPDATE SET observed_at=now()`,[roomKey(p.actor),p.replaceMessageId]);
+      }
       if (p.card || p.delivery) await this.link(p.actor, messageId, p.target || {}, p.anchor, c);
       await c.query(`UPDATE intake_gateway.outbox SET sent_id=$2,state=$3,ready_at=now(),
         finished_at=CASE WHEN $3='done' THEN now() END,payload=CASE WHEN $3='done' THEN NULL ELSE payload END

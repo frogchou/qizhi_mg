@@ -44,6 +44,8 @@ export class FeishuGatewayController {
   @Post('retract') retract(@Body() body: Payload) { return this.orders.retract(chatScope(record(body)),body); }
   @Post('material') material(@Body() body: Payload) { return this.materials.collect(chatScope(record(body)),body); }
   @Post('status') status(@Body() body: Payload) { return this.delivery.status(chatScope(record(body)),body); }
+  @Post('private-question') privateQuestion(@Body() body: Payload) { return this.delivery.privateQuestion(chatScope(record(body)),body); }
+  @Post('question') question(@Body() body: Payload) { return this.delivery.question(chatScope(record(body)),body); }
   @Post('review') review(@Body() body: Payload) { return this.ops.review(chatScope(record(body)),body); }
   @Post('stop') stop(@Body() body: Payload) { return this.ops.stop(chatScope(record(body)),body); }
   @Post('receipt') receipt(@Body() body: Payload) { return this.delivery.receipt(chatScope(record(body)),body); }
@@ -61,12 +63,13 @@ export class FeishuGatewayController {
     const target = id(h['x-feishu-target'],'target');
     const key = h['x-feishu-upload-key'] === undefined ? undefined : id(h['x-feishu-upload-key'],'uploadKey');
     const sha = h['x-file-sha256'] === undefined ? undefined : id(h['x-file-sha256'],'sha256');
+    const privateRef = h['x-feishu-private-ref'] === undefined ? undefined : id(h['x-feishu-private-ref'],'privateRef');
     if (!request.isMultipart()) throw new BadRequestException('请通过 multipart/form-data 上传文件。');
     const part = await request.file({limits:{files:1,fileSize:this.orders.limits().maxFileBytes}});
     if (!part) throw new BadRequestException('缺少附件。');
     try {
       if (part.fieldname!=='file') throw new BadRequestException('附件字段须命名为 file。');
-      return await this.orders.upload(c,target,key,sha,part);
+      return await this.orders.upload(c,target,key,sha,part,privateRef);
     } finally { part.file.resume(); }
   }
 }

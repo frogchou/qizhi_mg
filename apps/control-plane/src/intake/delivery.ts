@@ -1,10 +1,11 @@
-import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { buildTaskDelivery } from '../tasks/delivery-content.js';
 import { TaskArtifactService } from '../tasks/task-artifact.service.js';
 import { publishFeishuMemory, revokeFeishuMemory } from '../transactions/feishu-memory.js';
-import { publicQuestion, type Question } from './material-templates.js';
+import { projectQuestion } from './material-templates.js';
+import { openPrivateQuestion, pendingQuestion, pendingQuestions, publicSources, questionOrigin, questionTarget } from './questions.js';
 import { chatKey, id, lock, origin, revision, type Body, type Chat, type Origin, type Sql } from './scope.js';
 
 type FileItem = {id:string;kind:'file';filename:string};
@@ -12,19 +13,6 @@ type TextItem = {id:string;kind:'text';text:string};
 type Item = FileItem|TextItem;
 type Stored = {id:string;body:string|null;artifact_id:string|null;filename:string|null;receipt_id:string|null};
 
-async function previewAllowed(db: Sql, c: Chat, task: Origin) {
-  if (c.chatType === 'p2p') return true;
-  if (task.authorized_dataset_ids?.length) return false;
-  const [privateMaterial] = await db.query(`SELECT 1 WHERE EXISTS (
-    SELECT 1 FROM task_inputs i WHERE i.task_id=$1 AND NOT EXISTS(SELECT 1 FROM feishu_task_inputs f WHERE f.input_id=i.id)
-      AND NOT(i.provenance @> '{"feishuGroupMemory":true}') AND NOT(i.source_type='agent_artifact' AND i.provenance ? 'artifactId'))
-    OR EXISTS (SELECT 1 FROM task_interactions q WHERE q.task_id=$1 AND q.answered_at IS NOT NULL
-      AND coalesce(q.answered_by_subject,'') NOT LIKE 'feishu:%')
-    OR EXISTS (SELECT 1 FROM task_revisions r WHERE r.task_id=$1 AND r.revision_number<=$2
-      AND NOT EXISTS (SELECT 1 FROM feishu_public_revisions f WHERE f.task_id=r.task_id AND f.revision=r.revision_number))`,
-    [task.task_id,task.revision_number]);
-  return !privateMaterial;
-}
 async function deliverables(db: Sql, taskId: string): Promise<Item[]> {
   const [task] = await db.query('SELECT state,revision_number,current_plan_version,planner_summary FROM tasks WHERE id=$1',[taskId]);
   const plans = await db.query('SELECT id,version FROM task_plans WHERE task_id=$1 ORDER BY version',[taskId]);
@@ -67,9 +55,10 @@ export class FeishuDelivery {
       const task = await origin(db,c,taskId,forDelivery);
       const [round] = task.state === 'awaiting_review' ? await db.query(`SELECT id,decision FROM task_acceptance_rounds
         WHERE task_id=$1 AND revision_number=$2 ORDER BY round DESC LIMIT 1`,[taskId,task.revision_number]) : [];
-      const questions = await db.query<Question[]>("SELECT * FROM task_interactions WHERE task_id=$1 AND state='pending' ORDER BY requested_at,id",[taskId]);
-      const interactions = questions.map(q=>publicQuestion(q,c.chatType==='p2p'));
-      const preview = task.state === 'awaiting_review' && await previewAllowed(db,c,task) ? await deliverables(db,taskId) : [];
+      const questions = await pendingQuestions(db,task), personal = c.chatType === 'p2p';
+      const show = personal || ((questions.length > 0 || task.state === 'awaiting_review') && await publicSources(db,task));
+      const interactions = questions.map(q=>projectQuestion(q,personal,show));
+      const preview = task.state === 'awaiting_review' && show ? await deliverables(db,taskId) : [];
       const records = await released(db,c,task) ? await manifest(db,task) : [];
       const deliveries = records.filter(r => forDelivery ? !r.receipt_id : c.chatType==='p2p' || r.receipt_id).map(project);
       const text = preview.filter((i):i is TextItem=>i.kind==='text').map(i=>i.text).join('\n\n');
@@ -78,13 +67,31 @@ export class FeishuDelivery {
         interactions,deliveries,...(text?{preview:text.slice(0,4000)}:{}),...(previewFiles.length?{previewFiles}:{})};
     });
   }
+  async privateQuestion(c: Chat, b: Body) {
+    return this.db.transaction(db => openPrivateQuestion(db,c,b));
+  }
+  async question(c: Chat, b: Body) {
+    const target = questionTarget(b);
+    return this.db.transaction(async db => {
+      const task = await questionOrigin(db,c,target);
+      const q = await pendingQuestion(db,task,target.interactionId), personal = c.chatType === 'p2p';
+      return {interaction:projectQuestion(q,personal,personal || await publicSources(db,task))};
+    });
+  }
   async file(c: Chat, b: Body) {
     const taskId = id(b.taskId,'taskId'), number = revision(b.revision), itemId = id(b.deliveryId,'deliveryId');
     return this.db.transaction(async db => {
+      if (b.interactionId !== undefined || b.privateRef !== undefined) {
+        if (b.preview !== true) throw new BadRequestException('待补项文件须使用问题预览。');
+        const target = questionTarget(b), task = await questionOrigin(db,c,{...target,owner:true});
+        const q = await pendingQuestion(db,task,target.interactionId);
+        if (c.chatType !== 'p2p' || !q.review_files.some(f => f.id===itemId)) throw new NotFoundException('此会话没有这份待确认文件。');
+        return this.artifacts.openForDownload(taskId,itemId,db);
+      }
       const task = await origin(db,c,taskId,true);
       if (task.revision_number !== number) throw new ConflictException('交付版本已经变化。');
       if (b.preview === true) {
-        const files = task.state === 'awaiting_review' && await previewAllowed(db,c,task) ? await deliverables(db,taskId) : [];
+        const files = task.state === 'awaiting_review' && (c.chatType === 'p2p' || await publicSources(db,task)) ? await deliverables(db,taskId) : [];
         if (!files.some(f => f.kind==='file' && f.id===itemId)) throw new NotFoundException('此会话没有这份预览。');
       } else {
         const items = await released(db,c,task) ? await manifest(db,task) : [];

@@ -5,7 +5,7 @@ import { ChannelApiError, type ChannelApi, type CreateCommand, type MaterialComm
 import { IntakeGateway } from './gateway.js';
 import type { Actor, BinaryResource, ChannelCard, Conversation, FeishuTransport, GatewayOptions, IncomingEvent, IncomingMessage } from './ports.js';
 import { FeishuResourceError } from './ports.js';
-import { actorOf, draftAnchor, interactionAnchor, roomKey } from './store.js';
+import { actorOf, digest, draftAnchor, interactionAnchor, roomKey } from './store.js';
 import { requiredTestDatabaseUrl } from '../../../tests/control-plane/test-database.js';
 
 const databaseUrl = requiredTestDatabaseUrl();
@@ -23,6 +23,7 @@ class Fixture {
   readonly statuses = new Map<string, TaskStatus>();
   readonly contents = new Map<string, IncomingMessage>();
   readonly cards = new Map<string, ChannelCard>();
+  readonly cardUpdates: string[] = [];
   readonly fileSends = new Map<string, string>();
   readonly sent = new Map<string, string>();
   readonly uploads = new Map<string, { key: string; actor: Actor; name: string; text: string; target: string }>();
@@ -77,6 +78,12 @@ class Fixture {
       if (forDelivery) status.deliveries = status.deliveries.filter(d => !this.receipts.has(d.id));
       return status;
     },
+    question: async (actor,id,interactionId,revision) => {
+      const s=await this.api.status(actor,id);
+      const interaction=s.interactions.find(q=>q.id===interactionId);
+      if (!['awaiting_user_input','planned','running'].includes(s.state) || s.revision!==revision || !interaction) throw new ChannelApiError(409);
+      return {interaction};
+    },
     stop: async (actor, id, revision) => {
       const status = await this.api.status(actor, id, true);
       if (status.revision !== revision || status.state === 'accepted') throw new ChannelApiError(409);
@@ -117,7 +124,7 @@ class Fixture {
       const id = this.sent.get(uuid) || 'out-' + ++this.counter;
       this.sent.set(uuid, id); this.cards.set(id, structuredClone(card)); return id;
     },
-    updateCard: async (_c, id, card) => { this.cards.set(id, structuredClone(card)); },
+    updateCard: async (_c, id, card) => { this.cardUpdates.push(id); this.cards.set(id, structuredClone(card)); },
     sendFile: async (_c, file, uuid, beforeSend) => {
       await this.beforeFile?.(); await beforeSend?.();
       const id = this.sent.get(uuid) || 'out-' + ++this.counter;
@@ -154,6 +161,11 @@ class Fixture {
     const ref = this.cards.get(messageId)?.buttons?.find(b => b.label === label)?.ref;
     expect(ref).toBeTruthy();
     await this.gateway.receive({ ...actorOf(actor), kind:'action',actionRef:ref!,messageId,eventId:'click-' + ++this.counter,occurredAt:now(),...extra });
+  }
+  async submit(actor: Actor, messageId: string, form: NonNullable<ChannelCard['forms']>[number], values: Record<string, unknown>) {
+    await this.gateway.receive({ ...actorOf(actor), kind:'action',actionRef:form.button.ref,messageId,
+      eventId:'submit-' + ++this.counter,occurredAt:now(),formValues:values });
+    await this.drain();
   }
   async poll() {
     await this.gateway.store.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE account=$1',[this.gateway.store.account]);
@@ -325,6 +337,279 @@ describe('Feishu durable intake with a dedicated PostgreSQL database', () => {
     const reply = f.message('guest','销售材料',{parentId:root});
     await f.send(reply); await f.drain();
     expect(f.parts[1].command.taskId).toBe(a.taskId);
+  });
+
+  it('refreshes a historical mixed question once and accepts material from guests and a decision from its owner', async () => {
+    const owner=f.message('alice','整理材料',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=[...f.statuses.values()];
+    s.state='awaiting_user_input'; s.revision=2;
+    const q: TaskStatus['interactions'][number]={id:'mixed',title:'补充资料并由发起人确认',fields:['material'],
+      ownerFields:['material','decision'],ownerOnly:true,prompt:'请补充参考资料并确认。',suppliedFields:[],
+      responseSchema:{type:'object',properties:{material:{type:'string'},decision:{type:'string',enum:['confirm','reject']}},
+        required:['material','decision'],additionalProperties:false}};
+    s.interactions=[q];
+    const anchor=interactionAnchor(s.taskId,q.id), oldId='historical-pending-card';
+    f.cards.set(oldId,{title:'工单待补充',lines:['多字段可按 JSON 对象填写。']});
+    await f.gateway.store.link(owner,oldId,{taskId:s.taskId,interactionId:q.id},anchor);
+    await f.gateway.store.enqueue(anchor+'/'+digest(q),{actor:actorOf(owner),anchor,card:f.cards.get(oldId)});
+    await f.gateway.store.finishOut(digest([roomKey(owner),anchor+'/'+digest(q)]),'done');
+    await f.poll(); await f.poll();
+    const original=f.cards.get(oldId)!;
+    expect(original.forms).toHaveLength(2);
+    expect(original.lines.join('')).not.toMatch(/JSON|ownerFields|decision|material/);
+    expect(f.cardUpdates.filter(id=>id===oldId)).toHaveLength(1);
+    const material=original.forms!.find(form=>form.button.label.includes('资料'))!;
+    const answer=original.forms!.find(form=>form.button.label.includes('回答'))!;
+    const guest={...owner,openId:'guest'};
+    await f.submit(guest,oldId,answer,{});
+    await f.submit(guest,oldId,material,{[material.fields[0].name]:'参考文档',decision:'confirm'});
+    expect(f.parts).toHaveLength(0);
+    f.api.material=async(actor,command)=>{
+      f.parts.push({actor,command});
+      if (command.ownerAction) s.interactions=[]; else q.suppliedFields=['material'];
+      return {complete:!!command.ownerAction};
+    };
+    const values={[material.fields[0].name]:'参考文档'};
+    await f.submit(guest,oldId,material,values); await f.submit(guest,oldId,material,values);
+    expect(f.parts.map(p=>[p.actor.openId,p.command.fields])).toEqual([['guest',{material:'参考文档'}]]);
+    expect(f.cardNamed('资料已收到')[1].lines.join('')).toMatch(/继续|仍需|尚需/);
+    await f.poll();
+    const latest=f.cards.get(oldId)!.forms!.find(form=>form.button.label.includes('回答'))!;
+    expect(latest.fields).toHaveLength(1);
+    await f.submit(owner,oldId,answer,{[answer.fields.at(-1)!.name]:'confirm'});
+    expect(f.parts).toHaveLength(1);
+    await f.submit(owner,oldId,latest,{[latest.fields[0].name]:'confirm'});
+    expect(f.parts[1]).toMatchObject({actor:{openId:'alice'},command:{ownerAction:true,revision:2,fields:{decision:'confirm'}}});
+    expect(f.cardNamed('回答已收到')[1].lines.join('')).toMatch(/已提交|已完成/);
+    await f.poll(); expect(f.cards.get(oldId)?.forms?.length || 0).toBe(0);
+  });
+
+  it('opens a private group question in the verified owner DM and keeps replies and previews scoped there', async () => {
+    const owner=f.message('alice','核对资料',{mentionsBot:true});
+    await f.send(owner); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input'; s.revision=4;
+    const q={id:'private',title:'待发起人回答',fields:[],privateOnly:true,ownerOnly:true};
+    s.interactions=[q];
+    const secret='请确认我的个人证据是否充分', filename='保密核对说明.md';
+    const personal:TaskStatus['interactions'][number]={...q,title:'证据核对',prompt:'请在「交付成果」查看本轮待确认文件（1 份）。\n\n'+secret,ownerFields:['answer'],
+      responseSchema:{type:'object',properties:{answer:{type:'string',minLength:1,maxLength:4000}},required:['answer'],additionalProperties:false},
+      reviewFiles:[{id:'evidence',filename}]};
+    const dm={...actorOf(owner),chatType:'p2p' as const,chatId:'dm-from-feishu'};
+    let opened=0, grants=0;
+    f.transport.openPrivateChat=async a=>{ expect(a.openId).toBe('alice'); opened++; return dm.chatId; };
+    f.api.openPrivateQuestion=async(a,id,questionId,rev,dmId)=>{
+      expect([roomKey(a),a.openId,id,questionId,rev,dmId]).toEqual([roomKey(owner),'alice',s.taskId,q.id,4,dm.chatId]);
+      grants++; return {privateRef:'proof-for-private-question'};
+    };
+    const publicQuestion=f.api.question!;
+    f.api.question=async(a,id,questionId,rev,privateRef)=>{
+      if (roomKey(a)===roomKey(owner)) return publicQuestion(a,id,questionId,rev);
+      if (roomKey(a)!==roomKey(dm) || a.openId!=='alice' || privateRef!=='proof-for-private-question') throw new ChannelApiError(403);
+      if (id!==s.taskId || rev!==4 || questionId!==q.id || !s.interactions.length) throw new ChannelApiError(409);
+      return {interaction:personal};
+    };
+    await f.poll();
+    const anchor=interactionAnchor(s.taskId,q.id), groupId=await f.card(owner,anchor), publicCard=f.cards.get(groupId)!;
+    expect(JSON.stringify(publicCard)).not.toContain(filename); expect(publicCard.forms?.length || 0).toBe(0);
+    expect(publicCard.buttons?.some(b=>b.label==='私下填写')).toBe(true);
+    await f.click({...owner,openId:'guest'},groupId,'私下填写'); await f.drain(); expect(opened+grants).toBe(0);
+    await f.click(owner,groupId,'私下填写'); await f.drain();
+    await f.click(owner,groupId,'私下填写'); await f.drain();
+    expect(opened).toBe(1);
+    expect(await f.gateway.conversation(dm.chatId)).toMatchObject({chatType:'p2p'});
+    const dmId=await f.card(dm,anchor), card=f.cards.get(dmId)!;
+    expect(card.lines.join('')).toContain(secret);
+    expect(card.lines.join('')).not.toContain('「交付成果」');
+    expect(card.lines.join('')).toContain(filename);
+    expect(f.fileSends.size).toBe(1);
+    const [fileId]=f.fileSends.keys();
+    expect((await f.gateway.store.byMessage(dm,[fileId]))?.target).toMatchObject({taskId:s.taskId,
+      interactionId:q.id,revision:4,privateRef:'proof-for-private-question'});
+    expect(await f.gateway.store.byMessage(owner,[fileId])).toBeUndefined();
+    const uploadRefs: Array<string|undefined>=[];
+    const upload=f.api.upload;
+    f.api.upload=async(a,target,key,blob,ref)=>{ uploadRefs.push(ref); return upload(a,target,key,blob,ref); };
+    f.api.material=async(a,command)=>{
+      f.parts.push({actor:a,command}); if (command.ownerAction) s.interactions=[]; return {complete:!!command.ownerAction};
+    };
+    const evidence=f.message('alice','追加证据',{chatType:'p2p',chatId:dm.chatId,parentId:fileId,
+      attachments:[{kind:'file',key:'private-input',filename:'私下资料.txt'}]});
+    await f.send(evidence); await f.drain();
+    expect(uploadRefs).toEqual(['proof-for-private-question']);
+    expect(f.parts[0]).toMatchObject({actor:dm,command:{privateRef:'proof-for-private-question',revision:4,ownerAction:false}});
+    const [receipt,ack]=f.cardNamed('资料已收到');
+    expect(ack.lines.join('')).not.toMatch(/本群复用|追加证据/);
+    expect((await f.gateway.store.byMessage(dm,[receipt]))?.target.privateRef).toBe('proof-for-private-question');
+    const form=card.forms![0], text='请按原始材料核对。'.repeat(160);
+    await f.submit({...dm,openId:'bob'},dmId,form,{[form.fields[0].name]:'冒认'});
+    expect(f.parts).toHaveLength(1);
+    await f.send(f.message('alice','回答 '+text,{chatType:'p2p',chatId:dm.chatId,parentId:dmId})); await f.drain();
+    expect(f.parts[1]).toMatchObject({actor:dm,command:{ownerAction:true,privateRef:'proof-for-private-question',fields:{answer:text}}});
+    await f.poll(); expect(f.cards.get(groupId)?.buttons?.length || 0).toBe(0);
+    expect(f.cards.get(dmId)?.forms?.length || 0).toBe(0);
+  });
+
+  it('replays a direct question submission after the control plane committed and the response was lost', async () => {
+    const dm=f.message('alice','检查报告',{chatType:'p2p',chatId:'direct-question'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input'; s.revision=1;
+    s.interactions=[{id:'direct',title:'选择核对方式',prompt:'请确认是否继续。',fields:[],ownerOnly:true,ownerFields:['approved'],
+      responseSchema:{type:'object',properties:{approved:{type:'boolean'}},required:['approved'],additionalProperties:false}}];
+    await f.poll();
+    const id=await f.card(dm,interactionAnchor(s.taskId,'direct')), form=f.cards.get(id)!.forms?.[0];
+    expect(form).toBeDefined();
+    const seen=new Set<string>();
+    f.api.material=async(actor,command)=>{
+      if (seen.has(command.operationKey)) return {complete:true};
+      seen.add(command.operationKey); f.parts.push({actor,command}); s.interactions=[];
+      throw new Error('fixture lost accepted form response');
+    };
+    const wire={[form!.fields[0].name]:'false'};
+    await f.submit(dm,id,form!,wire);
+    expect(f.parts[0]).toMatchObject({command:{fields:{approved:false},ownerAction:true}});
+    await f.restart();
+    await f.gateway.store.rows('UPDATE intake_gateway.inbox SET ready_at=now() WHERE account=$1 AND finished_at IS NULL',[f.gateway.store.account]);
+    await f.drain(); await f.submit(dm,id,form!,wire); await f.poll();
+    expect(f.parts).toHaveLength(1);
+    expect([...f.cards.values()].filter(c=>c.title==='回答已收到')).toHaveLength(1);
+    expect(f.cards.get(id)?.forms?.length || 0).toBe(0);
+  });
+
+  it('advances blank optional pages on the current card and completes only on the final submit', async () => {
+    const dm=f.message('alice','核对多项选择',{chatType:'p2p',chatId:'paged'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input';
+    const keys=Array.from({length:12},(_,n)=>'option'+n);
+    const options=Array.from({length:45},(_,n)=>'选择'+n);
+    const q:TaskStatus['interactions'][number]={id:'paged',title:'核对选项',fields:[],ownerFields:keys,suppliedFields:[],
+      responseSchema:{type:'object',properties:Object.fromEntries(keys.map(key=>[key,{type:'string',enum:options}])),
+        required:[],additionalProperties:false}};
+    s.interactions=[q];
+    f.api.material=async(actor,command)=>{
+      f.parts.push({actor,command});
+      if (!command.deferCompletion) s.interactions=[];
+      else q.suppliedFields!.push(...Object.keys(command.fields ?? {}),...command.skippedFields ?? []);
+      return {complete:!command.deferCompletion};
+    };
+    await f.poll();
+    const id=await f.card(dm,interactionAnchor(s.taskId,q.id));
+    const displayed=new Set<string>();
+    for (let round=0;round<keys.length;round++) {
+      const form=f.cards.get(id)?.forms?.[0];
+      expect(form).toBeDefined();
+      const pageKeys=form!.fields.map(field=>field.key);
+      expect(pageKeys.some(k=>displayed.has(k))).toBe(false);
+      pageKeys.forEach(k=>displayed.add(k));
+      const final=displayed.size===keys.length;
+      expect(form!.button.label).toBe(final?'提交回答并继续':'保存并填写下一页');
+      await f.submit(dm,id,form!,{});
+      const command=f.parts.at(-1)?.command;
+      expect(command).toMatchObject({ownerAction:true,fields:{}});
+      if (final) {
+        expect(command?.deferCompletion).not.toBe(true);
+        expect(command?.skippedFields).toBeUndefined();
+        break;
+      }
+      expect(command).toMatchObject({deferCompletion:true,skippedFields:pageKeys});
+      expect(s.interactions).toHaveLength(1);
+    }
+    expect(displayed.size).toBe(keys.length);
+    expect(f.parts.length).toBeGreaterThan(1);
+    expect(f.cards.get(id)?.forms?.length || 0).toBe(0);
+  });
+
+  it('lets the owner confirm a direct question after an attachment supplied its last field', async () => {
+    const dm=f.message('alice','整理附件',{chatType:'p2p',chatId:'confirm-evidence'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input';
+    const q:TaskStatus['interactions'][number]={id:'attachment',title:'补充参考资料',fields:['material'],ownerFields:['material'],
+      responseSchema:{type:'object',properties:{material:{type:'string'}},required:['material'],additionalProperties:false}};
+    s.interactions=[q];
+    f.api.material=async(actor,command)=>{
+      f.parts.push({actor,command});
+      if (command.ownerAction) s.interactions=[]; else q.suppliedFields=['material'];
+      return {complete:!!command.ownerAction};
+    };
+    await f.poll();
+    const id=await f.card(dm,interactionAnchor(s.taskId,q.id));
+    await f.send(f.message('alice','',{chatType:'p2p',chatId:dm.chatId,parentId:id,
+      attachments:[{kind:'file',key:'only-evidence',filename:'参考资料.txt'}]})); await f.drain();
+    expect(f.parts).toHaveLength(1); expect(s.interactions).toHaveLength(1);
+    expect(f.cards.get(id)?.buttons?.some(b=>b.label==='提交回答并继续')).toBe(true);
+    await f.click(dm,id,'提交回答并继续'); await f.drain();
+    expect(f.parts[1]).toMatchObject({actor:{openId:'alice'},command:{ownerAction:true,fields:{},uploadIds:[]}});
+    expect(s.interactions).toEqual([]);
+  });
+
+  it('renews an unchanged pending card from its first send time and reconciles a lost renewal across restart', async () => {
+    const dm=f.message('alice','确认计划',{chatType:'p2p',chatId:'long-pending'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input';
+    const q={id:'waiting',title:'确认计划',prompt:'请确认',fields:[],ownerFields:['answer'],
+      responseSchema:{type:'object' as const,properties:{answer:{type:'string' as const}},required:['answer'],additionalProperties:false as const}};
+    s.interactions=[q]; await f.poll();
+    const anchor=interactionAnchor(s.taskId,q.id), old=await f.card(dm,anchor), scope=roomKey(dm);
+    const ageFirstSend=async(days:number)=>f.gateway.store.rows(`UPDATE intake_gateway.outbox SET
+      attempted_at=now()-$3::int*interval '1 day', finished_at=now()-$3::int*interval '1 day'
+      WHERE scope=$1 AND sent_id=$2 AND attempted_at IS NOT NULL`,[scope,old,days]);
+    await ageFirstSend(13); q.prompt='请确认更新后的计划'; await f.poll();
+    expect(await f.card(dm,anchor)).toBe(old);
+    const form=f.cards.get(old)!.forms![0];
+    const send=f.transport.sendCard;
+    let sends=0;
+    f.transport.sendCard=async(chat,card,uuid)=>{
+      const result=await send(chat,card,uuid);
+      if (card.title==='工单待补充' && ++sends===1) throw new Error('fixture lost renewal receipt');
+      return result;
+    };
+    await ageFirstSend(15); await f.poll();
+    expect(sends).toBe(1); expect(await f.card(dm,anchor)).toBe(old);
+    await f.restart();
+    await f.gateway.store.rows(`UPDATE intake_gateway.outbox SET ready_at=now(),attempted_at=now()-interval '56 minutes'
+      WHERE scope=$1 AND state='pending' AND attempted_at IS NOT NULL`,[scope]);
+    await f.poll(); await f.poll();
+    const fresh=await f.card(dm,anchor);
+    expect(fresh).not.toBe(old); expect(sends).toBe(1);
+    expect((await f.gateway.store.byMessage(dm,[old]))?.target).toMatchObject({taskId:s.taskId,interactionId:q.id});
+    await f.submit(dm,old,form,{[form.fields[0].name]:'旧卡点击'});
+    expect(f.parts).toHaveLength(0);
+    await f.send(f.message('alice','补充参考',{chatType:'p2p',chatId:dm.chatId,parentId:old})); await f.drain();
+    expect(f.parts[0].command).toMatchObject({taskId:s.taskId,interactionId:q.id});
+    await f.poll(); expect(sends).toBe(1);
+  });
+
+  it.each(['awaiting_user_input','planned','running'])('replaces a recalled pending card once and invalidates its buttons immediately while %s', async state => {
+    const dm=f.message('alice','确认资料',{chatType:'p2p',chatId:'recalled-question'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state=state;
+    s.interactions=[{id:'waiting',title:'确认资料',fields:[],ownerFields:['answer'],
+      responseSchema:{type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false}}];
+    const anchor=interactionAnchor(s.taskId,'waiting'); await f.poll();
+    const old=await f.card(dm,anchor), form=f.cards.get(old)!.forms![0];
+    const recall={...actorOf(dm),kind:'recall' as const,messageId:old,eventId:'recall-original-card',occurredAt:now()};
+    await f.gateway.receive(recall);
+    expect(await f.gateway.store.action({...actorOf(dm),kind:'action',messageId:old,actionRef:form.button.ref,eventId:'late',occurredAt:now()})).toBeUndefined();
+    await f.drain();
+    const fresh=await f.card(dm,anchor); expect(fresh).not.toBe(old);
+    await f.gateway.receive({...recall,eventId:'repeat'}); await f.poll();
+    expect(await f.card(dm,anchor)).toBe(fresh);
+    expect([...f.cards.values()].filter(c=>c.title==='工单待补充')).toHaveLength(2);
+  });
+
+  it('keeps the complete question and all file sends when file names are too long for one card', async () => {
+    const dm=f.message('alice','核对附件',{chatType:'p2p',chatId:'long-file-names'});
+    await f.send(dm); await f.drain();
+    const [s]=[...f.statuses.values()]; s.state='awaiting_user_input';
+    const prompt='参考说明。'.repeat(790)+'请确认提供的参考资料。';
+    const files=Array.from({length:32},(_,n)=>({id:'file-'+n,filename:'本轮参考材料'.repeat(38)+n+'.pdf'}));
+    s.interactions=[{id:'large',title:'核对资料',fields:[],prompt,reviewFiles:files,ownerFields:['answer'],
+      responseSchema:{type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false}}];
+    await f.poll();
+    const id=await f.card(dm,interactionAnchor(s.taskId,'large')), contents=f.cards.get(id)!.lines.join('\n');
+    expect(contents).toContain(prompt); expect(contents).toContain('32');
+    expect(Buffer.byteLength(contents)).toBeLessThan(16_000);
+    expect(f.fileSends.size).toBe(32);
   });
 
   it('freezes a verified document for this order while keeping only its URL for group reuse', async () => {

@@ -99,6 +99,38 @@ describe('飞书 SDK 消息、会话与文档适配', () => {
     expect(card.body.elements[0]).toMatchObject({text:{tag:'plain_text',content:'<at id=all>'}});
     expect(card.body.elements[1]).toMatchObject({tag:'form',elements:[{name:'answer'},{form_action_type:'submit',behaviors:[{type:'callback',value:{ref:'opaque'}}]}]});
   });
+  it('表单回调只从当前交互的 form_value 读取原生控件值', async () => {
+    const cb = {...header, context:{open_message_id:'om_question',open_chat_id:chat.chatId},
+      operator:{open_id:actor.openId}, action:{tag:'button',name:'submit_0',
+        value:{ref:'owner_ref',form_value:{qa_0:'其他值'}}, form_value:{qa_0:'第一行\nhttps://example.com',qa_1:'false'}}};
+    expect(await normalizeCallback(cb,app,async () => chat)).toMatchObject({
+      kind:'action',actionRef:'owner_ref',formValues:{qa_0:'第一行\nhttps://example.com',qa_1:'false'},
+    });
+    expect(await normalizeCallback({...cb,context:{...cb.context,open_chat_id:'other'}},app,async () => chat)).toBeNull();
+    const malformed = await normalizeCallback({...cb,action:{...cb.action,form_value:['untrusted']}},app,async () => chat);
+    expect(malformed).not.toHaveProperty('formValues');
+  });
+  it('每组原生表单只由自己的按钮提交，状态按钮始终可以单独操作', () => {
+    const form = {fields:[{key:'answer',name:'qa_0',kind:'text' as const,label:'你的回答',required:true,
+      placeholder:'可输入回答或粘贴链接',maxLength:1000}],button:{label:'提交回答并继续',ref:'owner_ref'}};
+    const choice = {key:'decision',name:'qm_1',kind:'select' as const,label:'确认结果',required:true,
+      choices:[{label:'同意',value:'confirm'},{label:'不同意',value:'reject'}]};
+    const card = renderCard({title:'请补充',lines:['请确认处理方式。'],forms:[form,
+      {fields:[choice],button:{label:'提交选择',ref:'choice_ref'}}],buttons:[{label:'查进度',ref:'progress'}]});
+    const forms = card.body.elements.filter(e => e.tag === 'form');
+    expect(forms).toHaveLength(2);
+    expect(forms[0]).toMatchObject({elements:[{tag:'input',name:'qa_0',input_type:'multiline_text',max_length:1000,
+      required:true,label:{tag:'plain_text',content:'你的回答'}},
+      {tag:'button',form_action_type:'submit',behaviors:[{type:'callback',value:{ref:'owner_ref'}}]}]});
+    expect(forms[1]).toMatchObject({elements:[{tag:'div',text:{tag:'plain_text',content:expect.stringContaining('确认结果')}},
+      {tag:'select_static',required:true,name:'qm_1',options:[
+        {text:{tag:'plain_text',content:'同意'},value:'confirm'}, {text:{tag:'plain_text',content:'不同意'},value:'reject'}]},
+      {tag:'button',form_action_type:'submit',behaviors:[{type:'callback',value:{ref:'choice_ref'}}]}]});
+    expect((forms[1].elements as object[])[1]).not.toHaveProperty('initial_option');
+    expect(card.body.elements.find(e => e.tag === 'button')).not.toHaveProperty('form_action_type');
+    const allNames = JSON.stringify(card).match(/"name":"[^"]+"/g) ?? [];
+    expect(new Set(allNames).size).toBe(allNames.length);
+  });
   it('只有应用和该会话均可读时获取云文档正文', async () => {
     const rawContent = vi.fn().mockResolvedValue({code:0,data:{content:'季度总结\n正文'}});
     const list = vi.fn().mockResolvedValue({code:0,data:{items:[{member_type:'openid',member_id:actor.openId,perm:'view'}]}});

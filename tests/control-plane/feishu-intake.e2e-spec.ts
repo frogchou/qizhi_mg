@@ -6,11 +6,13 @@ import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import multipart from '@fastify/multipart';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { InteractionRequest } from '../../packages/agent-protocol/src/index';
 import { AppModule } from '../../apps/control-plane/src/app.module';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source';
-import { feishuMixedTemplate } from '../../apps/control-plane/src/intake/material-templates';
+import { feishuMaterialTemplate, feishuMixedTemplate } from '../../apps/control-plane/src/intake/material-templates';
 import { canonical } from '../../apps/control-plane/src/intake/scope';
 import { TaskOrchestrationService } from '../../apps/control-plane/src/tasks/task-orchestration.service';
+import { TaskArtifactService } from '../../apps/control-plane/src/tasks/task-artifact.service';
 import { TaskRecoveryService } from '../../apps/control-plane/src/tasks/task-recovery.service';
 import { TaskSchedulerService } from '../../apps/control-plane/src/tasks/task-scheduler.service';
 import { requiredTestDatabaseUrl } from './test-database';
@@ -54,13 +56,49 @@ async function create(actor:Payload,extra:Payload={}) {
 async function waiting(id:string, text:string) {
   await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2::jsonb WHERE id=$1",[id,{mode:'direct_answer',summary:text}]);
 }
-async function upload(actor:Payload,target:string,key:string,bytes:string|Buffer,filename='sales.txt',mime='text/plain') {
+// The previously deployed release knows only its public-input list, answer subjects and public revisions.
+async function previousReleaseCanPreview(taskId:string) {
+  const [row]=await db.query(`SELECT cardinality(t.authorized_dataset_ids)=0 AND NOT EXISTS (
+    SELECT 1 FROM task_inputs i WHERE i.task_id=t.id AND NOT EXISTS(SELECT 1 FROM feishu_task_inputs f WHERE f.input_id=i.id)
+      AND NOT(i.provenance @> '{"feishuGroupMemory":true}') AND NOT(i.source_type='agent_artifact' AND i.provenance ? 'artifactId'))
+    AND NOT EXISTS (SELECT 1 FROM task_interactions q WHERE q.task_id=t.id AND q.answered_at IS NOT NULL
+      AND coalesce(q.answered_by_subject,'') NOT LIKE 'feishu:%')
+    AND NOT EXISTS (SELECT 1 FROM task_revisions r WHERE r.task_id=t.id AND r.revision_number<=t.revision_number
+      AND NOT EXISTS(SELECT 1 FROM feishu_public_revisions f WHERE f.task_id=r.task_id AND f.revision=r.revision_number)) AS allowed
+    FROM tasks t WHERE t.id=$1`,[taskId]);
+  return row.allowed;
+}
+async function upload(actor:Payload,target:string,key:string,bytes:string|Buffer,filename='sales.txt',mime='text/plain',privateRef?:string) {
   const boundary='intake-test';
   const body=Buffer.concat([Buffer.from('--'+boundary+'\r\nContent-Disposition: form-data; name="file"; filename="'+filename+'"\r\nContent-Type: '+mime+'\r\n\r\n'),
     Buffer.from(bytes),Buffer.from('\r\n--'+boundary+'--\r\n')]);
   return app.inject({method:'POST',url:endpoint+'upload',headers:{authorization:'Bearer '+service,'content-type':'multipart/form-data; boundary='+boundary,
     'x-feishu-app-id':account.appId,'x-feishu-tenant-key':account.tenantKey,'x-feishu-chat-id':String(actor.chatId),
-    'x-feishu-chat-type':String(actor.chatType),'x-feishu-open-id':String(actor.openId),'x-feishu-target':target,'x-feishu-upload-key':key},payload:body});
+    'x-feishu-chat-type':String(actor.chatType),'x-feishu-open-id':String(actor.openId),'x-feishu-target':target,'x-feishu-upload-key':key,
+    ...(privateRef?{'x-feishu-private-ref':privateRef}:{})},payload:body});
+}
+const editorial:InteractionRequest = {kind:'form',title:'核实采访线索',prompt:'请确认私人采访记录中的发布日期。',responseTarget:'editorial.release',
+  responseSchema:{type:'object',properties:{publication:{type:'string',minLength:1},verified:{type:'boolean'}},
+    required:['publication','verified'],additionalProperties:false}};
+async function asking(taskId:string,request:InteractionRequest=editorial,source:'agent'|'control_plane'='agent') {
+  const plan=randomUUID(),node=randomUUID(),attempt=randomUUID(),interactionId=randomUUID();
+  await db.query("INSERT INTO task_plans(id,task_id,version,plan,state) VALUES($1,$2,1,'{}','compiled')",[plan,taskId]);
+  await db.query("INSERT INTO task_nodes(id,plan_id,node_key,state) VALUES($1,$2,'collect','awaiting_user_input')",[node,plan]);
+  await db.query("INSERT INTO task_attempts(id,task_node_id,instance_id,attempt_number,lease_token,lease_expires_at,state) VALUES($1,$2,$1,1,'fixture',now(),'yielded')",[attempt,node]);
+  await db.query(`INSERT INTO task_interactions(id,task_id,task_node_id,requested_by_attempt_id,plan_node_key,source,kind,title,prompt,response_target,response_schema,state)
+    VALUES($1,$2,$3,$4,'collect',$5,$6,$7,$8,$9,$10,'pending')`,
+    [interactionId,taskId,node,attempt,source,request.kind,request.title,request.prompt,request.responseTarget,request.responseSchema]);
+  await db.query("UPDATE tasks SET state='awaiting_user_input',current_plan_version=1 WHERE id=$1",[taskId]);
+  return {plan,node,attempt,interactionId};
+}
+async function archive(taskId:string,taskNodeId:string,taskAttemptId:string,path:string,content:string) {
+  const [{workspace_path}]=await db.query('SELECT workspace_path FROM tasks WHERE id=$1',[taskId]);
+  const nodeWorkspace=join(workspace_path,'nodes',taskNodeId);
+  await mkdir(dirname(join(nodeWorkspace,path)),{recursive:true});
+  await writeFile(join(nodeWorkspace,path),content);
+  const [file]=await app.get(TaskArtifactService).archiveVerifiedArtifacts({taskId,taskNodeId,taskAttemptId,nodeWorkspace,
+    artifacts:[{path,sha256:hash(content)}]});
+  return file.id;
 }
 describe('Feishu service and console boundaries',()=>{
   beforeAll(async()=>{
@@ -162,7 +200,8 @@ describe('Feishu service and console boundaries',()=>{
     const t=feishuMixedTemplate;
     await db.query(`INSERT INTO task_interactions(id,task_id,task_node_id,plan_node_key,source,kind,title,prompt,response_target,response_schema,state)
       VALUES($1,$2,$3,'collect','control_plane',$4,$5,$6,$7,$8,'pending')`,[q,taskId,node,t.kind,t.title,t.prompt,t.responseTarget,t.responseSchema]);
-    expect(ok(await channel('status',{...peer,taskId})).interactions[0]).toMatchObject({id:q,fields:['material'],ownerOnly:true});
+    expect(ok(await channel('status',{...peer,taskId})).interactions[0]).toMatchObject({id:q,fields:['material'],ownerOnly:true,
+      ownerFields:expect.arrayContaining(['decision','material']),prompt:t.prompt,responseSchema:t.responseSchema});
     const f=ok(await upload(peer,q,'resource-1','sales'));
     expect(ok(await upload(peer,q,'resource-1','sales'))).toEqual(f);
     expect((await upload(peer,q,'resource-1','different')).statusCode).toBe(409);
@@ -172,6 +211,9 @@ describe('Feishu service and console boundaries',()=>{
     expect((await channel('material',{...peer,...base,fields:{decision:'confirm'}})).statusCode).toBe(403);
     expect((await channel('material',{...peer,...base,ownerAction:true,fields:{decision:'confirm'}})).statusCode).toBe(403);
     expect(ok(await channel('material',{...peer,...base,fields:{material:'销售表'}}))).toEqual({received:true,complete:false});
+    const sharedQuestion=ok(await channel('question',{...peer,taskId,interactionId:q,revision:0})).interaction;
+    expect(sharedQuestion.suppliedFields).toEqual(['material']);
+    expect(JSON.stringify(sharedQuestion)).not.toContain('销售表');
     expect(ok(await channel('material',{...peer,...base,fields:{material:'销售表'}}))).toEqual({received:true,complete:false});
     expect((await db.query('SELECT state FROM task_interactions WHERE id=$1',[q]))[0].state).toBe('pending');
     const decision={...a.actor,taskId,interactionId:q,operationKey:'confirm-material',messageId:'owner-confirm',fields:{decision:'confirm'},ownerAction:true};
@@ -181,6 +223,212 @@ describe('Feishu service and console boundaries',()=>{
     expect(msg.attachments).toHaveLength(1);
     expect((await db.query('SELECT actor_open_id FROM feishu_task_inputs WHERE input_id=$1',[msg.attachments[0].id]))[0].actor_open_id).toBe(peer.openId);
     expect((await channel('material',{...peer,...base,messageId:'late',operationKey:'late'})).statusCode).toBe(409);
+  });
+
+  it('serves only the pending question’s own archived review files to its private-chat owner',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.p2p), {node,attempt,interactionId}=await asking(taskId);
+    const anotherAttempt=randomUUID();
+    await db.query("INSERT INTO task_attempts(id,task_node_id,instance_id,attempt_number,lease_token,lease_expires_at,state) VALUES($1,$2,$1,2,'fixture',now(),'yielded')",[anotherAttempt,node]);
+    const old=await archive(taskId,node,anotherAttempt,'outputs/review-1/old.md','other attempt');
+    const work=await archive(taskId,node,attempt,'outputs/work/internal.md','internal notes');
+    const file=await archive(taskId,node,attempt,'outputs/review-2/source-review.md','frozen review');
+    const request={...owner.p2p,taskId,revision:0,interactionId};
+    const question=ok(await channel('status',request)).interactions[0];
+    expect(question).toMatchObject({id:interactionId,title:editorial.title,prompt:editorial.prompt,responseSchema:editorial.responseSchema,
+      reviewFiles:[{id:file,filename:'source-review.md'}]});
+    expect(ok(await channel('question',request))).toEqual({interaction:question});
+    const download={...request,preview:true,deliveryId:file};
+    expect((await channel('file',download)).body).toBe('frozen review');
+    for (const wrong of [old,work]) expect((await channel('file',{...download,deliveryId:wrong})).statusCode).toBe(404);
+    expect((await channel('file',{...download,openId:'forwarded'})).statusCode).toBe(403);
+    expect((await channel('question',{...request,revision:1})).statusCode).toBe(409);
+    const legacy={...owner.p2p,taskId,interactionId,fields:{publication:'周四',verified:false},ownerAction:true,
+      messageId:'private-legacy',operationKey:'private-legacy'};
+    expect(ok(await channel('material',legacy))).toEqual({received:true,complete:true});
+    expect(ok(await channel('material',legacy))).toEqual({received:true,complete:true});
+    expect((await channel('file',download)).statusCode).toBe(409);
+    await db.query("UPDATE tasks SET revision_number=1 WHERE id=$1",[taskId]);
+    expect((await channel('material',legacy)).statusCode).toBe(409);
+  });
+
+  it('binds a private question grant to the exact owner, DM, original group, revision and binding generation',async()=>{
+    const owner=await bind(), peer=await bind(), {taskId}=await create(owner.actor), {node,attempt,interactionId}=await asking(taskId);
+    const file=await archive(taskId,node,attempt,'outputs/review-3/source-review.md','only in the DM');
+    const target={taskId,revision:0,interactionId}, occurredAt=await eventAfterBinding();
+    const start={...owner.actor,...target,occurredAt,dmChatId:owner.p2p.chatId};
+    expect((await channel('private-question',{...start,openId:peer.openId})).statusCode).toBe(403);
+    expect((await channel('private-question',{...start,dmChatId:peer.p2p.chatId})).statusCode).toBe(403);
+    expect((await channel('private-question',{...start,occurredAt:'2000-01-01T00:00:00Z'})).statusCode).toBe(403);
+    const grants=(await Promise.all([channel('private-question',start),channel('private-question',start)])).map(ok);
+    expect(grants[0]).toEqual({privateRef:expect.any(String)}); expect(grants[1]).toEqual(grants[0]);
+    const privateRequest={...owner.p2p,...target,...grants[0]}, privateFile={...privateRequest,preview:true,deliveryId:file};
+    expect(ok(await channel('question',privateRequest)).interaction.reviewFiles).toEqual([{id:file,filename:'source-review.md'}]);
+    expect((await channel('file',privateFile)).body).toBe('only in the DM');
+    const shared=ok(await channel('question',{...peer.actor,...target})).interaction;
+    expect(shared).toMatchObject({id:interactionId,privateOnly:true,ownerOnly:true,fields:[]});
+    for (const sensitive of [editorial.title,editorial.prompt,'publication','source-review.md',file])
+      expect(JSON.stringify(shared)).not.toContain(sensitive);
+    for (const wrong of [{...peer.p2p},{chatId:'other-dm'},{chatType:'group',chatId:owner.actor.chatId},{taskId:randomUUID()},
+      {interactionId:randomUUID()},{revision:1},{appId:'foreign'},{tenantKey:'foreign'}]) {
+      expect((await channel('question',{...privateRequest,...wrong})).statusCode).toBeGreaterThanOrEqual(400);
+      expect((await channel('file',{...privateFile,...wrong})).statusCode).toBeGreaterThanOrEqual(400);
+    }
+    expect((await upload(peer.p2p,interactionId,'forward','x','test.txt','text/plain',grants[0].privateRef)).statusCode).toBe(403);
+    expect((await upload(owner.p2p,randomUUID(),'cross-question','x','test.txt','text/plain',grants[0].privateRef)).statusCode).toBeGreaterThanOrEqual(400);
+    expect((await channel('file',{...owner.actor,...target,preview:true,deliveryId:file})).statusCode).toBe(404);
+    await db.query("UPDATE tasks SET revision_number=1 WHERE id=$1",[taskId]);
+    expect((await channel('question',privateRequest)).statusCode).toBe(409);
+    expect((await upload(owner.p2p,interactionId,'stale','x','test.txt','text/plain',grants[0].privateRef)).statusCode).toBe(409);
+    expect(ok(await channel('status',{...owner.actor,taskId})).interactions).toEqual([]);
+    expect((await channel('private-question',{...start,revision:1})).statusCode).toBeGreaterThanOrEqual(400);
+    await db.query("UPDATE tasks SET revision_number=0 WHERE id=$1",[taskId]);
+    const clock=await eventAfterBinding();
+    ok(await channel('group',{...owner.actor,event:'leave',occurredAt:clock}));
+    expect((await channel('file',privateFile)).statusCode).toBe(403);
+    ok(await channel('group',{...owner.actor,event:'join',occurredAt:await eventAfterBinding()}));
+    ok(await me(owner.secret,'unbind',{}));
+    const newPair=ok(await me(owner.secret,'pair',{}));
+    ok(await channel('bind',{...owner.p2p,code:newPair.code}));
+    ok(await me(owner.secret,'confirm',{id:newPair.id}));
+    expect((await channel('private-question',{...start,occurredAt:await eventAfterBinding()})).statusCode).toBe(403);
+    expect((await channel('question',privateRequest)).statusCode).toBe(403);
+  });
+
+  it('records public group evidence but keeps private replies and their derived previews on the original order',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.actor), {interactionId}=await asking(taskId);
+    const target={taskId,interactionId,revision:0}, occurredAt=await eventAfterBinding();
+    const {privateRef}=ok(await channel('private-question',{...owner.actor,...target,occurredAt,dmChatId:owner.p2p.chatId}));
+    const groupMaterial={...owner.actor,...target,openId:'unbound-peer',operationKey:'public-note',messageId:'public-note',text:'公开背景'};
+    expect(ok(await channel('material',groupMaterial))).toEqual({received:true,complete:false});
+    expect(await previousReleaseCanPreview(taskId)).toBe(true);
+    const request={...owner.p2p,...target,privateRef};
+    const attachment=ok(await upload(owner.p2p,interactionId,'private-evidence','private attachment','private.txt','text/plain',privateRef));
+    const supplement={...request,uploadIds:[attachment.uploadId],operationKey:'dm-note',messageId:'dm-note',text:'私聊来源'};
+    expect(ok(await channel('material',supplement))).toEqual({received:true,complete:false});
+    expect(ok(await channel('material',supplement))).toEqual({received:true,complete:false});
+    expect(await previousReleaseCanPreview(taskId)).toBe(false);
+    expect(await db.query(`SELECT m.actor_open_id,m.message_id FROM feishu_materials m JOIN task_inputs i ON i.id=ANY(m.input_ids)
+      WHERE i.task_id=$1 AND i.original_filename='private.txt'`,[taskId])).toEqual([{actor_open_id:owner.openId,message_id:'dm-note'}]);
+    expect(await db.query("SELECT summary FROM feishu_group_memory WHERE task_id=$1 ORDER BY summary",[taskId])).toEqual([{summary:'公开背景'}]);
+    const answer={...request,occurredAt,operationKey:'submit-private',messageId:'submit-private',ownerAction:true,fields:{publication:'机密排期',verified:false}};
+    expect((await channel('material',{...answer,...owner.actor,privateRef:undefined})).statusCode).toBe(403);
+    expect((await channel('material',{...answer,occurredAt:'2001-01-01T00:00:00Z'})).statusCode).toBe(403);
+    const receipt=ok(await channel('material',answer));
+    expect(receipt).toEqual({received:true,complete:true});
+    expect(ok(await channel('material',answer))).toEqual(receipt);
+    expect((await db.query('SELECT answer FROM task_interactions WHERE id=$1',[interactionId]))[0].answer).toEqual(answer.fields);
+    const [{attachments}]=await db.query("SELECT attachments FROM task_interaction_messages WHERE interaction_id=$1 AND role='user'",[interactionId]);
+    expect(attachments.map((f:{displayName:string})=>f.displayName)).toContain('private.txt');
+    await waiting(taskId,'根据私聊来源得出的机密排期');
+    expect(ok(await channel('status',{...owner.actor,taskId}))).not.toHaveProperty('preview');
+    expect((await channel('question',request)).statusCode).toBe(409);
+    ok(await me(owner.secret,'unbind',{}));
+    expect((await channel('material',answer)).statusCode).toBe(403);
+  });
+
+  it('keeps a parallel question on its waiting node available after the first answer resumes the task',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.actor), first=await asking(taskId,feishuMixedTemplate,'control_plane');
+    const node=randomUUID(),interactionId=randomUUID(),orphan=randomUUID();
+    await db.query("INSERT INTO task_nodes(id,plan_id,node_key,state) VALUES($1,$2,'second','awaiting_user_input')",[node,first.plan]);
+    for (const [qid,nodeId,key] of [[interactionId,node,'second'],[orphan,null,'detached']]) {
+      await db.query(`INSERT INTO task_interactions(id,task_id,task_node_id,plan_node_key,source,kind,title,prompt,response_target,response_schema,state)
+        VALUES($1,$2,$3,$4,'agent',$5,$6,$7,$8,$9,'pending')`,
+        [qid,taskId,nodeId,key,editorial.kind,editorial.title,editorial.prompt,editorial.responseTarget,editorial.responseSchema]);
+    }
+    const target={taskId,interactionId,revision:0};
+    const status=async()=>ok(await channel('status',{...owner.actor,taskId}));
+    const answer={...owner.actor,...target,interactionId:first.interactionId,ownerAction:true,operationKey:'first-parallel',messageId:'first-parallel',
+      fields:{material:'公开资料',decision:'confirm'}};
+    expect(ok(await channel('material',answer))).toEqual({received:true,complete:true});
+    const planned=await status();
+    expect(planned.state).toBe('planned');
+    expect(planned.interactions.map((item:{id:string})=>item.id)).toEqual([interactionId]);
+    const {privateRef}=ok(await channel('private-question',{...owner.actor,...target,occurredAt:await eventAfterBinding(),dmChatId:owner.p2p.chatId}));
+    const dm={...owner.p2p,...target,privateRef};
+    await db.query("UPDATE tasks SET state='running' WHERE id=$1",[taskId]);
+    expect(ok(await channel('question',dm)).interaction.id).toBe(interactionId);
+    await db.query("UPDATE task_nodes SET state='completed' WHERE id=$1",[node]);
+    expect((await status()).interactions).toEqual([]);
+    expect((await channel('question',dm)).statusCode).toBe(409);
+    await db.query("UPDATE task_nodes SET state='awaiting_user_input' WHERE id=$1",[node]);
+    await db.query("UPDATE tasks SET state='awaiting_review' WHERE id=$1",[taskId]);
+    expect((await status()).interactions).toEqual([]);
+    expect((await channel('question',dm)).statusCode).toBe(409);
+    await db.query("UPDATE tasks SET state='running' WHERE id=$1",[taskId]);
+    await db.query("UPDATE task_interactions SET expires_at=now()-interval '1 second' WHERE id=$1",[interactionId]);
+    expect((await status()).interactions).toEqual([]);
+    expect((await channel('question',dm)).statusCode).toBe(409);
+    await db.query('UPDATE task_interactions SET expires_at=NULL WHERE id=$1',[interactionId]);
+    const last={...dm,ownerAction:true,fields:{publication:'周四',verified:true},messageId:'second-parallel',operationKey:'second-parallel'};
+    expect(ok(await channel('material',last))).toEqual({received:true,complete:true});
+    expect(await db.query("SELECT state FROM task_interactions WHERE id=ANY($1::text[])",[[first.interactionId,interactionId]]))
+      .toEqual([{state:'resumed'},{state:'resumed'}]);
+  });
+
+  it('keeps a private text-only answer outside the previous release’s group preview after rollback',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.actor), {interactionId}=await asking(taskId);
+    const target={taskId,interactionId,revision:0};
+    const {privateRef}=ok(await channel('private-question',{...owner.actor,...target,occurredAt:await eventAfterBinding(),dmChatId:owner.p2p.chatId}));
+    expect(await previousReleaseCanPreview(taskId)).toBe(true);
+    const answer={...owner.p2p,...target,privateRef,ownerAction:true,fields:{publication:'周四',verified:false},messageId:'private-text',operationKey:'private-text'};
+    expect(ok(await channel('material',answer))).toEqual({received:true,complete:true});
+    expect(await previousReleaseCanPreview(taskId)).toBe(false);
+    await waiting(taskId,'私聊内容形成的稿件');
+    expect(ok(await channel('status',{...owner.actor,taskId}))).not.toHaveProperty('preview');
+  });
+
+  it('keeps exact material templates private when the task uses personal knowledge, private inputs or a review file',async()=>{
+    const owner=await bind();
+    for(const restriction of ['dataset','review','cloud']) {
+      const msg=randomUUID();
+      const uploadIds=restriction==='cloud'?[ok(await upload(owner.actor,msg,'doc','private document body')).uploadId]:[];
+      const {taskId}=await create(owner.actor,{messageId:msg,datasetIds:restriction==='dataset'?['kb1']:[],uploadIds,documentUploadIds:uploadIds});
+      const {interactionId,node,attempt}=await asking(taskId,feishuMixedTemplate,'control_plane');
+      if(restriction==='review')await archive(taskId,node,attempt,'outputs/review-1/protected.md','review only');
+      const target={...owner.actor,taskId,interactionId,revision:0};
+      const shared=ok(await channel('status',target)).interactions[0];
+      expect(shared,restriction).toMatchObject({id:interactionId,privateOnly:true,fields:[]});
+      expect(shared).not.toHaveProperty('responseSchema'); expect(shared).not.toHaveProperty('reviewFiles');
+      const oldButton={...target,ownerAction:true,fields:{material:'资料',decision:'confirm'},operationKey:'old-button',messageId:'old-button'};
+      expect((await channel('material',oldButton)).statusCode,restriction).toBe(403);
+    }
+  });
+
+  it('keeps a newly fetched private document out of group material fields and requires the owner to finish in private',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.actor), {interactionId}=await asking(taskId,feishuMaterialTemplate,'control_plane');
+    const {uploadId}=ok(await upload(owner.actor,interactionId,'cloud','private draft','private-draft.txt'));
+    const target={...owner.actor,taskId,interactionId,revision:0};
+    const body={...target,messageId:'private-document',operationKey:'private-document',uploadIds:[uploadId],documentUploadIds:[uploadId]};
+    expect((await channel('material',{...body,ownerAction:true,fields:{material:'已阅'}})).statusCode).toBe(403);
+    expect(ok(await channel('material',body))).toEqual({received:true,complete:false});
+    expect(await db.query('SELECT summary FROM feishu_group_memory WHERE task_id=$1',[taskId])).toEqual([]);
+    expect(ok(await channel('question',target)).interaction).toMatchObject({privateOnly:true,fields:[]});
+  });
+
+  it('saves deferred pages and explicit optional skips without closing the question or adding skipped answers',async()=>{
+    const owner=await bind(), {taskId}=await create(owner.p2p);
+    const form:InteractionRequest={...editorial,responseSchema:{type:'object',properties:{
+      requiredText:{type:'string'},optionalNote:{type:'string'},optionalCount:{type:'number'}},required:['requiredText'],additionalProperties:false}};
+    const {interactionId}=await asking(taskId,form);
+    const target={...owner.p2p,taskId,interactionId,revision:0};
+    const page={...target,messageId:'page-1',operationKey:'page-1',ownerAction:true,deferCompletion:true,
+      fields:{requiredText:'收到'},skippedFields:['optionalNote']};
+    expect(ok(await channel('material',page))).toEqual({received:true,complete:false});
+    expect(ok(await channel('material',page))).toEqual({received:true,complete:false});
+    expect((await channel('material',{...page,skippedFields:['optionalCount']})).statusCode).toBe(409);
+    const empty={...page,fields:{},messageId:'page-2',operationKey:'page-2',skippedFields:['optionalCount']};
+    for (const invalid of [{skippedFields:['requiredText']},{skippedFields:['unknown']},
+      {fields:{optionalCount:0}},{deferCompletion:false},{skippedFields:['optionalCount','optionalCount']}]) {
+      expect((await channel('material',{...empty,...invalid})).statusCode).toBe(400);
+    }
+    expect((await channel('material',{...empty,ownerAction:false,text:'补充'})).statusCode).toBe(403);
+    expect(ok(await channel('material',empty))).toEqual({received:true,complete:false});
+    const {interaction}=ok(await channel('question',target));
+    expect(interaction.suppliedFields.sort()).toEqual(['optionalCount','optionalNote','requiredText']);
+    expect(JSON.stringify(interaction)).not.toContain('收到');
+    const last={...target,messageId:'submit',operationKey:'submit',ownerAction:true,fields:{}};
+    expect(ok(await channel('material',last))).toEqual({received:true,complete:true});
+    expect((await db.query('SELECT answer FROM task_interactions WHERE id=$1',[interactionId]))[0].answer).toEqual({requiredText:'收到'});
   });
 
   it('checks fresh bindings, revisions and exact delivery receipts before sharing texts or files',async()=>{
@@ -261,7 +509,10 @@ describe('Feishu service and console boundaries',()=>{
     expect(await readFile(join(note.workspace_path,note.workspace_relative_path),'utf8')).toBe('销售口径说明');
     // The owner's recorded answer survives a failure to change the node. The retry restores the answer file from the journal.
     await db.query("UPDATE task_nodes SET state='interrupted' WHERE id=$1",[node]);
-    const answer={...a.actor,taskId,interactionId,messageId:'answer-note',operationKey:'answer-note',ownerAction:true,fields:{material:'参考说明',decision:'confirm'}};
+    const answerFields={taskId,interactionId,messageId:'answer-note',operationKey:'answer-note',ownerAction:true,fields:{material:'参考说明',decision:'confirm'}};
+    expect((await channel('material',{...a.actor,...answerFields})).statusCode).toBe(403);
+    const {privateRef}=ok(await channel('private-question',{...a.actor,taskId,interactionId,revision:0,dmChatId:a.p2p.chatId,occurredAt:await eventAfterBinding()}));
+    const answer={...a.p2p,...answerFields,privateRef,revision:0};
     expect((await channel('material',answer)).statusCode).toBe(500);
     expect((await db.query('SELECT state FROM task_interactions WHERE id=$1',[interactionId]))[0].state).toBe('answered');
     await db.query("UPDATE task_nodes SET state='awaiting_user_input' WHERE id=$1",[node]);

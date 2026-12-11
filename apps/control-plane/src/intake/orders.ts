@@ -7,6 +7,7 @@ import { TaskService } from '../tasks/tasks.service.js';
 import { publishFeishuMemory, revokeFeishuMemory } from '../transactions/feishu-memory.js';
 import { binding, chatKey, Command, eventDate, group, id, ids, lock, origin, record, str, uploadSubject, type Body, type Chat, type Sql } from './scope.js';
 import { publishSourceText, shareableUpload, sourceFiles, type SourceFiles } from './shared-source.js';
+import { pendingQuestion, questionOrigin } from './questions.js';
 
 type Candidate = {messageId:string;openId:string;text:string;version:string} & SourceFiles;
 type Created = {taskId:string;state:string};
@@ -24,9 +25,9 @@ function candidates(value: unknown, c: Chat): Candidate[] {
   if (new Set(selected.map(i => i.messageId)).size !== selected.length) throw new BadRequestException('重复的候选消息。');
   return selected;
 }
-export async function markChannelInput(db: Sql, taskId: string, input: TaskInputSummary, messageId: string, openId: string) {
-  await db.query('INSERT INTO feishu_task_inputs(task_id,input_id,source_message_id,actor_open_id) VALUES($1,$2,$3,$4)',
-    [taskId,input.id,messageId,openId]);
+export async function markChannelInput(db: Sql, taskId: string, input: TaskInputSummary, messageId: string, openId: string, privateContent: boolean) {
+  await db.query('INSERT INTO feishu_task_inputs(task_id,input_id,source_message_id,actor_open_id,private_content) VALUES($1,$2,$3,$4,$5)',
+    [taskId,input.id,messageId,openId,privateContent]);
 }
 
 @Injectable()
@@ -36,7 +37,7 @@ export class FeishuOrders {
   async create(c: Chat, body: Body) {
     const key = id(body.operationKey,'operationKey'), messageId = id(body.messageId,'messageId');
     const goal = str(body.goal,'goal',32000).trim(), selected = candidates(body.candidates,c);
-    const {uploadIds:direct,documentUploadIds} = sourceFiles(body,goal), datasets = ids(body.datasetIds,'datasetIds');
+    const directFiles = sourceFiles(body,goal), {uploadIds:direct,documentUploadIds} = directFiles, datasets = ids(body.datasetIds,'datasetIds');
     const inputIds = [...direct,...selected.flatMap(i=>i.uploadIds)];
     const expectedBinding = body.bindingId === undefined ? undefined : id(body.bindingId,'bindingId');
     const occurredAt = eventDate(body.occurredAt);
@@ -72,13 +73,14 @@ export class FeishuOrders {
         await db.query(`INSERT INTO feishu_origins(task_id,app_id,tenant_key,chat_id,chat_type,open_id,owner_token_id,message_id)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[taskId,...chatKey(c),c.chatType,c.openId,ownerTokenId,messageId]);
         const byUpload = new Map(frozen.map(f => [f.provenance.uploadId,f]));
-        for (const uploadId of direct) await markChannelInput(db,taskId,byUpload.get(uploadId)!,messageId,c.openId);
+        for (const uploadId of direct) await markChannelInput(db,taskId,byUpload.get(uploadId)!,messageId,c.openId,
+          c.chatType==='p2p' || !shareableUpload(directFiles,uploadId));
         for (const item of selected) {
           const source = {transactionId:transactionId!,taskId,sourceMessageId:item.messageId,actorOpenId:item.openId,version:item.version};
           await publishSourceText(db,{...source,kind:'conclusion'},item.text,item);
           for (const [idx,uploadId] of item.uploadIds.entries()) {
             const file = byUpload.get(uploadId)!;
-            await markChannelInput(db,taskId,file,item.messageId,item.openId);
+            await markChannelInput(db,taskId,file,item.messageId,item.openId,!shareableUpload(item,uploadId));
             if (shareableUpload(item,uploadId)) await publishFeishuMemory(db,{...source,kind:'material',sourceKey:`file:${item.messageId}:${idx}`,summary:file.displayName,inputId:file.id});
           }
         }
@@ -117,17 +119,23 @@ export class FeishuOrders {
 
   limits() { return this.inputs.limits(); }
   async upload(c: Chat, target: string, key: string|undefined, sha: string|undefined,
-    file: {filename:string;mimetype:string;file:Readable}) {
+    file: {filename:string;mimetype:string;file:Readable}, privateRef?: string) {
     if (sha !== undefined && !/^[a-f0-9]{64}$/.test(sha)) throw new BadRequestException('文件摘要格式无效。');
-    const subject = uploadSubject(c,target);
-    await this.db.transaction(async db => {
-      await group(db,c);
-      const [q] = await db.query('SELECT task_id FROM task_interactions WHERE id=$1 AND state=$2',[target,'pending']);
-      if (q) await origin(db,c,q.task_id);
-      else if (!(await binding(db,c))) throw new ForbiddenException('只能为此群的明确待补项上传资料。');
-    });
+    const subject = uploadSubject(c,target,privateRef);
+    const authorize = async (db: EntityManager) => {
+      const [q] = privateRef ? [] : await db.query('SELECT task_id FROM task_interactions WHERE id=$1',[target]);
+      if (q || privateRef) {
+        const task = await questionOrigin(db,c,{taskId:q?.task_id,interactionId:target,privateRef});
+        await pendingQuestion(db,task,target);
+      } else {
+        await group(db,c);
+        if (!(await binding(db,c))) throw new ForbiddenException('只能为此群的明确待补项上传资料。');
+      }
+    };
+    await this.db.transaction(authorize);
     const pending = await this.inputs.stageUpload({ownerSubject:subject,originalFilename:file.filename,mediaType:file.mimetype,stream:file.file});
     const answer = await this.db.transaction(async db => {
+      await authorize(db);
       if (sha && pending.sha256 !== sha) return {error:'文件摘要不符。'};
       if (!key) return {uploadId:pending.id};
       await lock(db,['upload',subject,key]);
@@ -140,6 +148,9 @@ export class FeishuOrders {
       await db.query(`INSERT INTO feishu_uploads(subject,upload_key,upload_id) VALUES($1,$2,$3)
         ON CONFLICT(subject,upload_key) DO UPDATE SET upload_id=excluded.upload_id`,[subject,key,pending.id]);
       return {uploadId:pending.id};
+    }).catch(async error => {
+      await this.inputs.discardStagedUpload(pending.id,subject);
+      throw error;
     });
     if (answer.uploadId !== pending.id) await this.inputs.discardStagedUpload(pending.id,subject);
     if (answer.error) throw new ConflictException(answer.error);

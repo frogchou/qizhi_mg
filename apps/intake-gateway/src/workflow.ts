@@ -2,7 +2,9 @@ import { Readable } from 'node:stream';
 import type { Actor, ChannelCard, Conversation, FeishuTransport, IncomingEvent, IncomingMessage } from './ports.js';
 import { FeishuResourceError } from './ports.js';
 import { ChannelApiError, type CandidateInput, type ChannelApi, type CreateCommand, type GroupCapability, type Interaction, type MaterialCommand, type TaskResult, type TaskStatus } from './control-plane.js';
-import { actorOf, digest, draftAnchor, interactionAnchor, roomKey, sourceVersion, taskAnchor, type ButtonAction, type Candidate, type Draft, type DraftRecord, type GatewayStore, type Outgoing, type StoredEvent } from './store.js';
+import { questionFields, readQuestionForm } from './question-form.js';
+import { formKeys, privateGroupQuestion, questionPage, questionTitle, QuestionWorkflow } from './question-workflow.js';
+import { actorOf, digest, draftAnchor, roomKey, sourceVersion, taskAnchor, type ButtonAction, type Candidate, type Draft, type DraftRecord, type GatewayStore, type Outgoing, type StoredEvent } from './store.js';
 
 const unbound = '本次未创建工单。请先在栖知完成飞书绑定，再重新发送需求。';
 const pageSize = 5;
@@ -41,7 +43,10 @@ type KnownTarget = { taskId: string; interaction: Interaction };
 
 export class Workflow {
   capability: GroupCapability = 'unverified';
-  constructor(readonly db: GatewayStore, readonly api: ChannelApi, readonly transport: FeishuTransport) {}
+  private readonly questions: QuestionWorkflow;
+  constructor(readonly db: GatewayStore, readonly api: ChannelApi, readonly transport: FeishuTransport) {
+    this.questions = new QuestionWorkflow(db,api,transport);
+  }
 
   async note(actor: Actor, key: string, title: string, lines: string[], options: Partial<Outgoing> = {}) {
     await this.db.enqueue(key, { actor: actorOf(actor), anchor: key, card: { title, lines }, ...options });
@@ -126,7 +131,7 @@ export class Workflow {
       }
       return this.onProgress(actor, taskId, m.eventId);
     }
-    if (target?.interactionId && target.taskId) return this.routeMaterial(m, target.taskId, target.interactionId);
+    if (target?.interactionId && target.taskId) return this.routeMaterial(m,target.taskId,target.interactionId,target.revision,target.privateRef);
     if (target?.taskId) {
       const status = await this.api.status(actor, target.taskId);
       const current = status.interactions;
@@ -182,10 +187,10 @@ export class Workflow {
   private async onProgress(actor: Actor, taskId: string | undefined, eventId: string) {
     if (!taskId || !await this.db.task(actor, taskId)) return this.note(actor, eventId, '请指定要查看的工单', ['请回复本会话的工单卡发送“查进度”，或点击卡片上的“查进度”。']);
     const status = await this.api.status(actor, taskId);
-    await this.note(actor, 'progress/' + eventId, '工单进度', this.progressLines(status), { target: { taskId }, gate: { kind: 'manual' } });
+    await this.note(actor, 'progress/' + eventId, '工单进度', this.progressLines(status,actor), { target: { taskId }, gate: { kind: 'manual' } });
   }
-  progressLines(status: TaskStatus) {
-    return [`工单 ${status.taskId} · ${stateLabel(status.state)}`, ...status.interactions.map(i => i.title)];
+  progressLines(status: TaskStatus, actor?: Conversation) {
+    return [`工单 ${status.taskId} · ${stateLabel(status.state)}`, ...status.interactions.map(i => questionTitle(actor,i))];
   }
 
   private async onAction(event: ReceivedAction) {
@@ -194,6 +199,8 @@ export class Workflow {
     if (!row) return this.note(actor, event.eventId, '操作已失效', ['请回到原会话使用当前卡片。']);
     if (row.owner_id && row.owner_id !== event.openId) return this.note(actor, event.eventId, '此操作仅限发起人', ['请由原发起人在原会话操作。']);
     const a = row.action;
+    if (a.kind === 'openPrivateQuestion') return this.questions.open(event,a);
+    if (a.kind === 'questionForm') return this.submitQuestion(event,a);
     if (a.kind === 'progress') return this.onProgress(actor, a.taskId, event.eventId);
     if (a.kind === 'stop') {
       try {
@@ -202,7 +209,7 @@ export class Workflow {
         if (!(error instanceof ChannelApiError && error.status === 409)) throw error;
         const latest = await this.api.status(actor, a.taskId, true);
         const message = latest.state === 'stopping' ? '正在等待执行节点退出，可在工单主卡上重试停止。' : '请查看最新工单卡。';
-        await this.note(actor, event.eventId, '工单状态已更新', [...this.progressLines(latest),message],
+        await this.note(actor, event.eventId, '工单状态已更新', [...this.progressLines(latest,actor),message],
           { target: { taskId: a.taskId }, gate: { kind: 'manual' } });
       }
       await this.db.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE task_id=$1 AND scope=$2', [a.taskId, roomKey(actor)]);
@@ -277,14 +284,14 @@ export class Workflow {
     await this.db.enqueue(anchor + '/' + draft.version, { actor, anchor, target: { draftId: draft.id }, card: { title: '确认本次使用的群资料', lines, buttons }, gate: { kind: 'draft', id: draft.id, version: draft.version } });
   }
 
-  private async resources(m: IncomingMessage, actor: Actor, target: string) {
+  private async resources(m: IncomingMessage, actor: Actor, target: string, privateRef?: string) {
     const uploads: string[] = [];
     const documentUploadIds: string[] = [];
     const notices: string[] = [];
     for (const item of m.attachments) {
       try {
         const bytes = await this.transport.getResource(m, item);
-        uploads.push(await this.api.upload(actor, target, digest([target, m.messageId, item.key, sourceVersion(m)]), bytes));
+        uploads.push(await this.api.upload(actor, target, digest([target, m.messageId, item.key, sourceVersion(m)]), bytes,privateRef));
       } catch (error) {
         if (!(error instanceof FeishuResourceError)) throw error;
         notices.push(`仅收到“${item.filename}”的引用。${error.reason === 'too_large' ? '文件超过接收上限。' : '应用未能取得文件。'}请另行上传。`);
@@ -298,7 +305,7 @@ export class Workflow {
           const data = Buffer.from(document.text);
           const id = await this.api.upload(actor, target, digest([target, m.messageId, url, digest(document.text)]), {
             filename: (document.title || '飞书文档') + '.txt', mimeType: 'text/plain', size: data.length, body: Readable.from([data]),
-          });
+          },privateRef);
           uploads.push(id);
           documentUploadIds.push(id);
         }
@@ -402,77 +409,133 @@ export class Workflow {
     const buttons: Button[] = [];
     const lines = [`资料：${compact(preview(m))}`, '请由资料发送者选定归属，或直接回复对应待补卡重新发送。'];
     for (const [index, c] of choices.slice(0, 12).entries()) {
-      lines.push(`${index + 1}. ${c.taskId} · ${compact(c.interaction.title)}`);
+      lines.push(`${index + 1}. ${c.taskId} · ${compact(questionTitle(actor,c.interaction))}`);
       buttons.push(await this.button(actor, anchor, `补给 ${index + 1}`, { kind: 'material', sourceId: m.messageId, taskId: c.taskId, interactionId: c.interaction.id }, m.openId));
     }
     await this.db.enqueue(anchor, { actor, anchor, card: { title: '请选择资料对应的待补项', lines, buttons },
       gate: { kind: 'choice', sourceId: m.messageId, taskIds: [...new Set(choices.slice(0,12).map(c => c.taskId))] } });
   }
 
-  private async routeMaterial(m: IncomingMessage, taskId: string, interactionId: string, refreshUploads = false): Promise<void> {
+  private async submitQuestion(event: ReceivedAction, action: Extract<ButtonAction,{kind:'questionForm'}>) {
+    const actor = actorOf(event);
+    const { taskId,interactionId,revision,privateRef,ownerAction } = action;
+    const messageId = 'form-'+digest([event.actionRef,actor.openId,event.formValues ?? null]);
+    const op = commandKey(actor,'question-form',messageId);
+    if (await this.db.byMessage(actor,[messageId])) return;
+    const [prepared] = await this.db.rows<{command:MaterialCommand}>(`SELECT command FROM intake_gateway.prepared
+      WHERE scope=$1 AND operation=$2 AND expires_at>now()`, [roomKey(actor),op]);
+    // A timeout may follow a committed answer. Replay the frozen command even after the question closed.
+    if (prepared) return this.finishMaterial(event,prepared.command,true);
+    if (ownerAction) {
+      const task = await this.db.sourceTask(actor,taskId);
+      if (task?.owner.openId !== actor.openId || !(await this.api.identity(actor,event.occurredAt)).bound) throw new ChannelApiError(403);
+    }
+    const {interaction:i} = await this.questions.current(actor,taskId,interactionId,revision,privateRef);
+    if (!i.responseSchema || digest(i)!==action.version || privateGroupQuestion(actor,i)) throw new ChannelApiError(409);
+    const page = questionPage(i,ownerAction);
+    if ((!page.fields.length && !page.confirmSupplied) || digest(page.keys)!==digest(action.keys ?? [])) throw new ChannelApiError(409);
+    let fields: Record<string,unknown>;
+    try {
+      fields = readQuestionForm(i.responseSchema,page.fields,event.formValues);
+      if (!ownerAction && !Object.keys(fields).length) throw new Error('请先填写本轮需要提交的资料。');
+    } catch (error) {
+      return this.note(actor,event.eventId,'请检查填写内容',[error instanceof Error ? error.message : '请按本卡所列的项目填写。'],
+        {target:{taskId,interactionId,revision,privateRef},revision,gate:{kind:'interaction',id:i.id,version:action.version}});
+    }
+    const command: MaterialCommand = {taskId,interactionId,revision,privateRef,ownerAction,occurredAt:event.occurredAt,
+      operationKey:op,messageId,version:digest(fields),fields,uploadIds:[],
+      ...(page.more ? {deferCompletion:true,skippedFields:page.fields.filter(f=>!f.required && !Object.hasOwn(fields,f.key)).map(f=>f.key)} : {})};
+    await this.savePrepared(actor,op,command,[]);
+    await this.finishMaterial(event,command);
+  }
+
+  private async routeMaterial(m: IncomingMessage, taskId: string, interactionId: string, revision?: number,
+    privateRef?: string, refreshUploads = false): Promise<void> {
     const actor = actorOf(m);
     const prior = await this.db.byMessage(m, [m.messageId]);
     if (prior?.target.taskId) return this.note(actor, 'assigned/' + m.messageId, '该资料已有归属', [`工单 ${prior.target.taskId}`], { target: prior.target, gate: { kind: 'manual' } });
     const op = commandKey(actor, 'material', m.messageId);
     const [saved] = await this.db.rows<{ command: MaterialCommand }>('SELECT command FROM intake_gateway.prepared WHERE scope=$1 AND operation=$2 AND expires_at>now()', [roomKey(m), op]);
     if (saved && !refreshUploads) return this.finishMaterial(m, saved.command, true);
-    const status = await this.api.status(actor, taskId);
-    const i = status.interactions.find(i => i.id === interactionId);
-    if (!i) return this.note(actor, 'closed/' + m.messageId, '此待补项已关闭', ['请使用本会话的最新待补卡。']);
+    let current;
+    try { current = await this.questions.current(actor,taskId,interactionId,revision,privateRef); }
+    catch (error) {
+      if (!(error instanceof ChannelApiError && [404,409,410].includes(error.status))) throw error;
+      return this.note(actor,'closed/'+m.messageId,'此待补项已关闭',['请使用本会话的最新待补卡。']);
+    }
+    const {interaction:i} = current;
+    const target = {taskId,interactionId,revision:current.revision,privateRef};
     const source = this.sourceText(m);
     const ownerAction = /^回答\s+/.test(source);
     let fields: Record<string, unknown> | undefined;
     const content = source.replace(/^回答\s+/, '').trim();
     if (ownerAction) {
-      const task = await this.db.task(m, taskId);
-      if (!task || task.owner.openId !== m.openId || !(await this.api.identity(actor)).bound) {
+      const task = await this.db.sourceTask(m,taskId);
+      if (!task || task.owner.openId !== m.openId || !(await this.api.identity(actor,m.occurredAt)).bound) {
         return this.note(actor, 'owner-answer/' + m.messageId, '决定需由发起人提交', ['本群成员可以回复待补卡提供资料。']);
       }
+      if (privateGroupQuestion(actor,i)) {
+        return this.note(actor,'private-answer/'+m.messageId,'请私下填写回答',['请点击待补卡上的“私下填写”，在机器人单聊提交。']);
+      }
     }
-    if (content.startsWith('{') || ownerAction) {
+    if (content.startsWith('{')) {
       try {
         const decoded: unknown = JSON.parse(content);
         if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error();
         fields = decoded as Record<string, unknown>;
       } catch {
-        return this.note(actor, 'fields/' + m.messageId, '请按字段填写', ['请回复该待补卡，使用 JSON 对象填写字段。发起人可在栖知查看并完成决定。']);
+        return this.note(actor, 'fields/' + m.messageId, '请检查填写内容', ['请使用原待补卡的填写栏提交回答，补充资料可直接回复原卡。']);
       }
-    } else if (i.fields.length === 1 && source) fields = { [i.fields[0]]: source };
-    if (!ownerAction && fields && Object.keys(fields).some(k => !i.fields.includes(k))) {
-      return this.note(actor, 'field-scope/' + m.messageId, '资料字段不匹配', [i.fields.length ? `可提供的字段：${i.fields.join('、')}` : '请附上待用资料，由发起人完成回答。'],
-        { target: { taskId }, gate: { kind: 'manual' } });
+    } else if (ownerAction) {
+      const keys = formKeys(i,true);
+      const property = keys.length===1 && i.responseSchema?.properties[keys[0]];
+      if (!i.responseSchema || !property || property.type !== 'string' || property.enum) {
+        return this.note(actor,'fields/'+m.messageId,'请在待补卡上填写回答',['请使用本轮填写栏和选项提交。']);
+      }
+      try {
+        const controls = questionFields(i.responseSchema,keys,i.suppliedFields);
+        fields = readQuestionForm(i.responseSchema,controls,{[controls[0].name]:content});
+      } catch (error) {
+        return this.note(actor,'fields/'+m.messageId,'请检查填写内容',[error instanceof Error ? error.message : '请使用原待补卡填写回答。']);
+      }
+    } else if (i.fields.length===1 && source && !privateGroupQuestion(actor,i)) fields = { [i.fields[0]]:source };
+    const allowed = ownerAction ? i.ownerFields : i.fields;
+    if (fields && allowed && Object.keys(fields).some(k=>!allowed.includes(k))) {
+      return this.note(actor,'field-scope/'+m.messageId,'请使用原待补卡填写',['可直接回复原卡补充资料，由发起人提交本轮回答。']);
     }
-    const { uploads, documentUploadIds, notices } = await this.resources(m, actor, interactionId);
-    if (notices.length) await this.note(actor, 'material-notices/' + op, '资料读取结果', notices, { target: { taskId }, gate: { kind: 'manual' } });
+    const { uploads, documentUploadIds, notices } = await this.resources(m,actor,interactionId,privateRef);
+    if (notices.length) await this.note(actor,'material-notices/'+op,'资料读取结果',notices,
+      {target,revision:current.revision,gate:{kind:'interaction',id:i.id,version:digest(i)}});
     if (!content && !uploads.length) return;
-    const command: MaterialCommand = { taskId, interactionId, version: sourceVersion(m), operationKey: op, messageId: m.messageId, text: source || undefined,
+    const command: MaterialCommand = { ...target, occurredAt:m.occurredAt,version: sourceVersion(m), operationKey: op, messageId: m.messageId, text: source || undefined,
       fields, ownerAction, uploadIds: uploads, documentUploadIds };
     await this.savePrepared(actor, op, command, []);
     await this.finishMaterial(m, command);
   }
-  private async finishMaterial(m: IncomingMessage, command: MaterialCommand, replay = false): Promise<void> {
+  private async finishMaterial(m: IncomingMessage | ReceivedAction, command: MaterialCommand, replay = false): Promise<void> {
     const actor = actorOf(m);
-    if (await this.db.wasWithdrawn(m, m.messageId)) return;
+    if (m.kind==='message' && await this.db.wasWithdrawn(m,m.messageId)) return;
     let response;
     try { response = await this.api.material(actor, command); }
     catch (error) {
-      if (replay && command.uploadIds.length && error instanceof ChannelApiError && [400,404,410].includes(error.status)) {
-        const status = await this.api.status(actor, command.taskId);
-        if (status.interactions.some(i => i.id === command.interactionId)) {
-          return this.routeMaterial(m, command.taskId, command.interactionId, true);
-        }
+      if (m.kind==='message' && replay && command.uploadIds.length && error instanceof ChannelApiError && [400,404,410].includes(error.status)) {
+        return this.routeMaterial(m,command.taskId,command.interactionId,command.revision,command.privateRef,true);
       }
       throw error;
     }
-    const { taskId, interactionId, operationKey } = command;
-    const target = { taskId, interactionId };
-    await this.note(actor, 'received/' + operationKey, '资料已收到', [
-      `工单 ${taskId} · ${response.complete ? '该待补项已完成' : '资料已登记，待补项仍可继续填写'}`,
-      command.ownerAction ? '已向本单提交发起人回答。' : m.chatType === 'group' ? '已补给本单，可供本群复用。' : '已补给本单。',
-    ], { target, gate: { kind: 'manual' } });
-    await this.db.link(m, m.messageId, { ...target, sourceVersion: command.version });
-    await this.db.rows('UPDATE intake_gateway.tasks SET poll_at=now() WHERE scope=$1 AND task_id=$2', [roomKey(m), taskId]);
-    await this.db.rows('DELETE FROM intake_gateway.prepared WHERE scope=$1 AND operation=$2', [roomKey(m), operationKey]);
+    const { taskId, interactionId, operationKey, revision, privateRef } = command;
+    const target = { taskId,interactionId,revision,privateRef };
+    const lines = command.ownerAction ? [response.complete ? '本轮回答已提交，执行进度请查看工单卡。' : '已保存本页填写内容，请在更新后的待补卡继续填写。'] : [
+      response.complete ? '本轮待补项已完成，执行进度请查看工单卡。' : '资料已登记，本轮待补项仍可继续填写。',
+      m.chatType === 'group' ? '已补给本单，可供本群复用。' : '已补给本单。',
+    ];
+    const title = command.ownerAction ? response.complete ? '回答已收到' : '本页已保存' : '资料已收到';
+    await this.note(actor,'received/'+operationKey,title,lines,{target,gate:{kind:'manual'}});
+    await this.db.tx(async c=>{
+      await this.db.link(actor,command.messageId,{...target,sourceVersion:command.version},null,c);
+      await c.query('UPDATE intake_gateway.tasks SET poll_at=now() WHERE account=$1 AND task_id=$2',[this.db.account,taskId]);
+      await c.query('DELETE FROM intake_gateway.prepared WHERE scope=$1 AND operation=$2',[roomKey(actor),operationKey]);
+    });
   }
 
   async project(actor: Actor, status: TaskStatus) {
@@ -491,18 +554,9 @@ export class Workflow {
     }
     // Refresh existing active cards once on rollout, even if their task state has not changed.
     await this.db.enqueue(anchor + '/' + generation + (canStop ? '/stop' : ''), { actor, anchor, target: task, card: {
-      title: '栖知工单', lines: this.progressLines(status), buttons,
+      title: '栖知工单', lines: this.progressLines(status,actor), buttons,
     }, gate: { kind: 'status', state: status.state, revision: status.revision } });
-    for (const i of status.interactions) {
-      const anchor = interactionAnchor(status.taskId, i.id);
-      const lines = [`工单 ${status.taskId}`, i.title];
-      if (i.fields.length) lines.push(`可补资料字段：${i.fields.join('、')}。请回复本卡附上资料。多字段可按 JSON 对象填写。`);
-      else lines.push('可回复本卡附上待用资料，决定由发起人在栖知完成。');
-      if (actor.chatType === 'p2p' && i.prompt) lines.push(i.prompt);
-      if (actor.chatType === 'p2p' && i.ownerFields?.length) lines.push(`发起人回答字段：${i.ownerFields.join('、')}。回复“回答 ”和 JSON 字段对象即可提交。`);
-      await this.db.enqueue(anchor + '/' + digest(i), { actor, anchor, target: { ...task, interactionId: i.id },
-        card: { title: '工单待补充', lines }, gate: { kind: 'interaction', id: i.id, version: digest(i) } });
-    }
+    await this.questions.project(current.owner,status,current.status?.revision);
     if (status.state === 'awaiting_review') {
       const anchor = `review/${status.taskId}/${status.revision}/${status.reviewId || 'direct'}`;
       const a = { kind: 'review' as const, ...task, revision: status.revision, reviewId: status.reviewId };

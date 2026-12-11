@@ -24,10 +24,16 @@ export function materialFields(q: Question): string[] {
       canonical(template.responseSchema) !== canonical(q.response_schema)) return [];
   return ['material'];
 }
-export function publicQuestion(q: Question, personal: boolean) {
+export type QuestionDetails = Question & {review_files:{id:string;filename:string}[];supplied_fields:string[];expired:boolean};
+type QuestionProjection = {id:string;title:string;fields:string[];ownerOnly:boolean;privateOnly?:boolean;ownerFields?:string[];
+  prompt?:string;responseSchema?:Question['response_schema'];reviewFiles?:QuestionDetails['review_files'];suppliedFields?:string[]};
+export function projectQuestion(q: QuestionDetails, personal: boolean, publicSources: boolean): QuestionProjection {
   const fields = materialFields(q);
+  if (!personal && (!fields.length || !publicSources || q.review_files.length)) {
+    return {id:q.id,title:'待发起人私下填写，可回复本项补充公开资料',fields:[],ownerOnly:true,privateOnly:true};
+  }
   const all = Object.keys(q.response_schema.properties);
   const ownerOnly = !fields.length || (q.response_schema.required ?? []).some(k => !fields.includes(k));
-  return {id:q.id,title:personal ? q.title : fields.length ? q.title : '待发起人回答，可回复本项补充资料',
-    fields,ownerOnly,...(personal ? {ownerFields:all,prompt:q.prompt} : {})};
+  return {id:q.id,title:q.title,fields,ownerOnly,ownerFields:all,prompt:q.prompt,responseSchema:q.response_schema,
+    suppliedFields:q.supplied_fields.filter(key => all.includes(key)),...(personal && q.review_files.length ? {reviewFiles:q.review_files} : {})};
 }

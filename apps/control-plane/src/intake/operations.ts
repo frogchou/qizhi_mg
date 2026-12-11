@@ -39,7 +39,7 @@ export class FeishuOperations {
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit<1 || limit>500) throw new BadRequestException('分页大小须为 1 到 500。');
     const items = await this.db.query(`SELECT o.task_id AS "taskId",o.app_id AS "appId",o.tenant_key AS "tenantKey",o.chat_id AS "chatId",
       o.chat_type AS "chatType",o.open_id AS "openId" FROM feishu_origins o JOIN tasks t ON t.id=o.task_id
-      JOIN feishu_bindings b ON b.app_id=o.app_id AND b.tenant_key=o.tenant_key AND b.open_id=o.open_id AND b.token_id=o.owner_token_id
+      JOIN feishu_bindings b ON b.binding_id=o.binding_id AND b.app_id=o.app_id AND b.tenant_key=o.tenant_key AND b.open_id=o.open_id AND b.token_id=o.owner_token_id
       JOIN console_tokens u ON u.id=b.token_id AND u.role='user' AND u.enabled AND (u.expires_at IS NULL OR u.expires_at>clock_timestamp())
       LEFT JOIN feishu_groups g ON g.app_id=o.app_id AND g.tenant_key=o.tenant_key AND g.chat_id=o.chat_id
       WHERE o.app_id=$1 AND o.tenant_key=$2 AND o.task_id>$3 AND (o.chat_type='p2p' OR g.active)
