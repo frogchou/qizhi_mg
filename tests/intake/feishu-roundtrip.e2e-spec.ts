@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import multipart from '@fastify/multipart';
@@ -11,6 +11,7 @@ import { ConsoleTokens } from '../../apps/control-plane/src/config/console-token
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source';
 import { TaskOrchestrationService } from '../../apps/control-plane/src/tasks/task-orchestration.service';
 import { IntakeGateway } from '../../apps/intake-gateway/src/gateway';
+import { bindEvents } from '../../apps/intake-gateway/src/main';
 import type { Actor, ChannelCard, FeishuTransport, IncomingMessage } from '../../apps/intake-gateway/src/ports';
 import { requiredTestDatabaseUrl } from '../control-plane/test-database';
 
@@ -20,6 +21,7 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const account = {appId:'cli_' + randomUUID(), tenantKey:'enterprise-test'};
 const li: Actor = {...account,chatId:'oc_project',chatType:'group',openId:'ou_li'};
 const wang: Actor = {...li,openId:'ou_wang'};
+const privateOwner: Actor = {...li,chatType:'p2p',chatId:'oc_private_'+li.openId};
 const sent = new Map<string,ChannelCard>();
 const incoming = new Map<string,IncomingMessage>();
 const transport: FeishuTransport = {
@@ -33,6 +35,7 @@ const transport: FeishuTransport = {
   async sendFile() { throw Error('unexpected file'); },
 };
 let app: NestFastifyApplication, gateway: IntakeGateway, scratch: string;
+let dispatcher: ReturnType<typeof bindEvents>;
 const consoleApi = async (token:string, suffix:string, post?: object) => {
   const r = await app.inject({method:post ? 'POST':'GET',url:'/v1/me/feishu' + suffix,
     headers:{authorization:'Bearer '+token},...(post ? {payload:post}: {})});
@@ -57,12 +60,19 @@ async function message(who:Actor,text:string,mentionsBot=false) {
   await gateway.receive(m);
   return m;
 }
-async function click(who:Actor,label:string) {
+async function click(who:Actor,label:string,answer?:string) {
   const card = cardWith(label);
   expect(card).toBeDefined();
   const [messageId,body] = card!;
-  await gateway.receive({...who,kind:'action',eventId:randomUUID(),occurredAt:new Date().toISOString(),messageId,
-    actionRef:body.buttons!.find(b=>b.label===label)!.ref});
+  const response = await dispatcher.invoke({
+    schema:'2.0',
+    header:{event_type:'card.action.trigger',event_id:randomUUID(),create_time:`${Date.now()}123`,
+      app_id:who.appId,tenant_key:who.tenantKey},
+    event:{operator:{open_id:who.openId,tenant_key:who.tenantKey},context:{open_message_id:messageId,open_chat_id:who.chatId},
+      action:{tag:'button',value:{ref:body.buttons!.find(b=>b.label===label)!.ref},
+        ...(answer === undefined ? {} : {form_value:{answer}})}},
+  }, {needCheck:false});
+  expect(response).toMatchObject({toast:{type:'info'}});
 }
 async function pair(who:Actor) {
   const owner = await app.get(ConsoleTokens).create({name:who.openId,role:'user',purpose:'fixture',enabled:true,expiresAt:null,datasetIds:[]});
@@ -73,14 +83,25 @@ async function pair(who:Actor) {
   return owner;
 }
 
+async function openPrivateOrder(): Promise<string> {
+  await pair(privateOwner);
+  await message(privateOwner,'生成一份测试报告');
+  await settle(()=>Boolean(cardWith('查进度')));
+  const [task] = await db.query('SELECT id FROM tasks');
+  return task.id;
+}
+
 describe('飞书大厅与真实中台 HTTP 往返', () => {
-  beforeAll(async () => {
+  beforeEach(async () => {
+    sent.clear(); incoming.clear();
     const secret = randomUUID();
     vi.stubEnv('MG_FEISHU_APP_ID',account.appId);
     vi.stubEnv('MG_FEISHU_TENANT_KEY',account.tenantKey);
     vi.stubEnv('MG_INTAKE_SERVICE_TOKEN_SHA256',sha(secret));
     scratch = await mkdtemp(join(tmpdir(),'qizhi-roundtrip-'));
-    await db.initialize(); await db.dropDatabase(); await db.runMigrations();
+    await db.initialize(); await db.dropDatabase();
+    await db.query('DROP SCHEMA IF EXISTS intake_gateway CASCADE');
+    await db.runMigrations();
     app = await NestFactory.create(AppModule.register({dataSource:db,adminTokenHash:sha('fixture-admin'),
       nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn()},taskRuntime:{workspaceRoot:scratch,ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[]}
     }),new FastifyAdapter(),{logger:false});
@@ -88,9 +109,10 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
     vi.spyOn(app.get(TaskOrchestrationService),'enqueue').mockImplementation(()=>undefined);
     await app.listen(0,'127.0.0.1');
     gateway = new IntakeGateway({...account,databaseUrl,controlPlaneUrl:await app.getUrl(),serviceToken:secret,pollIntervalMs:25},transport);
+    dispatcher = bindEvents(gateway,{...account,botOpenId:'ou_bot'},()=>{});
     await gateway.init(); await gateway.connected('available');
   },30_000);
-  afterAll(async () => {
+  afterEach(async () => {
     if (gateway) await gateway.stop();
     if (app) await app.close();
     if (db.isInitialized) await db.destroy();
@@ -132,5 +154,22 @@ describe('飞书大厅与真实中台 HTTP 往返', () => {
     const other = await app.inject({method:'GET',url:'/v1/tasks/'+task.id,headers:{authorization:'Bearer '+second.secret}});
     expect(other.statusCode).toBe(404);
     expect(await db.query('SELECT memory_id FROM feishu_task_memory WHERE task_id=$1',[list.json()[0].id])).not.toHaveLength(0);
+  },40_000);
+
+  it('单聊点击原卡片的查进度会收到该工单的进度', async () => {
+    const taskId = await openPrivateOrder();
+    await click(privateOwner,'查进度');
+    await settle(()=>[...sent.values()].some(card=>card.title==='工单进度' && card.lines.some(line=>line.includes(taskId))));
+  },40_000);
+
+  it('单聊发起人在验收表单点验收并接收会生成交付回执', async () => {
+    const taskId = await openPrivateOrder();
+    await db.query("UPDATE tasks SET state='awaiting_review',planner_summary=$2 WHERE id=$1",
+      [taskId,JSON.stringify({mode:'direct_answer',summary:'测试报告定稿'})]);
+    await settle(()=>Boolean(cardWith('验收并接收')));
+    await click(privateOwner,'验收并接收','通过');
+    await settle(async ()=>(await db.query('SELECT 1 FROM feishu_delivery_items WHERE task_id=$1 AND receipt_id IS NOT NULL',[taskId])).length>0);
+    expect(await db.query('SELECT state FROM tasks WHERE id=$1',[taskId])).toEqual([{state:'accepted'}]);
+    expect(await db.query('SELECT 1 FROM feishu_review_decisions WHERE task_id=$1',[taskId])).toHaveLength(1);
   },40_000);
 });

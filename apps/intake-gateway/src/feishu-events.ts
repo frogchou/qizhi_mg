@@ -12,10 +12,13 @@ function decoded(value: unknown): Fields {
   try { return fields(JSON.parse(value)); } catch { return {}; }
 }
 function iso(value: unknown): string | undefined {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return;
-  const date = new Date(n < 1e11 ? n * 1000 : n);
-  if (Number.isFinite(date.getTime())) return date.toISOString();
+  const epoch = Number(value);
+  if (!Number.isFinite(epoch) || epoch <= 0 || epoch > Number.MAX_SAFE_INTEGER) return;
+  // Message timestamps can be seconds or milliseconds. Card callbacks also send Unix microseconds.
+  let milliseconds = epoch;
+  if (epoch < 1e11) milliseconds = epoch * 1000;
+  else if (epoch >= 1e14) milliseconds = Math.trunc(epoch / 1000);
+  return new Date(milliseconds).toISOString();
 }
 export function documentRef(raw: string): {type: 'docx' | 'wiki'; token: string} | null {
   try {

@@ -80,6 +80,15 @@ describe('飞书 SDK 消息、会话与文档适配', () => {
     expect(result.events).toMatchObject([{messageId:'om_material',parentId:'om_old'},{kind:'recall',messageId:'om_withdrawn'}]);
     expect(list).toHaveBeenCalledWith({params:expect.objectContaining({container_id_type:'thread',container_id:'omt_old'})});
   });
+  it.each([
+    ['1796957523', '2026-12-11T02:52:03.000Z'],
+    ['1796957523022', '2026-12-11T02:52:03.022Z'],
+    ['1796957523022570', '2026-12-11T02:52:03.022Z'],
+  ])('将飞书卡片回调时间 %s 转换为 UTC 毫秒', async (createTime, expected) => {
+    const callback = {...header, create_time:createTime, context:{open_message_id:'om_card',open_chat_id:chat.chatId},
+      operator:{open_id:actor.openId},action:{value:{ref:'progress'}}};
+    expect((await normalizeCallback(callback,app,async () => chat))?.occurredAt).toBe(expected);
+  });
   it('卡片使用原消息、实际操作者和已记录的会话类型', async () => {
     const cb = {...header,context:{open_message_id:'om_card',open_chat_id:chat.chatId},
       operator:{open_id:'ou_wang'},action:{value:{ref:'opaque'},form_value:{answer:'修改封面'}}};
