@@ -332,7 +332,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     return () => window.clearTimeout(timer);
   },[identity,api]);
 
-  return <main className="console-shell">
+  return <main className={page === 'knowledge' || page === 'feishu' ? 'console-shell account-view' : 'console-shell'}>
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
       <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <button className={page === 'feishu' ? 'active' : ''} onClick={() => setPage('feishu')}>绑定飞书</button>}{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>

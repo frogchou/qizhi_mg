@@ -10,4 +10,112 @@
 .token-table { overflow-x: auto; margin-top: 18px; }
 .token-table table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .token-table th,.token-table td { text-align: left; padding: 10px; border-bottom: 1px solid #dce3ea; overflow-wrap: anywhere; }
-.knowledge-hit p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.console-shell.account-view .execution-main {
+  padding: clamp(22px, 3.2vw, 48px);
+  background: #f7f8fc;
+}
+.account-page {
+  --account-border: #dde3ee;
+  --account-muted: #56657d;
+  --account-accent: #3441bd;
+  max-width: 850px;
+  margin-inline: auto;
+  min-width: 0;
+  color: #19263f;
+  line-height: 1.55;
+}
+.account-heading { margin-bottom: 24px; }
+.account-heading h2 { margin: 0; font-size: clamp(24px, 2.25vw, 30px); line-height: 1.3; letter-spacing: -.02em; }
+.account-heading p { margin: 7px 0 0; font-size: 14px; color: var(--account-muted); }
+.account-card, .binding-guide { background: white; border: 1px solid var(--account-border); border-radius: 12px; box-shadow: 0 2px 6px #182a4c05; }
+.account-card-head, .account-card-foot { display: flex; align-items: center; gap: 12px; padding: 17px 23px; }
+.account-card-head { justify-content: space-between; border-bottom: 1px solid var(--account-border); }
+.account-card-head h3 { margin: 0; font-size: 16px; }
+.account-card-foot { border-top: 1px solid var(--account-border); justify-content: flex-end; padding-block: 13px; }
+.catalog-count, .pair-actions { color: var(--account-muted); font-size: 13px; }
+.catalog-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.catalog-table th { font-size: 12px; font-weight: 600; background: #f7f9fc; color: var(--account-muted); }
+.catalog-table th, .catalog-table td { padding: 10px 23px; text-align: left; }
+.catalog-table td { padding-block: 16px; }
+.catalog-table tbody tr + tr { border-top: 1px solid #e9edf4; }
+.catalog-table .catalog-number { text-align: right; width: 6.8em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.catalog-entry { display: flex; gap: 13px; align-items: center; overflow-wrap: anywhere; }
+.catalog-entry strong { font-weight: 650; }
+.catalog-entry p { margin: 3px 0 0; color: var(--account-muted); font-size: 13px; }
+.catalog-book { flex: 0 0 34px; height: 36px; border-radius: 8px; background: #edeffc; display: grid; place-items: center; }
+.catalog-book::before { content: ''; box-sizing: border-box; width: 16px; height: 19px; border: 1.5px solid #6571b9; border-left-width: 4px; border-radius: 2px 3px 3px 2px; }
+.account-message, .account-alert { margin: 0; padding: 20px 23px; color: var(--account-muted); font-size: 14px; overflow-wrap: anywhere; }
+.account-message p { margin: 0 0 10px; }
+.account-alert { background: #fff7ef; color: #7e421c; border: 1px solid #efdbca; border-radius: 8px; margin-bottom: 14px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.binding-status { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 20px; background: #eff2f7; color: #54627a; font-size: 12px; white-space: nowrap; }
+.binding-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.binding-status.is-bound { color: #17654b; background: #e6f5ed; }
+.binding-status.in-progress { color: #4a4dad; background: #eef0ff; }
+.identity-fields { display: grid; gap: 17px; padding: 20px 23px 23px; }
+.copy-field, .step-body { min-width: 0; }
+.copy-label { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; font-weight: 650; font-size: 13px; }
+.copy-label span { font-weight: 400; color: var(--account-muted); font-size: 12px; }
+.copy-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 6px 8px 6px 13px; border-radius: 7px; border: 1px solid #e0e5ef; background: #f7f9fc; }
+.copy-line code { color: #23334d; overflow-wrap: anywhere; user-select: all; font: 13px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.account-page button { font-family: inherit; line-height: 1.35; cursor: pointer; }
+.account-page button:disabled { opacity: .6; cursor: wait; }
+.account-primary, .account-secondary, .copy-action, .account-link { font-weight: 600; border-radius: 6px; }
+.account-page .account-primary, .account-page .account-secondary { padding: 8px 14px; font-size: 13px; }
+.account-primary { border: 1px solid var(--account-accent); background: var(--account-accent); color: white; }
+.account-primary:hover { background: #28349b; }
+.account-secondary, .copy-action { border: 1px solid #cdd5e3; background: white; color: #3a4860; }
+.account-secondary:hover, .copy-action:hover { border-color: #a8b2d5; background: #f3f5fe; color: var(--account-accent); }
+.account-page .copy-action { font-size: 12px; padding: 5px 9px; min-width: 58px; }
+.account-page .account-link { border: 0; padding: 4px 0; background: transparent; color: var(--account-accent); font-size: 13px; }
+.account-link:hover { text-decoration: underline; }
+.account-page :is(button, summary):focus-visible { outline: 2px solid #4958d5; outline-offset: 3px; }
+.copy-hint { display: block; margin-top: 5px; font-size: 12px; color: var(--account-muted); }
+.account-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.binding-guide { margin-top: 16px; }
+.binding-guide summary { padding: 14px 23px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.binding-guide summary::marker { color: #6e7892; }
+.binding-guide ol { margin: 0; padding: 0 24px 18px 46px; font-size: 13px; }
+.binding-guide li + li { margin-top: 8px; }
+.binding-guide p { margin: 2px 0 0; color: var(--account-muted); }
+.binding-steps { list-style: none; padding: 21px 23px 24px; margin: 0; }
+.binding-steps > li { display: grid; grid-template-columns: 27px minmax(0, 1fr); gap: 13px; position: relative; }
+.binding-steps > li + li { padding-top: 23px; }
+.binding-steps > li:not(:last-child)::after { position: absolute; content: ''; width: 1px; top: 30px; bottom: -19px; left: 13px; background: #e2e6f1; }
+.binding-steps > li + li:not(:last-child)::after { top: 53px; }
+.step-number { display: grid; place-items: center; width: 27px; height: 27px; border-radius: 50%; background: #f0f2f7; color: var(--account-muted); font: 600 13px/1 system-ui, sans-serif; }
+.binding-steps [aria-current=step] .step-number { background: var(--account-accent); color: white; }
+.binding-steps .is-complete .step-number { background: #e6f5ed; color: #17654b; }
+.step-body h4 { margin: 1px 0 3px; font-size: 15px; }
+.step-body > p { margin: 0; color: var(--account-muted); font-size: 13px; }
+.step-body > button, .step-body > .pair-code, .step-body > .pair-hint { margin-top: 12px; }
+.pair-code .copy-line { background: #f2f3ff; border-color: #dce0f8; }
+.pair-code code { font-weight: 650; letter-spacing: .04em; }
+.pair-actions, .confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 10px; }
+.step-body .identity-fields { padding: 14px 0 4px; gap: 12px; }
+@media (min-width: 781px) and (max-width: 1080px) {
+  .console-shell.account-view { grid-template-columns: clamp(215px, 25vw, 270px) minmax(0, 1fr); }
+}
+@media (max-width: 780px) {
+  .console-shell .console-topbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; padding: 10px 14px 0; }
+  .console-shell .console-topbar .top-actions { grid-area: 1 / 2; }
+  .console-shell .console-topbar nav { display: flex; grid-column: 1 / -1; overflow-x: auto; min-width: 0; gap: 2px; padding-bottom: 5px; }
+  .console-shell .console-topbar nav button { flex-shrink: 0; white-space: nowrap; padding: 7px 10px; font-size: 13px; }
+  .console-shell.account-view .task-sidebar { display: none; }
+  .console-shell.account-view .execution-main { padding: 22px 14px; min-height: 80vh; }
+  .account-heading { margin-bottom: 17px; }
+  .account-card-head, .account-card-foot, .identity-fields, .binding-steps, .binding-guide summary, .account-message, .catalog-table th, .catalog-table td { padding-inline: 14px; }
+  .catalog-entry { gap: 9px; }
+  .binding-steps > li { gap: 9px; }
+  .copy-line { padding-left: 9px; gap: 6px; }
+}
+@media (max-width: 480px) {
+  .console-shell.account-view { background: #f7f8fc; }
+  .copy-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 8px; }
+  .copy-label { grid-area: 1 / 1; margin: 0; }
+  .copy-line { display: contents; }
+  .copy-line code { grid-area: 2 / 1 / 3 / -1; padding: 9px 10px; border: 1px solid #e0e5ef; border-radius: 7px; background: #f7f9fc; }
+  .copy-line .copy-action { grid-area: 1 / 2; }
+  .copy-hint { grid-column: 1 / -1; }
+  .pair-code code { background: #f2f3ff; border-color: #dce0f8; }
+}
