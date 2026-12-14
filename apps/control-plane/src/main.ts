@@ -1,3 +1,4 @@
+import { ApiOrderWorker } from './api-gateway/worker.js';
 import { emailUploadLimit } from './email/gateway-controller.js';
 import { KnowledgeHub } from './knowledge/hub.js';
 import { resolve as resolveKnowledgePath } from 'node:path';
@@ -58,6 +59,7 @@ async function main(): Promise<void> {
     catch { logger.warn('task_recovery', 'stop_retry_required', { taskId: task.id }); }
   }
   await app.get(TaskRecoveryService).recoverInterrupted();
+  app.get(ApiOrderWorker).start();
   app.get(TaskLivenessService).start();
   app.get(AssemblyService).start();
 }

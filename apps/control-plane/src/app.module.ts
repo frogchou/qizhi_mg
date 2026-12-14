@@ -1,3 +1,5 @@
+import { ApiOrderWorker } from './api-gateway/worker.js';
+import { ApiOrdersController } from './api-gateway/orders.controller.js';
 import {KnowledgeAdminController,KnowledgeController} from './knowledge/controllers.js';
 import { EmailBindingController } from './email/binding-controller.js';
 import { EmailGatewayController, EmailServiceGuard } from './email/gateway-controller.js';
@@ -73,9 +75,10 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [EmailBindingController, EmailGatewayController, FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+      controllers: [ApiOrdersController, EmailBindingController, EmailGatewayController, FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
         TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryReadController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
+        ApiOrderWorker,
         EmailBindings, EmailServiceGuard, EmailInbox, EmailOutbox, EmailOrders, FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
         AssemblyPlatformAuthGuard,
         PlatformReleases,

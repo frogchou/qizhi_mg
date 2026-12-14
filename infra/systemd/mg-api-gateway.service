@@ -1,0 +1,21 @@
+[Unit]
+Description=Qizhi API Order Gateway
+Wants=network-online.target
+After=network-online.target mg-control-plane.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/qizhi-factory/current
+EnvironmentFile=-/etc/qizhi-factory/api-gateway.env
+ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/api-gateway/src/main.ts
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -52,7 +52,8 @@ export class ConsoleTokens {
   }
   async checkTask(token: ConsoleToken, taskId: string, sharedDownload=false) {
     const rows = await this.db.query(`SELECT 1 FROM tasks WHERE id=$1 AND
-      (owner_token_id=$2 OR ($3 AND coalesce(source_system,'') NOT IN ('feishu','email')))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
+      (owner_token_id=$2 OR ($3 AND coalesce(source_system,'') NOT IN ('feishu','email')
+        AND NOT EXISTS (SELECT 1 FROM api_gateway_orders g WHERE g.task_id=tasks.id)))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
     if (!rows.length) throw new NotFoundException('工单不存在。');
   }
   async checkTransaction(token: ConsoleToken, id: string) {

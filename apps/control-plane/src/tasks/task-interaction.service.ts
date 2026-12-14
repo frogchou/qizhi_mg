@@ -107,8 +107,11 @@ export class TaskInteractionService {
     }
     const answered = await this.get(input.taskId, interaction.id);
     await this.workspaces.appendInteractionMessage(input.taskId, interaction.id, { role: 'user', content: input.message ?? null, response: input.response, inputIds: attachments.map((attachment) => attachment.id), occurredAt: answered.answeredAt });
-    await this.sessions.append(input.taskId, { kind: 'human_interaction_answered', message: `管理员已回答交互问题：${answered.title}。`, detail: { interactionId: answered.id, planNodeKey: answered.planNodeKey, source: answered.source, attachmentCount: attachments.length } });
-    await this.activities.append({ taskId: input.taskId, kind: 'human_interaction_answered', state: 'awaiting_user_input', message: `已收到用户回答，等待恢复节点：${answered.planNodeKey}。`, detail: { interactionId: answered.id, planNodeKey: answered.planNodeKey, source: answered.source, attachmentCount: attachments.length }, source: 'control_plane' });
+    const automatic=input.actorSubject==='api-gateway';
+    const kind=automatic?'api_interaction_answered':'human_interaction_answered';
+    const detail={ interactionId: answered.id, planNodeKey: answered.planNodeKey, source: answered.source, attachmentCount: attachments.length };
+    await this.sessions.append(input.taskId, { kind, message: `${automatic?'API 网关':'管理员'}已回答交互问题：${answered.title}。`, detail });
+    await this.activities.append({ taskId: input.taskId, kind, state: 'awaiting_user_input', message: `已收到${automatic?'API 网关自动':'用户'}回答，等待恢复节点：${answered.planNodeKey}。`, detail, source: 'control_plane' });
     return { accepted: true, state: 'answered', interaction: answered, attachments };
   }
 

@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, NotFoundException } from '@nest
 import type { EntityManager } from 'typeorm';
 
 export type ChannelReviewFence = {
-  source?: 'email'|'feishu';
+  source?: 'email'|'feishu'|'api';
   revisionNumber?: unknown; key?: string; ownerTokenId?: string; uploadSubject?: string; releaseToGroup?: boolean;
   authorize?: (manager: EntityManager) => Promise<void>;
   committed?: (manager: EntityManager) => Promise<void>;
@@ -14,6 +14,12 @@ export {claimChannelReview as claimFeishuReview};
 /** Called with the task locked. Authenticate the current actor even when replaying a committed decision. */
 export async function claimChannelReview(manager: EntityManager, task: LockedTask, decision: string,
   round: string | null | undefined, fence?: ChannelReviewFence): Promise<'legacy'|'claimed'|'replay'> {
+  if(fence?.source==='api'){
+    if(task.source_system!=='api' || !fence.authorize || task.owner_token_id!==fence.ownerTokenId ||
+       task.revision_number!==fence.revisionNumber || decision!=='accept')throw new ConflictException('API 工单验收轮次已变化。');
+    await fence.authorize(manager);
+    return 'legacy';
+  }
   if (task.source_system!=='feishu' && task.source_system!=='email') {
     if (fence?.authorize) throw new NotFoundException('该渠道工单不存在。');
     return 'legacy';

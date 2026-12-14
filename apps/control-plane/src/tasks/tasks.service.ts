@@ -79,9 +79,9 @@ export class TaskService {
     return this.createChannelTask('feishu',submission);
   }
 
-  public createChannelTask(source: 'feishu'|'email', submission: ChannelTaskIntake): Promise<TaskReceipt> {
+  public createChannelTask(source: 'feishu'|'email'|'api', submission: ChannelTaskIntake): Promise<TaskReceipt> {
     if (!submission.uploadSubject || submission.uploadSubject===TASK_INPUT_OWNER) throw new BadRequestException('渠道暂存引用须绑定会话及操作。');
-    return this.createOrder(submission.goal,'human_review',submission.inputIds??[],source,{},undefined,undefined,undefined,submission);
+    return this.createOrder(submission.goal,source==='api'?'platform_auto':'human_review',submission.inputIds??[],source,{},undefined,undefined,undefined,submission);
   }
 
   private async createOrder(goal: string, acceptanceMode: string, inputIds: readonly string[], sourceSystem: IntakeSource|'feishu'|'email',
@@ -124,7 +124,7 @@ export class TaskService {
         if (taskOwner) {
           const [owner] = await manager.query(`SELECT role,dataset_ids,enabled AND (expires_at IS NULL OR expires_at>clock_timestamp()) AS active
             FROM console_tokens WHERE id=$1 FOR SHARE`,[taskOwner]);
-          if (!owner?.active || (submission && owner.role!=='user')) throw new NotFoundException('未找到有效的工单发起人。');
+          if (!owner?.active || (submission && sourceSystem!=='api' && owner.role!=='user')) throw new NotFoundException('未找到有效的工单发起人。');
           if (owner.role==='user') {
             const allowed = new Set<string>(owner.dataset_ids);
             scope = {...scope, authorizedDatasetIds:scope.authorizedDatasetIds?.filter(id=>allowed.has(id)) ?? owner.dataset_ids};
@@ -355,9 +355,12 @@ export class TaskService {
       return true;
     });
     if (!applied) return {state:'accepted',decision:'accept'};
-    await this.sessions.append(taskId, { kind: 'human_accepted', message: '管理员已确认验收结果。' });
-    await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'accepted', message: '管理员已确认验收结果。' });
-    await this.activities.append({ taskId, kind: 'human_accepted', state: 'accepted', message: '管理员已确认当前交付。', source: 'control_plane' });
+    const automatic=fence?.source==='api';
+    const kind=automatic?'api_auto_accepted':'human_accepted';
+    const message=automatic?'API 网关已自动接收当前交付。':'管理员已确认验收结果。';
+    await this.sessions.append(taskId, { kind, message });
+    await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'accepted', message });
+    await this.activities.append({ taskId, kind, state: 'accepted', message: automatic?message:'管理员已确认当前交付。', source: 'control_plane' });
     return { state: 'accepted', decision: 'accept' };
   }
 

@@ -142,6 +142,10 @@ PostgreSQL 是第一期任务状态、审计与恢复信息的唯一持久化真
 - `task_interactions` 在同一任务、计划节点与恢复轮次只有一条 `pending` 记录；状态按 `pending → answered → resumed` 推进，或由管理员显式转为 `cancelled`。浏览器回答由幂等键保护。
 - `task_nodes.node_type` 与 `definition` 保存不可变的编译节点定义；`human_interaction` 也拥有运行时节点，但不伪造智能体身份或执行尝试。
 
+### API 网关工单登记（迁移 0035）
+
+`api_gateway_orders` 随工单创建原子写入。主键为 `task_id`，`owner_token_id` 引用中台已有账号。去重键摘要在同一账号内唯一，未提供键时为 NULL。后台处理器只认领本表中归属匹配的工单，`next_check_at` 用作短期认领到期时间，`failure_code` 记录无法无人值守继续时的具体原因。见[运行说明](../../../../docs/runbooks/api-gateway.md)。
+
 ### 交付验收轮次（迁移 0007）
 
 `task_acceptance_rounds` 每个任务、每轮有唯一记录。id 为客户端决定需匹配的 UUID，task_id 关联任务，round 从 1 递增。criteria 保存来源于用户原话的要求、优先级和依据。assessment 保存逐项状态、理由、引用证据、智能体披露的资料缺项及核验异常。created_at 为完成核验时间。decision 和 decided_at 为管理员决定及时间，尚未决定时为空。supplement_node 保存该轮批准的补查节点与有界上下文，在重启后供调度器恢复。原执行图及先前节点结果保留。
