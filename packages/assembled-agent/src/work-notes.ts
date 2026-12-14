@@ -15,7 +15,7 @@ export function businessWorkOrderContext(context:TaskEnvelope['workOrderContext'
     workFiles?'事务工作文件属于当前事务。业务程序通过 SDK 的事务工作文件操作读取及提交文件，工作区位置在 job.workOrderContext.workFiles。':'',
     context.kind==='transaction'?workOrderCapabilities.inputs.transaction_memory.description+workOrderCapabilities.inputs.transaction_files.description+
       '下一步从 job.reply.file 读取事务相对路径、内容、编码与摘要。':'',
-    context.kind==='transaction'?'工单终态时中台归档笔记，正式交付在验收后进入事务成果。':''].filter(Boolean).join('\n');
+    context.kind==='transaction'?'协作事务仅共享已发布的内容，工单笔记留在本单。优先采用有效的 decision 正式记忆。共享工作文件请勿写入私人资料和凭据。':''].filter(Boolean).join('\n');
   return {kind:context.kind,transactionId:context.transactionId,transactionName:context.transactionName,workNotes:notes,...(workFiles&&{workFiles}),guide};
 }
 
@@ -66,6 +66,7 @@ export function previousNativeWorkspaceGuide(context:TaskEnvelope['workOrderCont
     '运行时和包内步骤按本单实际授权工作。由中台管理资料路径，勿要求用户提供、绑定或挂载事务记忆目录。'].filter(Boolean).join('\n');
 }
 
+/** Reconstruct historical receipt hashes only. Current requests use describeNativeOrder. */
 export function nativeWorkspaceGuide(context:TaskEnvelope['workOrderContext'],files:{target?:string;path:string}[],scriptPaths:readonly string[]=[]) {
   if(!context)return '';
   const {inputs,trialModes,packageScript}=workOrderCapabilities;
@@ -76,10 +77,10 @@ export function nativeWorkspaceGuide(context:TaskEnvelope['workOrderContext'],fi
   return [origin,inTransaction&&context.isAssemblyTrial?trialModes.test_transaction:'',
     inputs.node_network.description,'只读输入位于 /work/inputs/，需要交付的文件写入 /work/outputs/。',
     memory?'本轮事务记忆快照为 /work/inputs/'+memory.path+'。':'',
-    inTransaction?inputs.transaction_memory.description:'',inTransaction?inputs.transaction_files.description:'',
+    inTransaction?'事务内可用 list_transaction_memory 读取已归档事件及笔记。事务记忆没有给脚本直接写入的跨单目录。':'',inTransaction?inputs.transaction_files.description:'',
     inTransaction&&context.transactionId&&context.workFiles?'本事务工作文件位于 /work/transaction-work。本轮可在其中新建、修改、删除事务文件，包括本事务需复用的私钥或配置；随包脚本也可直接读写。中台在原生会话正常结束时一次性保存更改，供同一事务后续工单使用；并发版本冲突会报告，交付给用户的成果仍写 /work/outputs/。':'',
     context.workNotes?inputs.work_notes.description:'',
-    inTransaction?inputs.node_outputs.description:'本单笔记与交付保存在本单中。',
+    inTransaction?'本单可写输出用于交付文件。验收后的事务成果由中台归档，供后续工单领取。':'本单笔记与交付保存在本单中。',
     scriptPaths.length?packageScript.name+' 的本单参数定义 '+JSON.stringify(packageScriptInputSchema(scriptPaths))+'。'+packageScript.boundary:'',
   ].filter(Boolean).join('\n');
 }

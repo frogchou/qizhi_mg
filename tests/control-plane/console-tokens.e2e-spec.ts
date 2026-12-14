@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import multipart from '@fastify/multipart';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../../apps/control-plane/src/app.module';
 import { createControlPlaneDataSource } from '../../apps/control-plane/src/database/data-source';
 import { KnowledgeHub } from '../../apps/control-plane/src/knowledge/hub';
+import { TaskArtifactService } from '../../apps/control-plane/src/tasks/task-artifact.service';
 import { TaskInputService } from '../../apps/control-plane/src/tasks/task-input.service';
 import { TaskOrchestrationService } from '../../apps/control-plane/src/tasks/task-orchestration.service';
 import { requiredTestDatabaseUrl } from './test-database';
@@ -39,6 +41,7 @@ describe('console access tokens',() => {
     app = await NestFactory.create(AppModule.register({dataSource:db,adminTokenHash:createHash('sha256').update(admin).digest('hex'),
       nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn()},taskRuntime:{workspaceRoot:root,ragflowBaseUrl:'',ragflowApiKey:'',datasetIds:[],knowledge}
     }),new FastifyAdapter(),{logger:false});
+    await app.register(multipart);
     await app.listen(0,'127.0.0.1');
     vi.spyOn(app.get(TaskOrchestrationService),'enqueue').mockImplementation(()=>undefined);
   });
@@ -59,7 +62,7 @@ describe('console access tokens',() => {
     expect((await request(a.secret,'POST',search,{datasetId:'two',query:'材料'})).statusCode).toBe(403);
     expect((await request(a.secret,'POST','/v1/tasks',{goal:'选库',authorizedDatasetIds:['two']})).statusCode).toBe(403);
 
-    const upload = await app.get(TaskInputService).stageUpload({originalFilename:'note.txt',stream:Readable.from(Buffer.from('shared input'))});
+    const upload = await app.get(TaskInputService).stageUpload({ownerSubject:a.token.id,originalFilename:'note.txt',stream:Readable.from(Buffer.from('shared input'))});
     const created = await request(a.secret,'POST','/v1/tasks',{goal:'普通工单',sourceSystem:'console',inputIds:[upload.id],ownerTokenId:b.token.id});
     expect(created.statusCode,created.body).toBe(201);
     const path = '/v1/tasks/'+created.json().taskId;
@@ -141,20 +144,44 @@ describe('console access tokens',() => {
     const legacy = await create(admin,'原有事务');
     await db.query('UPDATE factory_transactions SET owner_token_id=NULL WHERE id=$1',[legacy]);
     expect((await request(a.secret,'GET','/v1/transactions')).json().map((t:{id:string})=>t.id)).toEqual([id]);
-    expect((await request(admin,'GET',path)).statusCode).toBe(200);
+    expect((await request(admin,'GET',path)).statusCode).toBe(404);
     for (const inaccessible of [other,legacy])
       expect((await request(a.secret,'GET','/v1/transactions/'+inaccessible)).statusCode).toBe(404);
     for (const [method,suffix] of [['GET',''],['PATCH',''],['GET','/pages/tasks/'+id],['POST','/materials'],['POST','/tasks'],['GET','/results/'+id+'/0']] as const)
       expect((await request(b.secret,method,path+suffix)).statusCode).toBe(404);
 
     expect((await request(a.secret,'PATCH',path,{directories:[{path:'docs',purpose:'验收材料'}]})).statusCode).toBe(200);
-    const upload = await app.get(TaskInputService).stageUpload({originalFilename:'sample.txt',stream:Readable.from(Buffer.from('sample'))});
+    const staged = await app.inject({method:'POST',url:'/v1/task-inputs/uploads',
+      headers:{authorization:'Bearer '+a.secret,'content-type':'multipart/form-data; boundary=upload'},
+      payload:'--upload\r\nContent-Disposition: form-data; name="file"; filename="sample.txt"\r\nContent-Type: text/plain\r\n\r\nsample\r\n--upload--\r\n'});
+    expect(staged.statusCode,staged.body).toBe(201);
+    const upload = staged.json().upload;
+    // A staging ID copied into another account's standalone or transaction order must not grant access.
+    for (const endpoint of ['/v1/tasks','/v1/transactions/'+other+'/tasks'])
+      expect((await request(b.secret,'POST',endpoint,{goal:'尝试使用他人上传',inputIds:[upload.id]})).statusCode).toBe(400);
     const created = await request(a.secret,'POST',path+'/tasks',{goal:'个人事务验收',acceptanceMode:'human_review',inputIds:[upload.id]});
     expect(created.statusCode,created.body).toBe(201);
     const taskId = created.json().taskId, taskPath='/v1/tasks/'+taskId;
     const detail=(await request(a.secret,'GET',taskPath)).json();
     expect(detail.task.transaction_id).toBe(id);
-    const material=await request(a.secret,'POST',path+'/materials',{taskId,inputId:detail.inputs[0].id,directory:'docs'});
+    expect(detail.task.authorized_dataset_ids).toEqual([]);
+    const inputUrl=taskPath+'/inputs/'+detail.inputs[0].id+'/download';
+    expect((await request(a.secret,'GET',inputUrl)).body).toBe('sample');
+    for (const stranger of [admin,b.secret]) {
+      for (const url of [taskPath,taskPath+'/interactions',inputUrl])
+        expect((await request(stranger,'GET',url)).statusCode).toBe(404);
+      for (const suffix of ['events/stream-ticket','stop','review','approve','retry-failed-node','inputs/uploads'])
+        expect((await request(stranger,'POST',taskPath+'/'+suffix,{decision:'accept'})).statusCode).toBe(404);
+      for (const url of ['/v1/tasks','/v1/factory/overview','/v1/factory/tasks','/v1/factory/monitor']) {
+        const response = await request(stranger,'GET',url);
+        expect(response.statusCode,response.body).toBe(200);
+        expect(response.body).not.toContain(taskId);
+      }
+    }
+    const changes=await request(admin,'GET','/v1/factory/changes');
+    expect(changes.statusCode,changes.body).toBe(200);
+    expect(changes.body).not.toContain(taskId);
+    const material=await request(a.secret,'POST',path+'/materials',{taskId,inputId:detail.inputs[0].id,directory:'docs',confirmSharing:true});
     expect(material.statusCode,material.body).toBe(201);
     const archived=material.json().memory.find((m:{kind:string})=>m.kind==='material_added');
     expect((await request(a.secret,'GET',path+'/results/'+archived.id+'/0')).body).toBe('sample');
@@ -162,20 +189,64 @@ describe('console access tokens',() => {
     const q='/v1/factory/quality?status=pending_review&limit=1';
     expect((await request(a.secret,'GET',q)).json().items[0].taskId).toBe(taskId);
     expect((await request(b.secret,'GET',q)).json().total).toBe(0);
+    expect((await request(admin,'GET',q+'&taskId='+taskId)).json().total).toBe(0);
     expect((await request(b.secret,'POST',taskPath+'/review',{decision:'accept'})).statusCode).toBe(404);
     const accepted=await request(a.secret,'POST',taskPath+'/review',{decision:'accept'});
     expect(accepted.statusCode,accepted.body).toBeLessThan(300);
     expect((await request(a.secret,'GET','/v1/factory/deliveries')).json().items[0].taskId).toBe(taskId);
     expect((await request(a.secret,'GET',path)).json().tasks[0].state).toBe('accepted');
-    const added=await request(admin,'POST',path+'/tasks',{goal:'管理员代办'});
-    expect((await request(a.secret,'GET','/v1/tasks/'+added.json().taskId)).json().task.owner_token_id).toBe(a.token.id);
+    expect((await request(admin,'GET','/v1/factory/deliveries?taskId='+taskId)).json().total).toBe(0);
+    expect((await request(admin,'POST',path+'/tasks',{goal:'管理员代办'})).statusCode).toBe(404);
+  });
+
+  it('scopes simultaneous retries to each initiator and keeps even a manager out of member execution data',async () => {
+    const member=await issue(['one']);
+    const project=await request(admin,'POST','/v1/transactions',{name:'开发项目',description:'共同开发',directories:[],
+      scope:'members',memberIds:[member.token.id],confirmSharing:true});
+    expect(project.statusCode,project.body).toBe(201);
+    const endpoint='/v1/transactions/'+project.json().id+'/tasks';
+    expect((await request(member.secret,'POST',endpoint,{goal:'成员发生变化后尝试开单',version:project.json().version+1})).statusCode).toBe(409);
+    const order=(secret:string,goal='制定测试计划')=>app.inject({method:'POST',url:endpoint,
+      headers:{authorization:'Bearer '+secret,'idempotency-key':'same-in-different-accounts'},
+      payload:{goal,version:project.json().version,ownerTokenId:'bootstrap-admin'}});
+    const [first,second,retry]=await Promise.all([order(admin),order(member.secret),order(member.secret)]);
+    for (const response of [first,second,retry]) expect(response.statusCode,response.body).toBe(201);
+    const memberId=second.json().taskId;
+    expect(memberId).not.toBe(first.json().taskId);
+    expect(retry.json().taskId).toBe(memberId);
+    expect((await order(member.secret,'另一个需求')).statusCode).toBe(409);
+    const url='/v1/tasks/'+memberId;
+    const memberTask=(await request(member.secret,'GET',url)).json().task;
+    expect(memberTask).toMatchObject({owner_token_id:member.token.id,authorized_dataset_ids:['one']});
+    expect((await request(admin,'GET',url)).statusCode).toBe(404);
+    expect((await request(member.secret,'GET','/v1/tasks/'+first.json().taskId)).statusCode).toBe(404);
+    expect((await request(admin,'POST',url+'/events/stream-ticket')).statusCode).toBe(404);
+    expect((await request(admin,'POST',url+'/approve',{})).statusCode).toBe(404);
+    expect((await request(admin,'GET','/v1/tasks')).body).not.toContain(memberId);
+    expect((await request(admin,'GET','/v1/tasks')).body).toContain(first.json().taskId);
+
+    // Use a verified private artifact so a missing file cannot hide a broken download policy.
+    await db.query("INSERT INTO task_plans(id,task_id,version,plan,state) VALUES ('private-plan',$1,1,'{}','compiled')",[memberId]);
+    await db.query("INSERT INTO task_nodes(id,plan_id,node_key,state) VALUES ('private-node','private-plan','write','completed')");
+    await db.query(`INSERT INTO task_attempts(id,task_node_id,instance_id,lease_token,attempt_number,lease_expires_at,state)
+      VALUES ('private-attempt','private-node','private-instance','private-lease',1,now()+interval '1 hour','completed')`);
+    const bytes=Buffer.from('未发布测试草稿');
+    await writeFile(join(memberTask.workspace_path,'draft.txt'),bytes);
+    const [artifact]=await app.get(TaskArtifactService).archiveVerifiedArtifacts({
+      taskId:memberId,taskNodeId:'private-node',taskAttemptId:'private-attempt',nodeWorkspace:memberTask.workspace_path,
+      artifacts:[{path:'draft.txt',sha256:createHash('sha256').update(bytes).digest('hex')}]});
+    const privateFile=url+'/artifacts/'+artifact.id;
+    expect((await request(member.secret,'GET',privateFile)).body).toBe(bytes.toString());
+    expect((await request(admin,'GET',privateFile)).statusCode).toBe(404);
+    expect((await request(admin,'GET','/v1/factory/runtimes?taskId='+memberId)).json().total).toBe(0);
   });
 
   it('closes an open stream when its expiry time arrives and rejects an outstanding ticket',async () => {
     const a = await issue([]);
     const created = await request(a.secret,'POST','/v1/tasks',{goal:'到期测试'});
     const path = '/v1/tasks/'+created.json().taskId;
-    await request(admin,'PUT','/v1/tokens/'+a.token.id,{...fields,expiresAt:new Date(Date.now()+1000).toISOString()});
+    const [{expiry}] = await db.query("SELECT clock_timestamp()+interval '1.5 seconds' AS expiry");
+    await request(admin,'PUT','/v1/tokens/'+a.token.id,{...fields,expiresAt:expiry.toISOString()});
     const ticket = async () => (await request(a.secret,'POST',path+'/events/stream-ticket')).json().ticket;
     const pending = await ticket();
     const stream = await fetch(await app.getUrl()+path+'/events/stream?ticket='+await ticket(),{signal:AbortSignal.timeout(4000)});

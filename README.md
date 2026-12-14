@@ -4,6 +4,10 @@
 
 在栖知桌面左侧打开「智能体装配」，可在同一页填写基本信息、选择 Skill、MCP 和知识库，再生成智能体、用实际文件测试并提交版本审核。智能工厂里的「智能体生产线」可查看正在运行的实例、已上线版本和待审核版本。[桌面装配指南](apps/control-plane/src/assembly/README.md)
 
+## 事务协作
+
+在控制台的「事务」页选择仅自己、指定成员或组织全员。工单归属实际发起人，事务负责人维护共享决策。详见[操作说明](apps/console/README.md#事务协作)和[权限、接口及升级说明](docs/runbooks/transaction-collaboration.md)。
+
 ## 组成
 
 长文工单可以由专业撰稿者自行判断每章需要哪些资料。中台在工单的授权范围内调度它申请的能力，将证据交还原节点。撰稿和文档模拟发布分别作为独立版本随项目提供。可在控制台的「智能体组装」中配置自己的写作智能体，选择写作技能、MCP 工具和常用业务能力。[运行示例与调用协议](docs/runbooks/task-capability-calls.md) · [智能体组装](docs/runbooks/writing-agent-assembly.md)

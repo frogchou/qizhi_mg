@@ -112,12 +112,12 @@ export class TaskWorkspaceService {
     return path;
   }
 
-  public async writeNodeEnvelope(taskId: string, nodeKey: string, envelope: unknown, revisionNumber=0, guideContext?: WorkOrderContext): Promise<string> {
+  public async writeNodeEnvelope(taskId: string, nodeKey: string, envelope: unknown, revisionNumber=0, guideContext?: WorkOrderContext, personalArchive=false): Promise<string> {
     const root=await this.createNodeWorkspace(taskId,nodeKey,revisionNumber);
     const message=envelope as Partial<TaskEnvelope>;
     if (guideContext) {
-      const guide = nodeWorkspaceGuide(guideContext, message, guideContext.memoryPath);
-      const transaction = guideContext.kind === 'transaction' && guideContext.transactionId
+      const guide = nodeWorkspaceGuide(guideContext, message, guideContext.memoryPath, personalArchive);
+      const transaction = personalArchive && guideContext.kind === 'transaction' && guideContext.transactionId
         ? this.transactionRoot(guideContext.transactionId) : undefined;
       const hostPaths = {
         task: await this.resolveTaskRoot(taskId),

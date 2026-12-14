@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, chown, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,7 +38,8 @@ it.skipIf(!systemd)('runs ordinary and stored Feishu jobs with the same OS login
     const transaction = join(workspaces,'transactions',randomUUID());
     const transactionIndex = join(transaction,'memory','transaction.json');
     await mkdir(dirname(transactionIndex),{recursive:true}); await writeFile(transactionIndex,'transaction');
-    for (const task of [join(workspaces,randomUUID()),order,join(transaction,'tasks',randomUUID())]) {
+    const personal = join(transaction,'tasks',randomUUID());
+    for (const task of [join(workspaces,randomUUID()),order,personal,join(transaction,'tasks',randomUUID())]) {
       const instance=randomUUID(), node=join(task,'revisions','1','nodes','film'), env=join(runtime,instance+'.env');
       await mkdir(node,{recursive:true}); await chown(node,Number(uid),gid); await writeFile(env,'');
       const taskFile=join(task,'task.json'), stateFile=join(task,'state.json');
@@ -53,15 +54,32 @@ it.skipIf(!systemd)('runs ordinary and stored Feishu jobs with the same OS login
         if(visible){try{fs.writeFileSync(snapshot,'changed')}catch{}}
         fs.writeFileSync('result.json',JSON.stringify(result));`;
       try {
-        await supervisor.start({instanceId:instance,workingDirectory:node,environmentFile:env,command:[process.execPath,'-e',script,snapshot,neighbor,staged,env,desktop,notes,siblingNode,defaultStore,extraStore,taskFile,stateFile,transactionIndex]});
+        await supervisor.start({instanceId:instance,workingDirectory:node,personalArchive:task===personal,environmentFile:env,command:[process.execPath,'-e',script,snapshot,neighbor,staged,env,desktop,notes,siblingNode,defaultStore,extraStore,taskFile,stateFile,transactionIndex]});
         const result=join(node,'result.json');
         for (let i=0;i<100 && !existsSync(result);i++) await delay(100);
-        expect(JSON.parse(await readFile(result,'utf8'))).toEqual({home,uid:Number(uid),cwd:node,task,state:'state',transaction:task.startsWith(transaction+'/'),sibling:false,desktop:false,notes:false,credentials:false,staging:false,shared:task===order?'approved':null});
+        expect(JSON.parse(await readFile(result,'utf8'))).toEqual({home,uid:Number(uid),cwd:node,task,state:'state',transaction:task===personal,sibling:false,desktop:false,notes:false,credentials:false,staging:false,shared:task===order?'approved':null});
         expect(await readFile(snapshot,'utf8')).toBe('approved');
       } finally {await supervisor.stop(instance);}
     }
   } finally {await rm(root,{recursive:true,force:true});}
 },30_000);
+
+it.skipIf(process.platform!=='linux')('requires an explicit personal grant to mount raw memory and result directories',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'workspace-archive-'));
+  vi.stubEnv('MG_WORKSPACE_ROOT',root);
+  const transaction=join(root,'transactions',randomUUID());
+  const node=join(transaction,'tasks',randomUUID(),'nodes','research');
+  try {
+    for(const dir of [node,join(transaction,'memory'),join(transaction,'results')]) await mkdir(dir,{recursive:true});
+    const shared=await workspaceMounts(node,'1001');
+    const personal=await workspaceMounts(node,'1001',true);
+    for(const dir of ['memory','results']){
+      const mount='--property=BindReadOnlyPaths="'+join(transaction,dir)+'"';
+      expect(shared).not.toContain(mount);
+      expect(personal).toContain(mount);
+    }
+  } finally {await rm(root,{recursive:true,force:true});}
+});
 
 it.skipIf(process.platform !== 'linux')('mounts the same order metadata, approved materials and writable node for ordinary and legacy paths',async()=>{
   const root=await mkdtemp(join(tmpdir(),'channel-layout-'));
@@ -79,7 +97,7 @@ it.skipIf(process.platform !== 'linux')('mounts the same order metadata, approve
 });
 
 it('requires a valid per-order node directory and ordinary worker for stored personal orders', async () => {
-  const root=await mkdtemp(join(tmpdir(),'shared-path-'));
+  const root=await realpath(await mkdtemp(join(tmpdir(),'shared-path-')));
   vi.stubEnv('MG_WORKSPACE_ROOT',root);
   const orders=join(root,'.feishu-orders');
   try {

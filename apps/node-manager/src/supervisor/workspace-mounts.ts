@@ -21,7 +21,7 @@ async function readonlyMount(path: string, directory: boolean): Promise<string[]
 }
 
 /** The order layout determines the mount points; callers cannot request extra host paths. */
-export async function workspaceMounts(workingDirectory?: string, workerUid?: string): Promise<string[]> {
+export async function workspaceMounts(workingDirectory?: string, workerUid?: string, personalArchive = false): Promise<string[]> {
   const root = resolve(process.env.MG_WORKSPACE_ROOT || '/home/middleground/data/workspaces');
   const runtime = resolve(process.env.MG_INSTANCE_RUNTIME_ROOT || '/home/middleground/data/runtime/instances');
   const hidden = new Set([runtime, join(dirname(root),'uploads'), join(dirname(root),'knowledge-systems.json')]);
@@ -38,7 +38,9 @@ export async function workspaceMounts(workingDirectory?: string, workerUid?: str
     mounts.push(...await readonlyMount(join(task,'task.json'),false),
       ...await readonlyMount(join(task,'state.json'),false),
       ...await readonlyMount(join(task,'shared-snapshot'),true));
-    if (layout[2]) {
+    // Only an explicitly granted, never-shared transaction may expose its raw archive.
+    // Shared jobs retrieve approved records and artifacts via the live lease instead.
+    if (layout[2] && personalArchive === true) {
       const transaction = join(root,layout[2]);
       mounts.push(...await readonlyMount(join(transaction,'memory'),true),
         ...await readonlyMount(join(transaction,'results'),true));

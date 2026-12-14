@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events';
 import type { DataSource } from 'typeorm';
 import { saveTokenEmail } from '../email/bindings.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
+import { requireParticipant } from '../transactions/participants.js';
+import { taskVisibility } from './task-visibility.js';
 
 export const ADMIN_TOKEN_HASH = Symbol('ADMIN_TOKEN_HASH');
 export type ConsoleToken = {
@@ -43,23 +45,33 @@ export class ConsoleTokens {
   }
 
   async byId(id: string) {
-    const [token] = await this.db.query<ConsoleToken[]>(`SELECT ${fields} FROM console_tokens WHERE id=$1`, [id]);
-    return this.active(token);
+    // Match the database clock used by HTTP authentication, even when SSE runs on a different host.
+    const started = performance.now();
+    const [row] = await this.db.query<Array<ConsoleToken & {checkedAt:Date}>>(
+      `SELECT ${fields},now() AS "checkedAt" FROM console_tokens WHERE id=$1`, [id]);
+    const token = this.active(row);
+    return {...token,deadline:token.expiresAt ? started + token.expiresAt.getTime() - row.checkedAt.getTime() : null};
   }
   private active(token?: ConsoleToken) {
     if (token?.status !== 'active') throw new UnauthorizedException('令牌无效、已停用或已到期。');
     return token;
   }
-  async checkTask(token: ConsoleToken, taskId: string, sharedDownload=false) {
-    const rows = await this.db.query(`SELECT 1 FROM tasks WHERE id=$1 AND
-      (owner_token_id=$2 OR ($3 AND coalesce(source_system,'') NOT IN ('feishu','email')
-        AND NOT EXISTS (SELECT 1 FROM api_gateway_orders g WHERE g.task_id=tasks.id)))`, [taskId, token.id, token.role==='admin'||sharedDownload]);
-    if (!rows.length) throw new NotFoundException('工单不存在。');
+  async checkTask(token: ConsoleToken, taskId: string, access: {sharedDownload?:boolean; write?:boolean} = {}) {
+    const [task] = await this.db.query(`SELECT t.transaction_id,tx.owner_kind,tx.test_candidate_id FROM tasks t
+      LEFT JOIN factory_transactions tx ON tx.id=t.transaction_id
+      WHERE t.id=$1 AND ${taskVisibility(token,'$2',access.sharedDownload)}`, [taskId, token.id]);
+    if (!task) throw new NotFoundException('工单不存在。');
+    // Former participants retain their own private history but cannot resume work here.
+    if (access.write && task.owner_kind === 'personal' && !task.test_candidate_id)
+      await requireParticipant(this.db,task.transaction_id,token.id);
   }
-  async checkTransaction(token: ConsoleToken, id: string) {
-    const rows = await this.db.query(`SELECT 1 FROM factory_transactions WHERE owner_kind='personal' AND id::text=lower($1)
-      AND ($2 OR (owner_token_id=$3 AND test_candidate_id IS NULL))`,[id,token.role==='admin',token.id]);
-    if (!rows.length) throw new NotFoundException('事务不存在。');
+  async checkTransaction(token: ConsoleToken, id: string, readOnly = false) {
+    if (readOnly && token.role === 'admin') {
+      const [trial] = await this.db.query(`SELECT 1 FROM factory_transactions WHERE owner_kind='personal'
+        AND id::text=lower($1) AND test_candidate_id IS NOT NULL`,[id]);
+      if (trial) return;
+    }
+    await requireParticipant(this.db,id,token.id);
   }
   list(): Promise<ConsoleToken[]> {
     return this.db.query(`SELECT ${fields},(SELECT address FROM email_bindings b WHERE b.token_id=t.id) AS email
@@ -90,11 +102,11 @@ export class ConsoleTokens {
     this.changes.emit(id);
     return token;
   }
-  watch(token: ConsoleToken, close: () => void) {
+  watch(token: ConsoleToken & {deadline:number|null}, close: () => void) {
     let timer: NodeJS.Timeout | undefined;
     const schedule = () => {
-      if (!token.expiresAt) return;
-      const remaining = token.expiresAt.getTime() - Date.now();
+      if (token.deadline === null) return;
+      const remaining = token.deadline - performance.now();
       if (remaining <= 0) close();
       else timer = setTimeout(schedule, Math.min(remaining, 2147483647));
     };

@@ -1,0 +1,161 @@
+/* Keep long task names out of the space reserved for actions and status. */
+.task-list,
+.task-card {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.task-card strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.execution-panel {
+  container-type: inline-size;
+}
+
+.execution-heading {
+  min-width: 0;
+  flex: 1;
+}
+
+.execution-heading h2 {
+  max-width: 32em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-actions {
+  flex: none;
+  max-width: 55%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.header-actions > *,
+.nodes-section .console-button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.requirement-panel,
+.activity-content {
+  overflow-wrap: anywhere;
+}
+
+.activity-scroll {
+  max-height: clamp(220px, 45vh, 420px);
+  overflow-y: auto;
+  margin-top: 14px;
+}
+
+.activity-scroll .activity-timeline {
+  margin-top: 0;
+}
+
+.nodes-table {
+  overflow-x: auto;
+}
+
+.node-head,
+.node-row {
+  min-width: 708px;
+  grid-template-columns: minmax(160px, 1.3fr) minmax(132px, 1fr) 96px 84px minmax(150px, 1.8fr);
+  gap: 12px;
+}
+
+.node-row > span,
+.node-name > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.node-name > b,
+.node-name > i {
+  flex: none;
+}
+
+@media (min-width: 781px) and (max-width: 1080px) {
+  .console-shell {
+    grid-template-columns: 270px minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 900px) {
+  .phase-flow {
+    overflow-x: auto;
+  }
+
+  .phase {
+    min-width: 130px;
+  }
+
+  .phase-box {
+    gap: 5px;
+    padding: 8px 6px;
+    min-width: 0;
+  }
+
+  .phase-box strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .flow-arrow {
+    display: none;
+  }
+}
+
+@container (max-width: 720px) {
+  .execution-header {
+    display: block;
+  }
+
+  .header-actions {
+    max-width: 100%;
+    justify-content: flex-start;
+    padding-top: 12px;
+  }
+
+  .nodes-section .section-title {
+    flex-wrap: wrap;
+  }
+
+  .node-head {
+    display: none;
+  }
+
+  .node-row {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+  }
+
+  .node-row:first-of-type {
+    border-top: 0;
+  }
+
+  .node-status {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .node-runtime,
+  .node-status {
+    text-align: right;
+    max-width: 100px;
+  }
+
+  .node-row .capability::before {
+    content: '能力 · ';
+    color: #78869d;
+  }
+
+  .node-summary {
+    grid-column: 1 / -1;
+  }
+}
+

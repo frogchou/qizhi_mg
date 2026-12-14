@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
+import { taskVisibility, type TaskViewer } from '../config/task-visibility.js';
 
 export type FactoryQuery = Record<string, unknown>;
 export type Page = { limit: number; offset: number };
@@ -35,9 +36,8 @@ export class Conditions {
     if (value !== undefined) this.terms.push(column + ' = ' + this.bind(value));
   }
 
-  visibleTasks(owner?: string): void {
-    if (owner) this.equals('t.owner_token_id',owner);
-    else this.terms.push("coalesce(t.source_system,'') NOT IN ('feishu','email')");
+  visibleTasks(viewer: TaskViewer): void {
+    this.terms.push(taskVisibility(viewer,this.bind(viewer.id)));
   }
 
   sql(): string { return this.terms.length ? ' WHERE ' + this.terms.join(' AND ') : ''; }

@@ -24,7 +24,7 @@ async function matchesArchive(root:string, item:TransactionResult) {
 }
 
 /** Call in the same database transaction as the memory publisher. The project lock serializes registrations and closure. */
-export async function registerTransactionMaterial(db:EntityManager, workspaces:TaskWorkspaceService, id:string, raw:unknown):Promise<string> {
+export async function registerTransactionMaterial(db:EntityManager, workspaces:TaskWorkspaceService, id:string, raw:unknown, actor:string):Promise<string> {
   const body = raw as {taskId?:unknown;inputId?:unknown;directory?:unknown} | null;
   const taskId = checkedText(body?.taskId,'来源工单标识',160);
   const inputId = checkedText(body?.inputId,'附件标识',160);
@@ -74,10 +74,10 @@ export async function registerTransactionMaterial(db:EntityManager, workspaces:T
     [id,taskId,inputId,directory]);
   if (prior) return prior.id;
   const [event] = await db.query<Array<{id:string}>>(`INSERT INTO transaction_memory
-    (transaction_id,task_id,kind,summary,transaction_status,snapshot,results)
-    VALUES($1,$2,'material_added',$3,'active',$4::jsonb,$5::jsonb) RETURNING id`,[
+    (transaction_id,task_id,kind,summary,transaction_status,snapshot,results,actor_token_id)
+    VALUES($1,$2,'material_added',$3,'active',$4::jsonb,$5::jsonb,$6) RETURNING id`,[
     id,taskId,`登记原始资料「${item.title}」至 ${directory}`,
-    JSON.stringify({inputId,directory,sourceType:source.sourceType,originalFilename:source.originalFilename}),JSON.stringify([item]),
+    JSON.stringify({inputId,directory,sourceType:source.sourceType,originalFilename:source.originalFilename}),JSON.stringify([item]),actor,
   ]);
   return event.id;
 }

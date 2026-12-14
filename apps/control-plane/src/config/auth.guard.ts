@@ -4,7 +4,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ConsoleTokens, type ConsoleToken } from './console-tokens.js';
 export { ADMIN_TOKEN_HASH } from './console-tokens.js';
 
-type ConsoleRequest = { headers: { authorization?: string }; principal: ConsoleToken; params: {taskId?:string; id?:string} };
+type ConsoleRequest = { method: string; headers: { authorization?: string }; principal: ConsoleToken; params: {taskId?:string; id?:string} };
+const isRead = (request: ConsoleRequest) => request.method === 'GET' || request.method === 'HEAD';
 export const CurrentToken = createParamDecorator((_: unknown, context: ExecutionContext) =>
   context.switchToHttp().getRequest<ConsoleRequest>().principal);
 
@@ -30,21 +31,28 @@ export class AdminAuthGuard extends TokenAuthGuard {
 export class TransactionAccessGuard extends TokenAuthGuard {
   async canActivate(context: ExecutionContext) {
     await super.canActivate(context);
-    const {principal, params} = context.switchToHttp().getRequest<ConsoleRequest>();
-    if (params.id) await this.tokens.checkTransaction(principal, params.id);
+    const request = context.switchToHttp().getRequest<ConsoleRequest>();
+    if (request.params.id) await this.tokens.checkTransaction(request.principal, request.params.id, isRead(request));
     return true;
   }
 }
 
 const sharedDownload = Symbol('shared-download');
 export const SharedDownload = () => SetMetadata(sharedDownload, true);
+const readOnly = Symbol('task-read-only');
+export const ReadOnlyTask = () => SetMetadata(readOnly, true);
 @Injectable()
 export class TaskAccessGuard implements CanActivate {
   constructor(@Inject(ConsoleTokens) private tokens: ConsoleTokens, @Inject(Reflector) private reflector: Reflector) {}
   async canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<ConsoleRequest>();
-    if (request.params.taskId)
-      await this.tokens.checkTask(request.principal, request.params.taskId, !!this.reflector.get(sharedDownload, context.getHandler()));
+    if (request.params.taskId) {
+      const handler = context.getHandler();
+      await this.tokens.checkTask(request.principal, request.params.taskId, {
+        sharedDownload: this.reflector.get(sharedDownload, handler),
+        write: !isRead(request) && !this.reflector.get(readOnly, handler),
+      });
+    }
     return true;
   }
 }

@@ -1,3 +1,4 @@
+import { taskVisibility, type TaskViewer } from '../config/task-visibility.js';
 import { BadRequestException } from '@nestjs/common';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DataSource } from 'typeorm';
@@ -51,14 +52,14 @@ export class FactoryChanges {
     }
   }
 
-  async read(after: Watermarks, waitMs: number, signal?: AbortSignal) {
+  async read(after: Watermarks, waitMs: number, viewer: TaskViewer, signal?: AbortSignal) {
     const deadline = Date.now() + waitMs;
     // Idle polling performs only two index lookups and holds no connection while waiting.
     while (!signal?.aborted) {
       const [latest] = await this.db.query<Watermarks[]>(watermarkSql);
       if (BigInt(latest.activity) > BigInt(after.activity) || BigInt(latest.audit) > BigInt(after.audit)) {
         const safe = await this.acquireFence();
-        if (safe) return this.replay(after, safe);
+        if (safe) return this.replay(after, safe, viewer);
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -68,10 +69,10 @@ export class FactoryChanges {
     return { items: [], registryChanges: [], cursor: formatCursor(after), hasMore: false, observedAt: new Date().toISOString() };
   }
 
-  private async replay(after: Watermarks, through: Watermarks) {
+  private async replay(after: Watermarks, through: Watermarks, viewer: TaskViewer) {
     const [events, audit] = await Promise.all([
       this.db.query<ActivityRow[]>(`SELECT ${activityColumns} FROM task_activity_events e JOIN tasks t ON t.id=e.task_id
-        WHERE coalesce(t.source_system,'') NOT IN ('feishu','email') AND e.id > $1 AND e.id <= $2 ORDER BY e.id LIMIT $3`, [after.activity, through.activity, batchSize + 1]),
+        WHERE ${taskVisibility(viewer,'$4')} AND e.id > $1 AND e.id <= $2 ORDER BY e.id LIMIT $3`, [after.activity, through.activity, batchSize + 1, viewer.id]),
       this.db.query<RegistryEvent[]>(`SELECT id,action,payload->>'agentId' AS "agentId",payload->>'version' AS version,occurred_at AS "occurredAt"
         FROM audit_events WHERE action LIKE 'agent.%' AND id > $1 AND id <= $2 ORDER BY id LIMIT $3`, [after.audit, through.audit, batchSize + 1]),
     ]);

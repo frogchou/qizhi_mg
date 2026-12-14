@@ -54,7 +54,7 @@ describe('TaskWorkspaceService', () => {
       const context = inTransaction
         ? {kind, transactionId:'meeting', memoryPath:'input/transaction-memory.json', workNotes:true}
         : {kind, workNotes:false};
-      await service.writeNodeEnvelope('order',kind,{},0,context);
+      await service.writeNodeEnvelope('order',kind,{},0,context,inTransaction);
       const guide = JSON.parse(await readFile(join(path,'input','work-order-context.json'),'utf8'));
       expect(guide.directories.inputs.path).toBe('input/');
       expect(guide.directories.outputs.path).toBe('outputs/');
@@ -65,6 +65,22 @@ describe('TaskWorkspaceService', () => {
       expect(guide.hostPaths.outputs).toBe(join(path,'outputs'));
       expect(guide.hostPaths.transactionMemory).toBe(inTransaction ? join(service.transactionRoot('meeting'),'memory') : undefined);
     }
+  });
+
+  it('keeps the raw transaction archive out of a shared node guide', async () => {
+    const {service} = await workspace();
+    await service.create({id:'order',goal:'开发',acceptanceMode:'platform_auto'});
+    const path = await service.writeNodeEnvelope('order','work',{},0,{
+      kind:'transaction',transactionId:'shared',memoryPath:'input/transaction-memory.json',workNotes:true,
+    });
+    const guide = JSON.parse(await readFile(join(path,'..','input','work-order-context.json'),'utf8'));
+    expect(guide.hostPaths).not.toHaveProperty('transaction');
+    expect(guide.hostPaths).not.toHaveProperty('transactionIndex');
+    expect(guide.hostPaths).not.toHaveProperty('transactionMemory');
+    expect(guide.hostPaths).not.toHaveProperty('transactionResults');
+    expect(guide.hostPaths.transactionMemorySnapshot).toBe(join(path,'..','input','transaction-memory.json'));
+    expect(guide.notes).toContain('保存在本单');
+    expect(guide.sharing).toContain('正式记忆');
   });
 
   it('keeps original node IDs and resolves the same mapped directory for envelopes, retry and revisions', async () => {

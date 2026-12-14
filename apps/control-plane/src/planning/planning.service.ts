@@ -17,8 +17,9 @@ import { compileTrialRevision } from '../assembly/trial-plan.js';
 import type { TransactionsService } from '../transactions/transactions.service.js';
 import { feishuTaskContext } from '../transactions/feishu-memory.js';
 import { freezeTransactionBindings, transactionBrief, transactionInputId } from './transaction-inputs.js';
+import { requireTaskArchive } from '../tasks/work-order-context.js';
 
-type StoredTask = PlanningTask & { sourceSystem?:string; transactionId?:string; workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; assemblyTrial:boolean; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
+type StoredTask = PlanningTask & { sourceSystem?:string; ownerTokenId?:string; transactionId?:string; workspacePath: string; currentPlanVersion: number | null; revisionNumber:number; assemblyTrial:boolean; authorizedCapabilities?: string[] | null; capabilityVersions?: Record<string,string> };
 
 /** Compiles the untrusted planner output before anything is scheduled or launched. */
 @Injectable()
@@ -126,7 +127,7 @@ export class PlanningService {
 
   private async loadTask(taskId: string): Promise<StoredTask> {
     const rows = await this.dataSource.query<StoredTask[]>(`
-      SELECT id, source_system AS "sourceSystem", transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
+      SELECT id, source_system AS "sourceSystem", owner_token_id AS "ownerTokenId", transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
         authorized_capabilities AS "authorizedCapabilities",delegated_capabilities AS "delegatedCapabilities",capability_versions AS "capabilityVersions",
         coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber",
         EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=tasks.id) AS "assemblyTrial"
@@ -150,7 +151,10 @@ export class PlanningService {
     let transaction;
     if (task.transactionId) {
       if (task.sourceSystem==='feishu') transaction = await feishuTaskContext(this.dataSource,task.id,task.workspacePath);
-      else if (this.transactions) transaction = await this.transactions.context(task.transactionId);
+      else if (this.transactions) {
+        await requireTaskArchive(this.dataSource,task);
+        transaction = await this.transactions.context(task.transactionId, task.id);
+      }
       else throw new Error('缺少事务上下文服务。');
     }
     return { ...task, transaction, reviewContext:context, inputs: inputs.map((input) => ({ ...input, sizeBytes: Number(input.sizeBytes) })) };
@@ -177,7 +181,10 @@ export class PlanningService {
       }
       const [, count] = await manager.query(`UPDATE tasks SET state='planned', planner_summary=$2::jsonb, current_plan_version=$3, updated_at=now() WHERE id=$1 AND state IN ('received','planning') AND revision_number=$4`, [task.id, JSON.stringify(summary), version,task.revisionNumber]);
       if (!count) return false;
-      if (task.transaction) await freezeTransactionBindings(manager,task.id,task.workspacePath,task.transaction,compiled);
+      if (task.transaction) {
+        await requireTaskArchive(manager,task);
+        await freezeTransactionBindings(manager,task.id,task.workspacePath,task.transaction,compiled);
+      }
       await manager.query(`INSERT INTO task_plans (id, task_id, version, plan, state) VALUES ($1,$2,$3,$4::jsonb,'compiled')`, [randomUUID(), task.id, version, JSON.stringify(persisted)]);
       if(task.revisionNumber) await manager.query('UPDATE task_revisions SET plan_version=$3 WHERE task_id=$1 AND revision_number=$2',[task.id,task.revisionNumber,version]);
       return true;

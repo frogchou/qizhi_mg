@@ -1,4 +1,5 @@
 export type InstanceLaunchSpec = {
+  personalArchive?: boolean;
   instanceId: string;
   workingDirectory: string;
   environmentFile: string;

@@ -46,7 +46,7 @@ export async function initializeTransaction(runner: CodexRunner, raw: unknown) {
   const scratch = await mkdtemp(join(tmpdir(), 'mg-transaction-'));
   try {
     const {lastMessage} = await runner.run({
-      workspacePath:scratch, researchMode:'synthesis', timeoutMs:90_000,
+      workspacePath:scratch, resources:{packageRoot:scratch}, researchMode:'synthesis', timeoutMs:90_000,
       outputSchemaPath:join(__dirname,'initialize.schema.json'),
       prompt: ['整理长期事务的名称、主要工作内容和需要的资料目录，用用户的语言回答。保留原需求的范围。',
         '只输出符合 schema 的 JSON。directories 建议少量项目资料目录，每项给出相对于事务根的 path 和 purpose。',

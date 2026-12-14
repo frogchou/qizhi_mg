@@ -31,6 +31,38 @@ const detail = {
 };
 
 describe('task presenter', () => {
+  it('keeps the full goal and identifies a Feishu group order without implying organization-wide access', () => {
+    const goal = '检查协同项目中的长任务名称'.repeat(15);
+    const order = { ...detail, intakeChatType: 'group', task: { ...detail.task, goal, state: 'awaiting_review' } };
+    const render = (intakeChatType: 'group' | 'p2p') =>
+      renderToStaticMarkup(createElement(ExecutionPanel, { detail: { ...order, intakeChatType } as any, onApprove: () => undefined }));
+    const group = render('group');
+    expect(group).toContain(`<h2 title="${goal}">${goal}</h2>`);
+    expect(group).toContain(`<p>${goal}</p>`);
+    expect(group).toContain('飞书群事务 · 群内共享');
+    expect(group).toContain('验收并交付到本群');
+    expect(render('p2p')).not.toContain('群内共享');
+  });
+
+  it('shows the latest events first, keeping durations relative to the previous event and the console chronological', () => {
+    const [first, second] = detail.activities;
+    const activities = [second, first, { ...second, id: 3, message: '最新事件' }];
+    const order = { ...detail, activities };
+    const html = renderToStaticMarkup(createElement(ExecutionPanel, { detail: order as any, onApprove: () => undefined }));
+    const timeline = html.split('<ol class="activity-timeline">')[1].split('</ol>')[0];
+    const rows = timeline.split('</li>');
+    expect(rows[0]).toContain('最新事件');
+    expect(rows[0]).toContain('距上一步 0ms');
+    expect(rows[1]).toContain(second.message);
+    expect(rows[1]).toContain('距上一步 49 秒');
+    expect(rows[2]).toContain(first.message);
+    expect(rows[2]).toContain('任务开始');
+    const view = presentTask(order);
+    expect(view.consoleEntries.map(entry => entry.message)).toEqual([first.message, second.message, '最新事件']);
+    expect(view.debug.activities.map(event => event.id)).toEqual(['1', '2', '3']);
+    expect(activities.map(event => event.id)).toEqual([2, 1, 3]);
+  });
+
   it('turns durable plan, nodes and events into Chinese-readable execution data', () => {
     const presentation = presentTask(detail, Date.parse('2026-11-11T10:02:00Z'));
     expect(presentation.intent).toBe('制作 438c 项目介绍 PPT');

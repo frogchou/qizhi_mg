@@ -44,8 +44,10 @@ export async function archiveAccepted(db: EntityManager, root: string, event: Pe
   }
   const excerpt = delivery.answers.map(a=>a.body.trim()).filter(Boolean).join('\n').slice(0,600);
   const names = results.filter(r=>r.artifactId).map(r=>r.title).slice(0,12);
-  const summary = [`已验收工单（修订 ${revision}）：${event.summary}`,excerpt,
+  // A revision can have private instructions. Use only the original request in the common history.
+  const [origin] = await db.query<{goal:string}[]>('SELECT goal FROM tasks WHERE id=$1',[id]);
+  const summary = [`已验收工单（修订 ${revision}）：${origin.goal}`,excerpt,
     names.length ? '交付文件：'+names.join('、') : ''].filter(Boolean).join('\n');
-  return {results,summary};
+  return {results,summary,excerpt};
 }
 

@@ -1,3 +1,4 @@
+import { taskVisibility, type TaskViewer } from '../config/task-visibility.js';
 import { BadRequestException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { activity, activityColumns, type ActivityRow } from './factory-changes.js';
@@ -28,7 +29,7 @@ export const sourceRegistry = [
   { id: 'business_system', displayName: '业务系统直连', status: 'not_connected' },
 ];
 
-export async function sources(db: EntityManager, query: FactoryQuery, paging: Page) {
+export async function sources(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const [health] = await db.query<Array<{connected:boolean;groupMessages:string;checkedAt:Date;details:string[];fresh:boolean}>>(`
     SELECT connected,group_messages AS "groupMessages",checked_at AS "checkedAt",details,
       checked_at>clock_timestamp()-interval '2 minutes' AS fresh FROM feishu_gateway_health
@@ -36,7 +37,7 @@ export async function sources(db: EntityManager, query: FactoryQuery, paging: Pa
   const [email] = await db.query<Array<{connected:boolean;checkedAt:Date;fresh:boolean}>>(`SELECT connected,checked_at AS "checkedAt",
     checked_at>now()-interval '2 minutes' AS fresh FROM email_gateway_health WHERE account=$1`,[(process.env.MG_EMAIL_ACCOUNT || 'qizhiagent@163.com').trim().toLowerCase()]);
   const counts = await db.query<Array<{ id: string; taskCount: string; lastReceivedAt: Date }>>(`
-    SELECT coalesce(source_system,'unknown') AS id,count(*) AS "taskCount",max(created_at) AS "lastReceivedAt" FROM tasks GROUP BY source_system`);
+    SELECT coalesce(source_system,'unknown') AS id,count(*) AS "taskCount",max(created_at) AS "lastReceivedAt" FROM tasks t WHERE ${taskVisibility(viewer,'$1')} OR source_system IN ('feishu','email') GROUP BY source_system`,[viewer.id]);
   const registered = new Set(sourceRegistry.map(r => r.id));
   const recorded = counts.filter(row => !registered.has(row.id)).map(row => ({ id: row.id, displayName: row.id, status: 'observed' }));
   const selected = filter(query, 'sourceSystem');
@@ -52,9 +53,9 @@ export async function sources(db: EntityManager, query: FactoryQuery, paging: Pa
   return { items: all.slice(paging.offset, paging.offset + paging.limit), total: all.length, ...paging, observedAt: new Date().toISOString() };
 }
 
-export function tasks(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
+export function tasks(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
-  c.visibleTasks(owner);
+  c.visibleTasks(viewer);
   c.equals('t.id',filter(query,'taskId'));
   c.equals('t.state',filter(query,'state'));
   c.equals("coalesce(t.source_system,'unknown')",filter(query,'sourceSystem'));
@@ -77,7 +78,7 @@ export function tasks(db: EntityManager, query: FactoryQuery, paging: Page, owne
     t.created_at AS "createdAt",t.updated_at AS "updatedAt"`, 'FROM tasks t', 't.created_at DESC,t.id DESC', c, paging);
 }
 
-export async function agents(db: EntityManager, query: FactoryQuery, paging: Page) {
+export async function agents(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
   const displayName = "coalesce(v.manifest->>'displayName',a.display_name)";
   const capabilities = `CASE WHEN jsonb_typeof(v.manifest->'capabilities')='array'
@@ -107,7 +108,7 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     LEFT JOIN assembly_releases rel ON rel.agent_id=v.agent_id AND rel.version=v.version
     LEFT JOIN assembly_candidates candidate ON candidate.id=rel.candidate_id CROSS JOIN LATERAL (
     SELECT count(*)::integer ${lineAttemptsFrom}
-    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND coalesce(t.source_system,'') NOT IN ('feishu','email') AND ${currentLineAttempt}
+    WHERE n.agent_id=v.agent_id AND n.agent_version=v.version AND ${taskVisibility(viewer,c.bind(viewer.id))} AND ${currentLineAttempt}
   ) working`;
   // Reviewable declaration fields only. Launch commands, schema internals and absolute package paths stay server-side.
   return readPage(db, `v.id,v.agent_id AS "agentId",${displayName} AS "displayName",
@@ -132,9 +133,9 @@ export async function agents(db: EntityManager, query: FactoryQuery, paging: Pag
     from, 'a.id,v.created_at DESC,v.id', c, paging);
 }
 
-export function quality(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
+export function quality(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
-  c.terms.push('q.id IN (SELECT id FROM tasks WHERE '+(owner?'owner_token_id='+c.bind(owner):"coalesce(source_system,'') NOT IN ('feishu','email')")+')');
+  c.terms.push(`q.id IN (SELECT id FROM tasks t WHERE ${taskVisibility(viewer,c.bind(viewer.id))})`);
   c.equals('q.id',filter(query,'taskId'));
   const status = filter(query,'status');
   if (status === 'pending_quality') c.terms.push("q.status IN ('pending_review','checking')");
@@ -144,9 +145,9 @@ export function quality(db: EntityManager, query: FactoryQuery, paging: Page, ow
   return readPage(db, 'q.*', 'FROM (' + qualityProjection + ') q', `(q.status='pending_review') DESC,q."updatedAt" DESC,q.id`, c, paging);
 }
 
-export async function monitor(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
+export async function monitor(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
-  c.visibleTasks(owner);
+  c.visibleTasks(viewer);
   c.equals('e.task_id',filter(query,'taskId'));
   c.equals('e.kind',filter(query,'kind'));
   c.equals('e.source',filter(query,'source'));
@@ -158,9 +159,9 @@ export const activeAttempt = "j.state IN ('leased','stopping')";
 export const attemptsFrom = `FROM task_attempts j JOIN task_nodes n ON n.id=j.task_node_id JOIN task_plans p ON p.id=n.plan_id
   JOIN tasks t ON t.id=p.task_id LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version`;
 
-export function productionLineInstances(db: EntityManager, paging: Page, owner?: string) {
+export function productionLineInstances(db: EntityManager, paging: Page, viewer: TaskViewer) {
   const conditions = new Conditions();
-  conditions.visibleTasks(owner);
+  conditions.visibleTasks(viewer);
   conditions.terms.push(currentLineAttempt);
   const from = `${lineAttemptsFrom}
     LEFT JOIN agent_versions v ON v.agent_id=n.agent_id AND v.version=n.agent_version
@@ -182,9 +183,9 @@ export type RuntimeRow = {
   runtime: string | null; state: string; unitName: string | null; lastHeartbeatAt: Date | null;
   createdAt: Date; updatedAt: Date; attemptNumber: number;
 };
-export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
+export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
-  c.visibleTasks(owner);
+  c.visibleTasks(viewer);
   c.equals('n.agent_id',filter(query,'agentId'));
   c.equals('n.agent_version',filter(query,'version'));
   c.equals('t.id',filter(query,'taskId'));
@@ -198,27 +199,27 @@ export function runtimeJobs(db: EntityManager, query: FactoryQuery, paging: Page
   return readPage<RuntimeRow>(db, columns, attemptsFrom, '(' + activeAttempt + ') DESC,j.created_at DESC,j.id DESC', c, paging);
 }
 
-export function runtimeInventory(db: EntityManager, owner?: string) {
+export function runtimeInventory(db: EntityManager, viewer: TaskViewer) {
   // Codex is also the configured control-plane planner; provider execution is evidenced by its own status events.
   return db.query(`WITH ready AS (
     SELECT manifest->>'runtime' AS runtime,count(*)::integer AS versions FROM agent_versions WHERE status='ready' GROUP BY 1
   ), jobs AS (
     SELECT v.manifest->>'runtime' AS runtime,count(*)::integer AS jobs,count(*) FILTER (WHERE ${activeAttempt})::integer AS active
-      ${attemptsFrom} WHERE ${owner ? 't.owner_token_id=$1' : "coalesce(t.source_system,'') NOT IN ('feishu','email')"} GROUP BY 1
+      ${attemptsFrom} WHERE ${taskVisibility(viewer,'$1')} GROUP BY 1
   ), planner AS (
-    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' AND ${owner ? 't.owner_token_id=$1' : "coalesce(t.source_system,'') NOT IN ('feishu','email')"} AND EXISTS(
+    SELECT count(*)::integer AS n FROM tasks t WHERE t.state='planning' AND ${taskVisibility(viewer,'$1')} AND EXISTS(
       SELECT 1 FROM task_activity_events e WHERE e.task_id=t.id AND e.kind='planning_codex_status')
   ), runtimes AS (SELECT 'codex' AS runtime UNION SELECT runtime FROM ready UNION SELECT runtime FROM jobs)
     SELECT coalesce(r.runtime,'unknown') AS id, CASE r.runtime WHEN 'codex' THEN 'Codex' WHEN 'native' THEN 'Native' WHEN 'pi' THEN 'Pi'
       ELSE coalesce(r.runtime,'运行时未记录') END AS name,coalesce(ready.versions,0) AS "readyVersionCount",coalesce(jobs.jobs,0) AS "attemptCount",
       coalesce(jobs.active,0) AS "activeCount",CASE WHEN r.runtime='codex' THEN planner.n ELSE 0 END AS "planningCount"
       FROM runtimes r CROSS JOIN planner LEFT JOIN ready ON ready.runtime IS NOT DISTINCT FROM r.runtime
-      LEFT JOIN jobs ON jobs.runtime IS NOT DISTINCT FROM r.runtime ORDER BY id`,owner ? [owner] : []);
+      LEFT JOIN jobs ON jobs.runtime IS NOT DISTINCT FROM r.runtime ORDER BY id`,[viewer.id]);
 }
 
-export async function deliveries(db: EntityManager, query: FactoryQuery, paging: Page, owner?: string) {
+export async function deliveries(db: EntityManager, query: FactoryQuery, paging: Page, viewer: TaskViewer) {
   const c = new Conditions();
-  c.visibleTasks(owner);
+  c.visibleTasks(viewer);
   c.terms.push("t.state='accepted'");
   c.equals('t.id',filter(query,'taskId'));
   const page = await readPage<{id:string}>(db, `t.id,t.id AS "taskId",t.goal,t.state,t.acceptance_mode AS "acceptanceMode",t.updated_at AS "updatedAt"`,

@@ -93,9 +93,11 @@ it('runs a bound group order through two reviewed providers, then releases the t
   const pairing=await json('/v1/me/feishu/pair',{},user.secret);
   await channel('bind',{...actor,chatType:'p2p',chatId:'direct',codeDigest:digest(pairing.code)});
   await json('/v1/me/feishu/confirm',{id:pairing.id},user.secret);
-  await channel('group',{...actor,event:'join',occurredAt:new Date().toISOString(),displayName:'华东项目'});
-  const {taskId}=await channel('create',{...actor,goal,messageId:'request-1',operationKey:'open-1',
-    occurredAt:new Date().toISOString()});
+  // Use the database clock so the simulated Feishu message is strictly after binding, even across hosts.
+  const [clock]=await db.query<{stamp:Date}[]>("SELECT date_trunc('milliseconds',clock_timestamp()) + interval '1 millisecond' AS stamp");
+  const occurredAt=clock.stamp.toISOString();
+  await channel('group',{...actor,event:'join',occurredAt,displayName:'华东项目'});
+  const {taskId}=await channel('create',{...actor,goal,messageId:'request-1',operationKey:'open-1',occurredAt});
   const first=await launched(0,taskId,'research','ragflow-knowledge');
   const [planning]=planner.mock.calls[0];
   expect(planning.task).toMatchObject({sourceSystem:'feishu',acceptanceMode:'human_review',transaction:{groupSnapshot:true}});

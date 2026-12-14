@@ -4,9 +4,9 @@ import type { ConsoleToken } from '../config/console-tokens.js';
 import { CurrentToken, SharedDownload, TaskAccessGuard, TokenAuthGuard } from '../config/auth.guard.js';
 import { TaskService, type IntakeSource } from './tasks.service.js';
 import { parseAuthorization } from './capability-scope.js';
-import { TaskInputService } from './task-input.service.js';
+import { consoleInputOwner, TaskInputService } from './task-input.service.js';
 import { receiveTaskUpload } from './task-inputs.controller.js';
-type TaskIntakeBody = { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown };
+type TaskIntakeBody = { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown; version?:unknown };
 
 export function createTaskFromBody(tasks: TaskService, body: TaskIntakeBody, transactionId?: string, requestKey?:string, token?: ConsoleToken) {
   if (!body || typeof body.goal !== 'string' || !body.goal.trim()) throw new BadRequestException('goal is required.');
@@ -16,7 +16,8 @@ export function createTaskFromBody(tasks: TaskService, body: TaskIntakeBody, tra
   const scope = parseAuthorization(body);
   if (token?.role === 'user' && scope.authorizedDatasetIds?.some(id => !token.datasetIds.includes(id)))
     throw new ForbiddenException('所选知识库超出令牌的直接访问范围。');
-  return tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api', scope, transactionId, requestKey, token?.id);
+  return tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api', scope,
+    transactionId, requestKey, token?.id, transactionId ? body.version : undefined);
 }
 
 @Controller('/v1/tasks') @UseGuards(TokenAuthGuard, TaskAccessGuard)
@@ -39,7 +40,7 @@ export class TasksController {
   public retryFailedNode(@Param('taskId') taskId:string,@Body() body:unknown) { return this.tasks.retryFailedNode(taskId,body); }
   @Post(':taskId/stop') @HttpCode(200)
   public stop(@Param('taskId') taskId: string) { return this.tasks.stopTask(taskId); }
-  @Get() public list(@CurrentToken() token: ConsoleToken) { return this.tasks.listTasks(token.role === 'user' ? token.id : undefined); }
+  @Get() public list(@CurrentToken() token: ConsoleToken) { return this.tasks.listTasks(token); }
   @Get(':taskId/artifacts/:artifactId')
   @SharedDownload()
   public async download(@Param('taskId') taskId: string, @Param('artifactId') artifactId: string, @Res() response: FastifyReply): Promise<void> {
@@ -52,8 +53,8 @@ export class TasksController {
   }
   @Get(':taskId/inputs/:inputId/download')
   @SharedDownload()
-  public async downloadInput(@Param('taskId') taskId: string, @Param('inputId') inputId: string, @Res() response: FastifyReply): Promise<void> {
-    const input = await this.tasks.downloadInput(taskId, inputId);
+  public async downloadInput(@CurrentToken() token: ConsoleToken, @Param('taskId') taskId: string, @Param('inputId') inputId: string, @Res() response: FastifyReply): Promise<void> {
+    const input = await this.tasks.downloadInput(taskId, inputId, consoleInputOwner(token.id));
     response
       .header('content-type', input.mediaType)
       .header('content-disposition', contentDisposition(input.fileName))
@@ -66,7 +67,10 @@ export class TasksController {
   public async respond(@CurrentToken() token:ConsoleToken,@Param('taskId') taskId: string, @Param('interactionId') interactionId: string, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() body: { response?: unknown; message?: unknown; inputIds?: unknown }) {
     return this.tasks.respondToInteraction({taskId,interactionId,...interactionAnswer(body,idempotencyKey)},await this.tasks.consoleUploadSubject(taskId,token.id));
   }
-  @Post(':taskId/interactions/:interactionId/cancel') public cancelInteraction(@Param('taskId') taskId: string, @Param('interactionId') interactionId: string) { return this.tasks.cancelInteraction(taskId, interactionId); }
+  @Post(':taskId/interactions/:interactionId/cancel')
+  public cancelInteraction(@CurrentToken() token: ConsoleToken, @Param('taskId') taskId: string, @Param('interactionId') interactionId: string) {
+    return this.tasks.cancelInteraction(taskId, interactionId, consoleInputOwner(token.id));
+  }
   @Get(':taskId') public detail(@Param('taskId') taskId: string) { return this.tasks.getTaskDetail(taskId); }
   @Post(':taskId/review') public review(@CurrentToken() token:ConsoleToken, @Param('taskId') taskId: string, @Headers('idempotency-key') key: string|undefined,
     @Body() body: { decision?: unknown; reviewId?:string; revisionNumber?:unknown; releaseToGroup?:unknown; revisionId?:unknown; message?:unknown; inputIds?:unknown }) {

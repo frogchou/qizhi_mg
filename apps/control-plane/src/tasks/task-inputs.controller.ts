@@ -2,8 +2,9 @@ import { BadRequestException, Controller, Inject, Post, Req, UseGuards } from '@
 import type { FastifyRequest } from 'fastify';
 import '@fastify/multipart';
 
-import { TokenAuthGuard } from '../config/auth.guard.js';
-import { TaskInputService, uploadOrigin } from './task-input.service.js';
+import { CurrentToken, TokenAuthGuard } from '../config/auth.guard.js';
+import type { ConsoleToken } from '../config/console-tokens.js';
+import { consoleInputOwner, TaskInputService, uploadOrigin } from './task-input.service.js';
 
 /** Accepts one streamed, short-lived upload before it is explicitly frozen into a task. */
 @Controller('/v1/task-inputs')
@@ -12,8 +13,8 @@ export class TaskInputsController {
   public constructor(@Inject(TaskInputService) private readonly inputs: TaskInputService) {}
 
   @Post('uploads')
-  public async upload(@Req() request: FastifyRequest) {
-    return receiveTaskUpload(this.inputs,request);
+  public async upload(@Req() request: FastifyRequest, @CurrentToken() token: ConsoleToken) {
+    return receiveTaskUpload(this.inputs,request,consoleInputOwner(token.id));
   }
 }
 

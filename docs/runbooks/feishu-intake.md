@@ -2,6 +2,12 @@
 
 一个企业自建应用对应一套大厅配置。部署同仓的控制平面和 `apps/intake-gateway`，分别运行。群通过飞书会话 ID 绑定事务。栖知工作台和工单详情继续使用原有登录入口。
 
+## 群内共享范围
+
+同一飞书应用、租户和群会话对应一个群事务。群里已绑定有效栖知账号的不同成员可以分别发起工单。群事务由 `owner_kind = 'channel_group'` 和飞书群映射识别，普通事务的 `scope` 不参与群权限判断。升级事务机制后，保留原群映射和记忆，不要把群迁移为组织公开事务。
+
+新成员在群里发起的工单可以复用此前已经共享且未撤回的群资料和已成功交付的成果。邀请新人前请核对历史共享内容。私聊、个人附件、工单执行明细和验收权限仍受原发起人身份限制。退出群聊不会撤销个人名下的工单记录，也无法收回已下载的文件。
+
 ## 飞书应用
 
 1. 给企业自建应用启用机器人。开启单聊事件 `im:message.p2p_msg:readonly`、全群事件 `im:message.group_msg`、以机器人发送消息 `im:message:send_as_bot`、更新消息 `im:message:update` 及消息资源 `im:resource`。候选提交前重新读取原消息、断线补收和发送回执核对还需要 `im:message:readonly` 或同等权限。群信息使用 `im:chat:read` 或同等读取权限。仅获批群 @ 权限时，请设置 `MG_FEISHU_GROUP_MESSAGES=mention_only`；群内普通讨论和无 @ 补料需要全群事件权限。[获取会话历史消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)

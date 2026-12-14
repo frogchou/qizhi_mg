@@ -1,3 +1,4 @@
+import { taskVisibility, type TaskViewer } from '../config/task-visibility.js';
 import type { EntityManager } from 'typeorm';
 import { activity, activityColumns, type ActivityRow } from './factory-changes.js';
 import { activeAttempt, activelyManaged, currentLineAttempt, currentPlan, lineAttemptsFrom, sourceRegistry } from './factory-projections.js';
@@ -5,25 +6,25 @@ import { qualityTotals } from './factory-quality.js';
 import type { FactoryDatasets } from './factory-resources.js';
 
 // Every task-derived relation used by the shared snapshot is restricted before aggregation.
-function ownerRelations(owner?: string) {
-  return `WITH tasks AS (SELECT * FROM tasks WHERE ${owner?'owner_token_id=$1':"coalesce(source_system,'') NOT IN ('feishu','email')"}),
+function ownerRelations(viewer: TaskViewer) {
+  return `WITH tasks AS (SELECT * FROM tasks t WHERE ${taskVisibility(viewer,'$1')}),
     task_activity_events AS (SELECT * FROM task_activity_events WHERE task_id IN (SELECT id FROM tasks)),
     task_inputs AS (SELECT * FROM task_inputs WHERE task_id IN (SELECT id FROM tasks)),
     task_artifacts AS (SELECT * FROM task_artifacts WHERE task_id IN (SELECT id FROM tasks)),
     task_plans AS (SELECT * FROM task_plans WHERE task_id IN (SELECT id FROM tasks)),
-    agent_versions AS (SELECT * FROM agent_versions ${owner?"WHERE status='ready'":''}) `;
+    agent_versions AS (SELECT * FROM agent_versions ${viewer.role==='user'?"WHERE status='ready'":''}) `;
 }
-async function counts(db: EntityManager, sql: string, owner?: string): Promise<Record<string, number>> {
-  const [row] = await db.query<Record<string, string | number>[]>(ownerRelations(owner) + sql, owner ? [owner] : []);
+async function counts(db: EntityManager, sql: string, viewer: TaskViewer): Promise<Record<string, number>> {
+  const [row] = await db.query<Record<string, string | number>[]>(ownerRelations(viewer) + sql, [viewer.id]);
   return Object.fromEntries(Object.entries(row).map(([key,value]) => [key,Number(value)]));
 }
 
-export const localAssetCounts = (db: EntityManager, owner?: string) => counts(db,`SELECT
+export const localAssetCounts = (db: EntityManager, viewer: TaskViewer) => counts(db,`SELECT
   (SELECT count(*) FROM task_inputs) AS inputs,(SELECT count(*) FROM task_artifacts) AS artifacts,
-  (SELECT count(*) FROM tasks WHERE workspace_path <> '') AS sessions`,owner);
+  (SELECT count(*) FROM tasks WHERE workspace_path <> '') AS sessions`,viewer);
 
-export async function overviewFacts(db: EntityManager, owner?: string) {
-  const aggregate = (sql: string) => counts(db,sql,owner);
+export async function overviewFacts(db: EntityManager, viewer: TaskViewer) {
+  const aggregate = (sql: string) => counts(db,sql,viewer);
   const task = await aggregate(`SELECT count(*) AS tasks,count(*) FILTER (WHERE state='received') AS received,
     count(*) FILTER (WHERE state='planning') AS planning,count(*) FILTER (WHERE state='planned') AS planned,
     count(*) FILTER (WHERE ${activelyManaged}) AS "activeTasks",count(*) FILTER (WHERE state='running') AS running,
@@ -51,8 +52,8 @@ export async function overviewFacts(db: EntityManager, owner?: string) {
     (SELECT count(*) FROM tasks t WHERE t.state='accepted' AND EXISTS(SELECT 1 FROM task_artifacts a WHERE a.task_id=t.id)) AS "withArtifacts",
     (SELECT count(*) FROM task_artifacts a JOIN tasks t ON t.id=a.task_id WHERE t.state='accepted') AS "acceptedArtifacts"`);
   const quality = await aggregate(qualityTotals);
-  const assets = await localAssetCounts(db,owner);
-  const recent = await db.query<ActivityRow[]>(ownerRelations(owner) + `SELECT ${activityColumns} FROM task_activity_events e ORDER BY e.id DESC LIMIT 3`,owner ? [owner] : []);
+  const assets = await localAssetCounts(db,viewer);
+  const recent = await db.query<ActivityRow[]>(ownerRelations(viewer) + `SELECT ${activityColumns} FROM task_activity_events e ORDER BY e.id DESC LIMIT 3`,[viewer.id]);
   return { task, versions, line, jobs, events, extra, quality, assets, recentActivities: recent.map(activity), observedAt: new Date().toISOString() };
 }
 

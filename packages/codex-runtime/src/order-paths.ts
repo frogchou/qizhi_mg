@@ -17,7 +17,8 @@ export async function orderPathInstructions() {
     '中台下发的本单文件清单为 ' + JSON.stringify(guidePath) + '。',
     ...(guide.hostPaths ? ['节点上的实际路径为 ' + JSON.stringify(guide.hostPaths) + '。'] : []),
     ...(guide.hostPaths?.transactionMemory ? [
-      '可直接读取 transactionMemory 的历史记录，按任务需要在其中创建、更新自己的记忆文件。同一事务的后续工单可继续读取。transactionIndex 和中台发布的事件文件由中台维护。',
+      'transactionMemory 与 transactionResults 仅供读取。记忆和交付文件由中台维护。',
     ] : []),
+    ...(guide.sharing ? [guide.sharing] : []),
   ].join('\n');
 }

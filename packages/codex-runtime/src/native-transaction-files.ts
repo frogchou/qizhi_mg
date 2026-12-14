@@ -52,7 +52,7 @@ export function transactionFileTools(input:NativeTaskInput,work:string):NativeTa
     inputSchema:{type:'object',additionalProperties:false,required:['fileId'],properties:{fileId:reference}},
     invoke(args){const result=queue.then(()=>fetchOne(String(args.fileId)));queue=result.then(()=>{},()=>{});
       return result.catch(error=>({status:'unavailable',message:error instanceof TaskFault?error.message:'本轮无法读取该事务文件。'}));}};
-  const memory:NativeTaskTool={name:'list_transaction_memory',description:'分页读取本事务已发布的历史事件摘要与归档工单笔记。每页返回 items 和 nextCursor，可继续翻阅更早记录。',
+  const memory:NativeTaskTool={name:'list_transaction_memory',description:'分页读取本事务已发布且获授权的记录。优先采用有效 decision 正式记忆，协作事务不含私有工单笔记。每页返回 items 和 nextCursor，可继续翻阅更早记录。',
     inputSchema:{type:'object',additionalProperties:false,properties:{cursor:reference}},async invoke(args){
       try{return await library.memory(typeof args.cursor==='string'?args.cursor:undefined);}
       catch(error){return {status:'unavailable',message:error instanceof TaskFault?error.message:'本事务历史记忆暂不可用。'};}

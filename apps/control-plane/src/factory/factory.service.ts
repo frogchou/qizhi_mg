@@ -22,9 +22,9 @@ export class FactoryService {
     this.changes = new FactoryChanges(db);
   }
 
-  private async catalog(token?: ConsoleToken) {
+  private async catalog(token: ConsoleToken) {
     const catalog = await this.datasets.snapshot();
-    if (!token) return catalog;
+    if (token.role === 'admin') return catalog;
     const grants = new Set(token.datasetIds);
     const items = catalog.items.filter(d => grants.has(d.id) || grants.has('system:' + d.systemId));
     const { status, observedAt } = catalog.connection;
@@ -34,31 +34,31 @@ export class FactoryService {
       configuredCount: items.length, visibleCount: status === 'connected' ? items.length : null, missingDatasetIds: [] } };
   }
 
-  async overview(token?: ConsoleToken) {
-    const [watermarks, catalog] = await Promise.all([token ? Promise.resolve(null) : this.changes.watermark(), this.catalog(token)]);
-    const facts = await this.db.transaction('REPEATABLE READ', db => overviewFacts(db,token?.id));
+  async overview(token: ConsoleToken) {
+    const [watermarks, catalog] = await Promise.all([token.role === 'user' ? Promise.resolve(null) : this.changes.watermark(), this.catalog(token)]);
+    const facts = await this.db.transaction('REPEATABLE READ', db => overviewFacts(db,token));
     return overview(facts, catalog.connection, watermarks ? formatCursor(watermarks) : '0.0');
   }
 
-  list(name: keyof typeof lists, query: FactoryQuery, owner?: string) {
+  list(name: keyof typeof lists, query: FactoryQuery, token: ConsoleToken) {
     const paging = page(query);
-    return this.db.transaction('REPEATABLE READ', async db => lists[name](db,query,paging,owner));
+    return this.db.transaction('REPEATABLE READ', async db => lists[name](db,query,paging,token));
   }
 
-  async assets(query: FactoryQuery, token?: ConsoleToken) {
+  async assets(query: FactoryQuery, token: ConsoleToken) {
     const paging = page(query);
-    const [catalog, assets] = await Promise.all([this.catalog(token),localAssetCounts(this.db.manager,token?.id)]);
+    const [catalog, assets] = await Promise.all([this.catalog(token),localAssetCounts(this.db.manager,token)]);
     const items=query.area&&catalog.systems?catalog.items.filter(item=>item.systemId===query.area):catalog.items;
     return { items: items.slice(paging.offset, paging.offset+paging.limit), total: query.area&&catalog.systems?items.length:catalog.connection.visibleCount,
       ...paging, ...(catalog.systems&&{systems:catalog.systems}), connection: catalog.connection, metrics: { inputCount: assets.inputs, artifactCount: assets.artifacts, sessionCount: assets.sessions },
       observedAt: catalog.connection.observedAt };
   }
 
-  async runtimes(query: FactoryQuery, owner?: string) {
+  async runtimes(query: FactoryQuery, token: ConsoleToken) {
     const paging = page(query);
-    if (query.area === 'line') return this.db.transaction('REPEATABLE READ', db => productionLineInstances(db,paging,owner));
+    if (query.area === 'line') return this.db.transaction('REPEATABLE READ', db => productionLineInstances(db,paging,token));
     const { jobs, inventory } = await this.db.transaction('REPEATABLE READ', async db => ({
-      jobs: await runtimeJobs(db,query,paging,owner), inventory: await runtimeInventory(db,owner),
+      jobs: await runtimeJobs(db,query,paging,token), inventory: await runtimeInventory(db,token),
     }));
     const items = await Promise.all(jobs.items.map(async job => ({
       ...job, metrics: await this.sampler.sample(job.instanceId,job.unitName,job.state),
@@ -66,7 +66,7 @@ export class FactoryService {
     return { ...jobs, inventory, items };
   }
 
-  changesAfter(query: FactoryQuery, signal?: AbortSignal) {
-    return this.changes.read(parseCursor(query.after), integer(query.waitMs, 0, 0, 25_000, 'waitMs'), signal);
+  changesAfter(query: FactoryQuery, token: ConsoleToken, signal?: AbortSignal) {
+    return this.changes.read(parseCursor(query.after), integer(query.waitMs, 0, 0, 25_000, 'waitMs'), token, signal);
   }
 }

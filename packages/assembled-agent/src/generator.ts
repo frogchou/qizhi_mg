@@ -338,7 +338,7 @@ export async function generateCandidate(input:{config:AssemblyConfig;workspacePa
     native?'nativeInstructions 直接写给 Codex，像用户委托它工作一样，简述职责、步骤、可用资料和预期结果。它能按需使用运行时工具。业务脚本首次执行时 job.reply 已是 native 回执，job.native 包含正文、文件和宿主识别的交付物。使用容器签发的 ref 导出文件。':
       '工作脚本可通过 SDK 委托模型、获准能力或工具。初始 job.reply 是 null。读取真实回复后交付。',
       'job.workOrderContext 描述本单归属、可读输入和交付方式。工作流需要记录或续读本单进展且 workNotes=true 时，可返回 append_work_note 或 list_work_notes，下一轮从同名回执读取结果。',
-      '在 kind=transaction 的工单中，需要以前的资料时可用 list_transaction_files、read_transaction_file，单个文件在下一步的 job.reply.file 中。list_transaction_memory 可分页查阅已发布的事件和归档笔记。',
+      '在 kind=transaction 的工单中，需要以前的资料时可用 list_transaction_files、read_transaction_file，单个文件在下一步的 job.reply.file 中。list_transaction_memory 可分页查阅授权的事件和正式记忆。协作事务不提供其他工单的私有笔记。',
     'finish.delivery 用 {version:1,items:[...]}，按本包用途提交 text 的 body、file 的 path（outputs/ 下实际导出文件）或 operation 的 summary。面向用户的文字、代码、图片、文档、操作均可交付。保留业务 output 供下游调用。多文件项目保留目录结构。',
     '只按用户当前的期望设计少量代表性固定用例，一项简单委托可用一例。只检查实际承诺且可观察的结果。不要添加额外范围、主观评分、固定措辞、报告或证明文件。开放任务用固定的运行时回复检验交付过程，样例只供测试。',
     '每个 case 的 expectations 填本例实际检查的用户期望原文（从下方用户期望列表选择）；required 只用于承诺的基本功能。inputJson 填含 brief 的 JSON 对象字符串。expect 用 JSON Pointer 和 equals、contains 或 artifact 检查最终 Action 的实际值。valueJson 是 JSON 编码后的字符串。固定回复放 replies；如果使用原生会话，第一项为 {kind:"native",valueJson:JSON.stringify({text:"本例回复",files:[]})}，文件可提供 {name,mediaType,content}。',

@@ -2,7 +2,7 @@ import { Controller, Get, Headers, Inject, Param, Post, Query, Res, Unauthorized
 import type { FastifyReply } from 'fastify';
 
 import { ConsoleTokens, type ConsoleToken } from '../config/console-tokens.js';
-import { CurrentToken, TokenAuthGuard, TaskAccessGuard } from '../config/auth.guard.js';
+import { CurrentToken, ReadOnlyTask, TokenAuthGuard, TaskAccessGuard } from '../config/auth.guard.js';
 import { TaskActivityPublisher, TaskActivityService, type TaskActivity } from './task-activity.service.js';
 import { StreamTicketService } from './stream-ticket.service.js';
 
@@ -16,6 +16,7 @@ export class TaskEventStreamController {
   ) {}
 
   @Post(':taskId/events/stream-ticket')
+  @ReadOnlyTask()
   @UseGuards(TokenAuthGuard, TaskAccessGuard)
   public issueTicket(@CurrentToken() token: ConsoleToken, @Param('taskId') taskId: string): { ticket: string; expiresAt: string } {
     return this.tickets.issue(taskId, token.id);

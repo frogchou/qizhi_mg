@@ -1,5 +1,6 @@
 import { Type } from '@sinclair/typebox';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -176,6 +177,36 @@ describe('CodexPlannerService', () => {
       capabilities,workspacePath,
     });
     expect(vi.mocked(runner.run).mock.calls[0][0].resources?.packageRoot).toBe(join(workspacePath,'plans'));
+  });
+
+  it('supplies decisions separately from shared history without leaking notes or raw archive paths',async()=>{
+    const workspacePath=await mkdtemp(join(tmpdir(),'transaction-planning-'));
+    const run=vi.fn().mockResolvedValue({lastMessage:JSON.stringify(output)});
+    const event={id:'m',kind:'task_accepted',summary:'历史交付',transactionStatus:'active' as const,
+      taskId:'previous',createdAt:'2026-10-02',results:[],notes:[{id:'n',text:'个人笔记原文',createdAt:'2026-10-01',revision:0,nodeKey:'a'}]};
+    const decision={...event,id:'d',kind:'decision',summary:'正式选用数据库 A'};
+    const decisions=[decision,...Array.from({length:10},(_,i)=>({...decision,id:'earlier-'+i,summary:'要求'.repeat(1999)+'终稿'}))];
+    try {
+      await new CodexPlannerService({run}).plan({workspacePath,capabilities,
+        task:{id:'new',goal:'按已确认的方案开发',acceptanceMode:'human_review',transaction:{
+          id:'project',name:'研发',description:'项目',status:'active',createdAt:'2026-10-01',updatedAt:'2026-10-02',
+          scope:'personal',everShared:true,root:'/never/expose',directories:[],memory:[event,decision],decisions,
+          files:[{path:'results/accepted.txt',title:'设计文稿',sizeBytes:20,mediaType:'text/plain',sha256:'a'.repeat(64)}],
+        }}});
+      const input=run.mock.calls[0][0];
+      expect(input.resources).toEqual({packageRoot:join(workspacePath,'plans')});
+      expect(input.prompt).toContain('正式选用数据库 A');
+      expect(input.prompt).toContain('list_transaction_memory');
+      expect(input.prompt).toContain('设计文稿');
+      expect(input.prompt).not.toMatch(/个人笔记原文|never\/expose/);
+      const raw=await readFile(join(workspacePath,'plans','transaction-context.json'),'utf8');
+      expect(raw).not.toMatch(/个人笔记原文|never\/expose/);
+      const snapshot=JSON.parse(raw);
+      expect(snapshot).toMatchObject({memory:[{id:'m'}]});
+      expect(snapshot.additionalDecisions).toBeGreaterThan(0);
+      expect(snapshot.decisions.length+snapshot.additionalDecisions).toBe(decisions.length);
+      expect(snapshot.decisions).toEqual(decisions.slice(0,snapshot.decisions.length).map(({id,summary,taskId,createdAt})=>({id,summary,taskId,createdAt})));
+    } finally {await rm(workspacePath,{recursive:true,force:true});}
   });
 
   it('rejects malformed planner output rather than treating free text as a plan', async () => {

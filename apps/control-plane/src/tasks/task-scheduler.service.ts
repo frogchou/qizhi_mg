@@ -21,11 +21,11 @@ import { assemblyEvidence } from '../assembly/trial-evidence.js';
 import { atomicWrite } from '../../../../packages/assembled-agent/src/files.js';
 import type { transactionBrief } from '../planning/transaction-inputs.js';
 import { copyTransactionFile } from '../transactions/files.js';
-import { isAssemblyTrialSql, workOrderKindSql, type WorkOrderContext } from './work-order-context.js';
+import { isAssemblyTrialSql, requireTaskArchive, workOrderKindSql, type WorkOrderContext } from './work-order-context.js';
 import { transactionWorkPath } from '../../../../packages/agent-protocol/src/transaction-work-files.js';
 
 export type NodeManagerLauncher = {
-  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string }): Promise<{ instanceId: string; unitName: string }>;
+  startInstance(input: { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; personalArchive?:boolean }): Promise<{ instanceId: string; unitName: string }>;
   stopInstance(instanceId: string): Promise<void>;
 };
 
@@ -40,7 +40,7 @@ export type SchedulerConfig = {
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
 
-type TaskRow = { id: string; sourceSystem?:string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
+type TaskRow = { id: string; sourceSystem?:string; ownerTokenId?:string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
 type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string>; transaction?:ReturnType<typeof transactionBrief> } };
 type NodeRow = {
   parentId:string|null; definition?:AgentNode; callFiles?:TaskEnvelope['artifactInputs'];
@@ -223,9 +223,9 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical,task.sourceSystem==='feishu' || task.sourceSystem==='email');
+    },executionProofs,trial?.reviewImages,trial?.physical,!!task.transactionId || task.sourceSystem==='feishu' || task.sourceSystem==='email');
     const state=assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
-    const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待管理员决定。';
+    const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待验收。';
     signal.throwIfAborted();
     const saved=await this.dataSource.transaction(async manager=>{
       // A fast provider can finish while the dispatcher that observed "planned" is still closing the launch.
@@ -345,6 +345,7 @@ export class TaskSchedulerService {
       const [storedVersion]=await this.dataSource.query("SELECT status,manifest->'resources' AS resources,manifest->'protocolFeatures' AS features FROM agent_versions WHERE agent_id=$1 AND version=$2",[node.agentId,node.agentVersion]);
       const version=trial?{status:'ready',features:['verified_files','capability_calls']}:storedVersion;
       if(version && version.status!=='ready')throw new Error(`任务绑定的智能体版本不可用（${version.status}）`);
+      const personalArchive = await requireTaskArchive(this.dataSource,task);
       const materialized = await this.materializeBindings(task, plan.plan, node, byKey,scopes.some(s=>s.current));
       // Group memory is granted through its frozen snapshot, never the entire transaction file tree.
       const kind=feishu?'standalone':task.workOrderKind??(trial?'assembly_trial':'standalone');
@@ -396,7 +397,7 @@ export class TaskSchedulerService {
         ...(materialized.artifactInputs.length && version?.features?.includes('verified_files') ? {artifactInputs:materialized.artifactInputs} : {}),
         ...(resume && !capabilityResume ? { resume } : {}), ...(delegation ? {delegation} : {}), ...(capabilityResume ? {capabilityResume}:{}),
       };
-      const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope, task.revisionNumber, guideContext);
+      const envelopePath = await this.workspaces.writeNodeEnvelope(task.id, node.nodeKey, envelope, task.revisionNumber, guideContext, personalArchive);
       const usesRagflow = version?.resources?.connections?.includes('ragflow') || node.agentId==='ragflow-knowledge';
       const grant=usesRagflow ? await taskDatasetScope(this.dataSource,task.id) : {ids:task.datasetIds,ownerScoped:false};
       const primary=usesRagflow&&this.config.knowledge?(await this.config.knowledge.snapshot()).items.filter(d=>d.systemId==='primary').map(d=>d.id):undefined;
@@ -422,7 +423,7 @@ export class TaskSchedulerService {
         await this.activities?.append({ taskId: task.id, kind: 'task_inputs_bound', state: 'leasing', message: `已向智能体 ${node.capability} 授予 ${materialized.taskInputs.length} 项任务私有资料。`, detail: { nodeKey: node.nodeKey, inputCount: materialized.taskInputs.length, inputIds: materialized.taskInputs.map((item) => item.id) }, source: 'control_plane' });
       }
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_requested', state: 'leasing', message: `中台已请求启动智能体：${node.capability}。`, detail: { nodeKey: node.nodeKey, instanceId, attemptNumber, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
-      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
+      const launchRequest = { instanceId, agentId: node.agentId, version: node.agentVersion, workspacePath: node.workspacePath, environmentFile, envelopePath, ...(personalArchive?{personalArchive:true}:{}), ...(trial?{trial:{candidateId:trial.candidateId,packageDigest:trial.packageDigest}}:scopes.some(s=>s.trial)?{withinTrial:true}:{}) };
       const starting = (async () => {
         const [live] = await this.dataSource.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' AND lease_expires_at>now()",[attemptId]);
         if (live) return this.nodeManager.startInstance(launchRequest);
@@ -545,7 +546,7 @@ export class TaskSchedulerService {
   private async loadTask(taskId: string): Promise<TaskRow> {
     const rows = await this.dataSource.query<TaskRow[]>(`SELECT id, coalesce(effective_goal,goal) AS goal, revision_number AS "revisionNumber",
       delegated_capabilities AS grants,authorized_capabilities AS authorized,authorized_dataset_ids AS "datasetIds",capability_versions AS pins,
-      source_system AS "sourceSystem",transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
+      source_system AS "sourceSystem",owner_token_id AS "ownerTokenId",transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
       CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
     if (!rows[0]) throw new Error('Task not found.');
     return rows[0];

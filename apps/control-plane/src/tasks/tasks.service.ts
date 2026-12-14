@@ -12,7 +12,9 @@ import { TaskSessionService } from './task-session.service.js';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 import { TaskArtifactService } from './task-artifact.service.js';
 import { TaskSchedulerService } from './task-scheduler.service.js';
-import { feishuConsoleUploadSubject, TASK_INPUT_OWNER, TaskInputService, type TaskInputSummary } from './task-input.service.js';
+import { consoleInputOwner, feishuConsoleUploadSubject, TASK_INPUT_OWNER, TaskInputService, type TaskInputSummary } from './task-input.service.js';
+import { taskVisibility, type TaskViewer } from '../config/task-visibility.js';
+import { requireParticipant } from '../transactions/participants.js';
 import { freezeFeishuMemory } from '../transactions/feishu-memory.js';
 import { claimChannelReview, type ChannelReviewFence } from './feishu-review.js';
 import { TaskInteractionService } from './task-interaction.service.js';
@@ -70,9 +72,10 @@ export class TaskService {
     }));
   }
 
-  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api', scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string): Promise<{ taskId: string; state: string }> {
+  public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api',
+    scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string, accessVersion?:unknown): Promise<TaskReceipt> {
     if (!['api','console','qizhi_desktop'].includes(sourceSystem)) throw new BadRequestException('Unsupported intake channel.');
-    return this.createOrder(goal,acceptanceMode,inputIds,sourceSystem,scope,transactionId,requestKey,ownerTokenId);
+    return this.createOrder(goal,acceptanceMode,inputIds,sourceSystem,scope,transactionId,requestKey,ownerTokenId,undefined,accessVersion);
   }
 
   public createFeishuTask(submission: ChannelTaskIntake): Promise<TaskReceipt> {
@@ -85,7 +88,8 @@ export class TaskService {
   }
 
   private async createOrder(goal: string, acceptanceMode: string, inputIds: readonly string[], sourceSystem: IntakeSource|'feishu'|'email',
-    scope: TaskAuthorization, transactionId?: string, requestKey?:string, ownerTokenId?:string, submission?: ChannelTaskIntake): Promise<TaskReceipt> {
+    scope: TaskAuthorization, transactionId?: string, requestKey?:string, ownerTokenId?:string, submission?: ChannelTaskIntake,
+    accessVersion?:unknown): Promise<TaskReceipt> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
     if (requestKey !== undefined && (!transactionId || !/^[A-Za-z0-9._-]{1,160}$/.test(requestKey))) {
@@ -98,7 +102,8 @@ export class TaskService {
     let preparingWorkspace = false;
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>>;
     try {
-      const creation = await this.inputs.withFrozenUploads(taskId, inputIds, submission?.uploadSubject??TASK_INPUT_OWNER, async (manager, freeze) => {
+      const subject = submission?.uploadSubject ?? consoleInputOwner(ownerTokenId);
+      const creation = await this.inputs.withFrozenUploads(taskId, inputIds, subject, async (manager, freeze) => {
         let taskOwner = ownerTokenId;
         if (submission) {
           const prepared = await submission.prepare(manager,taskId);
@@ -108,12 +113,16 @@ export class TaskService {
           scope = prepared.scope ?? {};
         }
         if (transactionId !== undefined) {
-          const [transaction] = await manager.query('SELECT status,owner_token_id FROM factory_transactions WHERE id=$1 AND owner_kind=$2 AND test_candidate_id IS NULL ' +
+          const [transaction] = await manager.query('SELECT status,access_version FROM factory_transactions WHERE id=$1 AND owner_kind=$2 AND test_candidate_id IS NULL ' +
             (requestKey || submission ? 'FOR UPDATE' : 'FOR SHARE'), [transactionId,submission?'channel_group':'personal']);
           if (!transaction) throw new NotFoundException('事务不存在。');
-          if (!submission) taskOwner = transaction.owner_token_id ?? ownerTokenId;
+          // Membership can change after the HTTP guard. Recheck under the same lock used by edits.
+          if (!submission) await requireParticipant(manager,transactionId,ownerTokenId);
+          if (accessVersion !== undefined && transaction.access_version !== accessVersion)
+            throw new ConflictException('事务参与范围或负责人已变更，请刷新后再提交工单。');
           if (requestKey) {
-            const [prior] = await manager.query('SELECT id,state,transaction_request_hash FROM tasks WHERE transaction_id=$1 AND transaction_request_key=$2',[transactionId,requestKey]);
+            const [prior] = await manager.query(`SELECT id,state,transaction_request_hash FROM tasks
+              WHERE transaction_id=$1 AND transaction_request_key=$2 AND owner_token_id=$3`,[transactionId,requestKey,taskOwner]);
             if (prior) {
               if (prior.transaction_request_hash !== requestHash) throw new ConflictException('该 Idempotency-Key 已用于不同的工单内容。');
               return {replay:{taskId:String(prior.id),state:String(prior.state)}};
@@ -237,9 +246,9 @@ export class TaskService {
     return { state: 'cancelled' };
   }
 
-  public async listTasks(ownerTokenId?:string): Promise<unknown[]> {
-    return this.dataSource.query(`SELECT id, goal, state, source_system AS "sourceSystem", transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks
-      WHERE ${ownerTokenId ? 'owner_token_id=$1' : "coalesce(source_system,'') NOT IN ('feishu','email')"} ORDER BY created_at DESC LIMIT 50`, ownerTokenId ? [ownerTokenId] : []);
+  public async listTasks(viewer: TaskViewer): Promise<unknown[]> {
+    return this.dataSource.query(`SELECT id, goal, state, source_system AS "sourceSystem", transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks t
+      WHERE ${taskVisibility(viewer,'$1')} ORDER BY created_at DESC LIMIT 50`, [viewer.id]);
   }
 
   public async getTaskDetail(taskId: string): Promise<unknown> {
@@ -294,8 +303,8 @@ export class TaskService {
     return { interactionId: accepted.interaction.id, state: 'resuming' };
   }
 
-  public async cancelInteraction(taskId: string, interactionId: string): Promise<{ interactionId: string; state: 'cancelled' }> {
-    const cancelled = await this.interactions.cancel({ taskId, interactionId, actorSubject: 'administrator' });
+  public async cancelInteraction(taskId: string, interactionId: string, actorSubject = TASK_INPUT_OWNER): Promise<{ interactionId: string; state: 'cancelled' }> {
+    const cancelled = await this.interactions.cancel({ taskId, interactionId, actorSubject });
     await this.stopTask(taskId);
     return { interactionId: cancelled.id, state: 'cancelled' };
   }
@@ -304,13 +313,13 @@ export class TaskService {
     return this.artifacts.openForDownload(taskId, artifactId);
   }
 
-  public async downloadInput(taskId: string, inputId: string) {
-    return this.inputs.openForDownload(taskId, inputId);
+  public async downloadInput(taskId: string, inputId: string, actorSubject = TASK_INPUT_OWNER) {
+    return this.inputs.openForDownload(taskId, inputId, actorSubject);
   }
 
   public async consoleUploadSubject(taskId:string,owner:string) {
     const task = await this.getTask(taskId);
-    if (task.source_system!=='feishu' && task.source_system!=='email') return TASK_INPUT_OWNER;
+    if (task.source_system!=='feishu' && task.source_system!=='email') return consoleInputOwner(owner);
     if (task.owner_token_id!==owner) throw new NotFoundException('工单不存在。');
     return task.source_system==='email' ? 'console-email:'+owner+':'+taskId : feishuConsoleUploadSubject(owner,taskId);
   }

@@ -1,6 +1,8 @@
 import { Body, CanActivate, ConflictException, Controller, ExecutionContext, Get, Inject, Injectable, Param, Post, UseGuards } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
-import { AdminAuthGuard } from '../config/auth.guard.js';
+import { AdminAuthGuard, CurrentToken } from '../config/auth.guard.js';
+import type { ConsoleToken } from '../config/console-tokens.js';
+import { consoleInputOwner } from '../tasks/task-input.service.js';
 import { CONTROL_PLANE_DATA_SOURCE } from '../registry/registry.service.js';
 import { AssemblyService } from './assembly.service.js';
 import { workspaceResponse } from './draft-workspaces.js';
@@ -35,7 +37,9 @@ export class AssemblyController {
   @Post(':id/generate') generate(@Param('id') id:string,@Body() b:unknown){return this.service.request(id,'generate',b);}
   @Post(':id/operations/:op/stop') stop(@Param('id') id:string,@Param('op') op:string){return this.service.stop(id,op);}
   @Get(':id/candidates/:cid/source') source(@Param('id') id:string,@Param('cid') cid:string){return this.service.source(id,cid);}
-  @Post(':id/runs') run(@Param('id') id:string,@Body() b:unknown){return this.service.trial(id,b);}
+  @Post(':id/runs') run(@Param('id') id:string,@Body() b:unknown,@CurrentToken() token: ConsoleToken){
+    return this.service.trial(id,b,consoleInputOwner(token.id));
+  }
   @Post(':id/runs/:rid/accept') accept(@Param('id') id:string,@Param('rid') rid:string,@Body() b:unknown){return this.service.trials.accept(id,rid,b);}
   @Post(':id/runs/:rid/optimize') optimize(@Param('id') id:string,@Param('rid') rid:string,@Body() b:unknown){return this.service.optimize(id,rid,b);}
   @Post(':id/publish') publish(@Param('id') id:string,@Body() b:unknown){return this.service.publish(id,b);}

@@ -101,7 +101,7 @@ describe('specific version retirement and declaration fences',()=>{
     await registry.synchronizeReadyCatalog();
     expect(nodes.syncReadyVersion).not.toHaveBeenCalledWith(expect.objectContaining({agentId}));
     expect((await registry.list()).find(row=>row.agentId===agentId)?.status).toBe('self_check_failed');
-    expect((await agents(db.manager,{agentId},{limit:1,offset:0})).items[0]).toMatchObject({integrityIssue:'assembly_digest_mismatch',
+    expect((await agents(db.manager,{agentId},{limit:1,offset:0},{role:'admin',id:'bootstrap-admin'})).items[0]).toMatchObject({integrityIssue:'assembly_digest_mismatch',
       assembly:{candidateId,runId:'seal-run',draftId:'seal-draft',packageDigest:sealed.packageDigest}});
     await registry.recoverVersionChanges();
     expect((await db.query(`SELECT action FROM audit_events WHERE action IN ('agent.assembly_revoked','agent.assembly_revoke_retry_required')

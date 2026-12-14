@@ -10,6 +10,8 @@ import type { DataSource, EntityManager } from 'typeorm';
 import { TaskWorkspaceService } from './task-workspace.service.js';
 
 export const TASK_INPUT_OWNER = 'administrator';
+// The original administrator keeps its staging subject. New accounts always stage under their own ID.
+export const consoleInputOwner = (id?: string) => !id || id === 'bootstrap-admin' ? TASK_INPUT_OWNER : id;
 export const feishuConsoleUploadSubject = (owner:string,taskId:string) => 'console-feishu:'+owner+':'+taskId;
 export const DEFAULT_MAX_TASK_INPUT_FILE_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_MAX_TASK_INPUT_COUNT = 25;

@@ -4,7 +4,7 @@ import type { NativeProbeSupervisor, ProcessSupervisor, SelfCheckSupervisor, Sta
 import { basename, join, resolve } from 'node:path';
 import { verifyCandidate } from '../../../../packages/assembled-agent/src/package.js';
 
-export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean };
+export type StartInstanceRequest = { instanceId: string; agentId: string; version: string; workspacePath: string; environmentFile: string; envelopePath: string; trial?:{candidateId:string;packageDigest:string}; withinTrial?:boolean; personalArchive?:boolean };
 
 async function assembledCommand(path:string,digest:string|undefined,mode?:string) {
   if(!digest) throw new Error('装配包缺少已核准的摘要。');
@@ -39,7 +39,7 @@ export class ControlService {
     }
     try {
       const started = await this.dependencies.supervisor.start({ instanceId: request.instanceId, workingDirectory: request.workspacePath, environmentFile: request.environmentFile,
-        command });
+        command, personalArchive:request.personalArchive===true });
       this.log('instance_launch_accepted', { instanceId: request.instanceId, agentId: request.agentId, version: request.version, unitName: started.unitName });
       return started;
     } catch (error) {

@@ -45,7 +45,7 @@ export class SystemdSupervisor implements ProcessSupervisor, SelfCheckSupervisor
 
   public async start(spec: InstanceLaunchSpec): Promise<StartedInstance> {
     const unitName = unitFor(spec.instanceId);
-    const mounts = process.platform==='linux' ? await workspaceMounts(spec.workingDirectory,this.workerUid) : [];
+    const mounts = process.platform==='linux' ? await workspaceMounts(spec.workingDirectory,this.workerUid,spec.personalArchive) : [];
     await this.loginUnit([
       `--unit=${unitName}`,
       `--working-directory=${spec.workingDirectory}`,
