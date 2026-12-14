@@ -6,8 +6,8 @@ After=network-online.target mg-control-plane.service
 [Service]
 Type=simple
 User=middleground-intake
-WorkingDirectory=/home/middleground/.worktrees/control-plane-ragflow-v1
-EnvironmentFile=/etc/qizhi/intake-gateway.env
+WorkingDirectory=/opt/qizhi-factory/current
+EnvironmentFile=/etc/qizhi-factory/intake-gateway.env
 ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/intake-gateway/src/main.ts
 Restart=on-failure
 RestartSec=5

@@ -1,12 +1,13 @@
 [Unit]
 Description=Middleground Control Plane
-After=network.target docker.service
+Wants=network-online.target mg-node-manager.service
+After=network-online.target docker.service mg-node-manager.service
 
 [Service]
 Type=simple
 User=middleground
-WorkingDirectory=/home/middleground/.worktrees/control-plane-ragflow-v1
-EnvironmentFile=/home/middleground/.secrets/control-plane.env
+WorkingDirectory=/opt/qizhi-factory/current
+EnvironmentFile=/etc/qizhi-factory/control-plane.env
 ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/control-plane/src/main.ts
 Restart=on-failure
 RestartSec=3

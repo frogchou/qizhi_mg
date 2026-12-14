@@ -2,15 +2,11 @@
 
 ## 访问
 
-控制面服务启动后，控制台同源地址为：
-
-`http://219服务器地址:3010/console/`
-
-在部署环境中使用实际的服务器地址访问控制台。请仅向受信任的网络开放控制面。
+[单机部署指南](../../README.md#单机部署)中的控制面默认监听本机。使用服务器本机浏览器或建立 SSH 隧道后，打开 `http://127.0.0.1:3010/console/`。已配置 HTTPS 反向代理时使用对应域名的 `/console/` 路径。
 
 ## 登录与安全
 
-首次打开页面输入管理员令牌。令牌不会写入静态前端包或数据库，只保存在浏览器 `sessionStorage`；关闭会话或点击“退出”即清除。
+首次部署请使用初始化时保存的管理员令牌原文。管理员通过「Token 管理」为每位用户分配独立令牌。控制台使用浏览器 `sessionStorage` 保存当前会话的令牌，关闭会话或点击「退出」即清除。
 
 ## 使用方式
 
@@ -31,14 +27,9 @@
 
 ## 部署
 
-```bash
-cd /home/middleground/.worktrees/control-plane-ragflow-v1
-corepack pnpm run console:build
-systemctl restart mg-control-plane.service
-```
+请在源码仓库根目录以构建账号执行 `corepack pnpm install --frozen-lockfile` 和 `corepack pnpm run console:build`。确认 `apps/console/dist/index.html` 随本次代码一同部署。控制面在启动时检查静态目录，首次加入控制台后需重启 `mg-control-plane`。完整路径和验证命令见[部署指南](../../README.md#单机部署)。
 
-在更新依赖后运行 `corepack pnpm install --frozen-lockfile`，然后再构建。
-# 控制台交付物与人工返工
+## 控制台交付物与人工返工
 
 任务详情的“交付产物”区只显示已通过中台 SHA-256 校验并归档的文件。点击“下载”会以当前管理员身份请求 `/v1/tasks/:taskId/artifacts/:artifactId`；浏览器会保存文件，管理员令牌不会出现在地址栏。JSON、Markdown 与文本文件可点“查看内容”，以转义文本形式预览。
 

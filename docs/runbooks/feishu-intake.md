@@ -16,7 +16,7 @@
 
 ## 服务配置
 
-在仓库根使用锁文件安装依赖。在大厅服务账号可读的目录放置私有环境文件。使用[环境模板](../../infra/env/intake-gateway.env.example)和[systemd 服务](../../infra/systemd/mg-intake-gateway.service)，按现场调整工作目录和 Node 路径。服务账号需要读仓库和依赖，以及连接飞书、专用数据库及内网中台的网络权限。
+按照[单机部署](../../README.md#单机部署)安装依赖和服务定义。用 `sudo useradd --system --no-create-home --shell /usr/sbin/nologin middleground-intake` 创建专用服务账号。将配置写入 `/etc/qizhi-factory/intake-gateway.env`，由 root 设置文件权限 `0600`，systemd 会将配置提供给进程。使用[环境模板](../../infra/env/intake-gateway.env.example)和[systemd 服务](../../infra/systemd/mg-intake-gateway.service)，按现场调整工作目录和 Node 路径。服务账号需要读仓库和依赖，以及连接飞书、专用数据库及内网中台的网络权限。
 
 - 控制平面设置 `MG_FEISHU_APP_ID`、`MG_FEISHU_TENANT_KEY` 和 `MG_INTAKE_SERVICE_TOKEN_SHA256`。继续使用原控制平面连接执行数据库迁移。
 - 大厅设置同一应用、租户以及 `MG_FEISHU_APP_SECRET`。两端配置一对随机服务凭证与摘要，原文只放在大厅的 `MG_INTAKE_SERVICE_TOKEN`。远端中台地址使用受保护的 HTTPS。用户 token 只参与栖知登录。

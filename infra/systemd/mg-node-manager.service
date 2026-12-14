@@ -6,8 +6,8 @@ After=network.target docker.service
 Type=simple
 User=root
 Environment=MG_NODE_WORKER_USER=middleground
-WorkingDirectory=/home/middleground/.worktrees/control-plane-ragflow-v1
-EnvironmentFile=/home/middleground/.secrets/node-manager.env
+WorkingDirectory=/opt/qizhi-factory/current
+EnvironmentFile=/etc/qizhi-factory/node-manager.env
 ExecStart=/usr/local/bin/node node_modules/tsx/dist/cli.mjs apps/node-manager/src/main.ts
 Restart=on-failure
 RestartSec=3

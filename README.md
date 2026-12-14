@@ -1,145 +1,281 @@
-# 栖知智能体中台 · qizhi_mg
+# 栖知智能体中台 · Qizhi
 
-把一条自然语言需求作为一项独立任务执行。例如，用户提交“根据知识库中的项目资料制作介绍 PPT”，中台读取已审核的能力目录，请本机 Codex 规划检索、制作与质检节点，再把上游证据和文件交给下游。控制台展示各节点的耗时、进度、答复和可下载产物。
+[单机部署](#单机部署) · [跑通第一张工单](#跑通第一张工单) · [桌面端](https://github.com/frogchou/qizhi#readme) · [第三方 API](docs/api-gateway.md) · [装配助手](https://github.com/frogchou/qizhi_agentsmaker#readme) · [排查问题](#排查问题)
 
-在栖知桌面左侧打开「智能体装配」，可在同一页填写基本信息、选择 Skill、MCP 和知识库，再生成智能体、用实际文件测试并提交版本审核。智能工厂里的「智能体生产线」可查看正在运行的实例、已上线版本和待审核版本。[桌面装配指南](apps/control-plane/src/assembly/README.md)
+栖知把团队提出的需求变成可以跟踪、补充资料、验收和交付的工单。例如，把会议纪要和项目资料交给中台，要求“核对公司制度，整理行动项并制作汇报 PPT”。中台按发起人的权限选择已就绪的智能体，安排检索、分析、制作和质检，保留每一步的依据、版本、执行记录和交付文件。
 
-## 事务协作
+**一次性工作用独立工单，持续协作用事务。** 事务可以只对自己、指定成员或组织全员开放。成员可以复用原始附件、生成文件和已验收成果，负责人维护正式记忆。新成员加入后也能看到历史共享资料，请在扩大范围前复核。操作工单和验收仍由发起人负责。[事务和工单文件权限](docs/runbooks/transaction-collaboration.md)
 
-在控制台的「事务」页选择仅自己、指定成员或组织全员。工单归属实际发起人，事务负责人维护共享决策。详见[操作说明](apps/console/README.md#事务协作)和[权限、接口及升级说明](docs/runbooks/transaction-collaboration.md)。
+## 选择入口
 
-## 组成
+| 入口 | 用户怎么用 | 补充资料与验收 |
+| --- | --- | --- |
+| Web 控制台 | 用浏览器登录，创建工单、管理事务。管理员还可分配 Token、授权知识库、批准智能体 | 可选择人工验收，查看过程、要求修改和下载文件 |
+| [栖知桌面](https://github.com/frogchou/qizhi) | 在 Windows 或 macOS 收集本地和知识库资料，从智能工厂下单、查看编排与成果 | 在同一工单里补充资料、查看 Markdown 成果并验收 |
+| [飞书](docs/runbooks/feishu-intake.md) | 绑定身份后私聊或在群里 @ 机器人，群成员可以协助补资料 | 群内待验收正文和附件对全群可见。发起人验收后原卡更新，避免重复发送 |
+| [电子邮件](docs/runbooks/email-intake.md) | 从登记邮箱发送正文和附件，回复通知邮件继续办理 | 通过邮件补充与验收，接收排版后的正文和交付附件 |
+| [第三方系统](docs/api-gateway.md) | 用现有中台 Token 提交、查询、停止或下载结果，`GET /info` 免认证 | 仅此网关登记的工单按固定规则代答，进入待验收后自动接收。需要额外授权或无法代答时可能失败 |
 
-长文工单可以由专业撰稿者自行判断每章需要哪些资料。中台在工单的授权范围内调度它申请的能力，将证据交还原节点。撰稿和文档模拟发布分别作为独立版本随项目提供。可在控制台的「智能体组装」中配置自己的写作智能体，选择写作技能、MCP 工具和常用业务能力。[运行示例与调用协议](docs/runbooks/task-capability-calls.md) · [智能体组装](docs/runbooks/writing-agent-assembly.md)
-
-| 模块 | 职责 |
-| --- | --- |
-| [控制平面](apps/control-plane/README.md) | 接收需求、编译执行图、调度、审批、审计与恢复 |
-| [节点管理服务](apps/node-manager/README.md) | 从已审核版本目录解析启动命令，用独立 systemd 单元启动或停止实例 |
-| [控制台](apps/console/README.md) | 提交任务和附件，通过 SSE 查看实时执行过程，回答提问、处理验收、下载交付物 |
-| [API 需求接入大厅](docs/api-gateway.md) | 第三方系统持中台 Token 提交工单、查询进度、接收正文及文件。[部署与运行](docs/runbooks/api-gateway.md) |
-| [邮件需求接入大厅](docs/runbooks/email-intake.md) | 绑定个人邮箱，通过邮件和附件发起工单、补充资料、接收成果并验收 |
-| [飞书需求接入大厅](docs/runbooks/feishu-intake.md) | 私聊或群内 @ 开单，同事可在群里补资料，发起人查进度并验收 |
-| [智能体群](agents/) | 提供 [RAGFlow 检索](agents/ragflow-knowledge-v1.0.2/README.md)、[互联网研究](agents/web-research-v2/README.md)、[PPT 制作](agents/ppt-maker/README.md)和[质量验收](agents/quality-management/README.md) |
-| [智能体协议](packages/agent-protocol/README.md) | 统一能力声明、输入信封、事件、检查点和结果格式 |
-
-任务以 PostgreSQL 保存状态，在 `/home/middleground/data/workspaces/<task-id>/` 保存私有资料、会话和产物。明确的能力咨询可以直接从已就绪目录得到答复。需要用户补充信息的工作可以挂起，回答后从原节点继续。
-
-## 架构图
+各入口共用中台的调度器、节点管理器和审核后的能力目录。具体能调用什么，取决于账号授权、工单范围和就绪版本。**从控制面直接调用 `/v1/tasks` 不会启用第三方网关的自动应答。**
 
 ```mermaid
-flowchart TB
-  subgraph Entry[栖知与企业入口]
-    Desktop[栖知桌面客户端\n需求、资料筐、智能工厂]
-    Console[运维控制台 / API]
-    Channels[邮件、飞书、微信、企业系统等渠道]
-  end
-
-  subgraph Control[企业智能体中台 · 控制平面]
-    Intake[需求接收与任务工作区]
-    Registry[智能体注册、审核与版本目录]
-    Planner[Codex 意图分析与 DAG 编译]
-    Scheduler[任务调度、租约、恢复与验收]
-    Audit[审计、活动账本、SSE 与运行日志]
-    Intake --> Planner --> Scheduler
-    Registry --> Planner
-    Scheduler --> Audit
-  end
-
-  subgraph Execution[节点管理与智能体群]
-    NodeManager[节点管理器\n审核命令、systemd 生命周期]
-    AgentA[知识检索智能体]
-    AgentB[PPT / 文本制作智能体]
-    AgentC[互联网研究 / 质量管理智能体]
-    NodeManager --> AgentA
-    NodeManager --> AgentB
-    NodeManager --> AgentC
-  end
-
-  subgraph Runtime[运行时与企业资产]
-    Codex[本机 Codex CLI]
-    Native[Native / 本地工具]
-    RAG[RAGFlow 知识库]
-    Data[记忆、数据库、文件与第三方系统]
-  end
-
-  Desktop -->|HTTP + SSE| Intake
-  Console -->|HTTP + SSE| Intake
-  Channels --> Intake
-  Scheduler -->|仅启动已审核版本| NodeManager
-  AgentA <--> RAG
-  AgentA <--> Data
-  AgentB <--> Codex
-  AgentB <--> Native
-  AgentC <--> Codex
-  AgentC <--> Native
-  AgentA -->|事件、心跳、结果| Audit
-  AgentB -->|事件、心跳、结果| Audit
-  AgentC -->|事件、心跳、结果| Audit
+flowchart LR
+  Desktop[桌面端与 Web 控制台] --> Control[中台控制面]
+  Feishu[飞书网关] --> Control
+  Mail[邮件网关] --> Control
+  API[第三方 API 网关] --> Control
+  Studio[独立装配助手] -->|试跑与送审| Control
+  Control -->|规划与调度| Node[节点管理器]
+  Node -->|systemd| Agents[已就绪智能体]
+  Agents -->|心跳与交付| Control
+  Control --> DB[(PostgreSQL)]
+  Control --> Files[工单与事务文件]
+  Agents --> Tools[Codex / 授权知识库 / 业务工具]
 ```
 
-### 从需求到交付
+## 单机部署
 
-1. 栖知智能工厂、运维控制台或后续的企业渠道提交自然语言需求及已冻结资料；中台为其创建独立任务目录。
-2. 规划器只读取处于 `ready` 状态的审核能力目录，调用 Codex 生成任务 DAG；协议编译器再校验能力、输入、依赖与资料绑定。
-3. 调度器把每个可运行节点绑定到精确的智能体版本，节点管理器以独立 systemd 单元拉起实例。
-4. 智能体直接使用被授权的任务本地资料和所需运行时，持续回传进度、心跳、受限输出、检查点和最终结果。
-5. 中台复核租约、结果、相对工件路径与 SHA-256；合格结果进入下游节点、质量验收或成果归档，并经 SSE 回到栖知智能工厂。
+下面从一台**全新的 Linux 服务器**开始，先打通控制台和工单执行，再按需启用网关。基础部署只需要本仓库。已有实例请先读[升级与数据](#升级与数据)，保留原有账号、配置、数据和发布路径。
 
-## 栖知智能工厂
+| 组件 | 模板监听地址 | 用途 |
+| --- | --- | --- |
+| PostgreSQL 16 | `127.0.0.1:5433` | 保存账号、工单、版本、事务和审计记录 |
+| 节点管理器 | `127.0.0.1:3001` | 本机内部调用，按审核记录启动独立 systemd 单元 |
+| 控制面 | `127.0.0.1:3010` | 同源提供 `/console/`、`/v1` 和 SSE 实时更新 |
+| 可选 API 网关 | `127.0.0.1:3014` | 对接第三方系统，提供 `/info` 和 `/api/v1/orders` |
 
-栖知桌面客户端 [`qizhi`](https://github.com/frogchou/qizhi) 是中台的面向业务人员的操作界面。它以需求接待大厅、智能体中台、生产线、质检中心、企业资产仓、运行时支撑、运行监控和成果交付八个园区区域呈现真实工单与系统状态。
+### 1. 准备主机和服务账号
 
-- 默认全厂总览用于发现工作中、阻塞、待人工验收和已交付事项；
-- 点击建筑进入悬浮抽屉，不缩小园区画面，可查看该区域的实时数据与操作；
-- 工单详情展示已编译 DAG、节点依赖、具体智能体版本、心跳、实时输出、交付内容和可下载工件；
-- 桌面端提供离线演示模式；实时模式通过 HTTP 与 SSE 对接本服务。
+以启用 systemd 的 Ubuntu 主机、Bash 和有 sudo 权限的普通部署账号为例。准备 Git、curl、Python 3、Node.js 22 的最新补丁版或 Node.js 24、Corepack、[Docker Engine 和 Compose 插件](https://docs.docker.com/engine/install/ubuntu/)。请将 Node 和 [Codex CLI](https://developers.openai.com/codex/cli/) 安装到系统服务可访问的路径，如 `/usr/local/bin` 或 `/usr/bin`。如使用 npm 安装 Codex，可执行 `sudo npm install -g @openai/codex`。如果要在远程服务器使用设备码登录，请先阅读下方说明。
 
-桌面端截图、配置说明和资料筐流转说明见 [`qizhi` 的智能工厂介绍](https://github.com/frogchou/qizhi#智能工厂)。
-
-## 在 Linux 上运行
-
-当前实现面向单机 Linux 和 systemd，开发环境使用 Node.js 22、pnpm 10.26.1、Docker Compose 与 PostgreSQL 16。规划及使用 Codex 的智能体需要在服务账号下安装并登录 Codex CLI；知识检索连接已有的 RAGFlow 服务。
-
-1. 在仓库根目录安装依赖，构建前端并检查类型。
-
-   ```sh
-   corepack pnpm install --frozen-lockfile
-   corepack pnpm run console:build
-   corepack pnpm run typecheck
-   ```
-
-2. 在部署环境提供私有变量 `MG_POSTGRES_PASSWORD`，再执行 `docker compose -f infra/compose/postgres.compose.yaml up -d`。默认数据库为 `middleground`，容器端口映射到宿主机的 `127.0.0.1:5433`。首次启动中台时会执行数据库迁移。
-
-3. 参考 [中台环境模板](infra/env/control-plane.env.example) 和 [节点服务环境模板](infra/env/node-manager.env.example) 配置两个独立的服务环境文件，将真实值放在仓库外，权限设为 `0600`。中台配置数据库连接、管理员令牌的 SHA-256、节点服务地址及内部令牌、RAGFlow 地址和密钥；节点服务配置同一内部令牌的 SHA-256。管理员登录时输入原始令牌。按知识库范围配置 `RAGFLOW_DATASET_IDS`。
-
-4. 核对 [systemd 模板](infra/systemd/) 的 `WorkingDirectory`、Node 路径和 `EnvironmentFile`。模板使用 `middleground` 账号运行控制面、工单和版本自检；节点管理服务以 root 向 systemd 提交单元。按[节点管理器的部署说明](apps/node-manager/README.md)准备账号、数据目录与 Codex 登录后，先启动 `mg-node-manager`，再启动 `mg-control-plane`。
-
-5. 按模板端口打开 `http://<服务器>:3010/console/`。在控制台批准需要的智能体版本，首次自检通过后即可调度。用“你能帮我做什么？”检查已就绪能力，再提交具体需求。
-
-也可通过 API 提交任务。下例假设 `MG_ADMIN_TOKEN` 已由调用者在当前会话配置，响应包含可用于查看进度的 `taskId`。
-
-```sh
-curl --fail-with-body http://127.0.0.1:3010/v1/tasks \
-  -H "Authorization: Bearer ${MG_ADMIN_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{"goal":"你能帮我做什么？","acceptanceMode":"platform_auto"}'
+```bash
+systemctl --version
+node --version
+command -v node
+corepack --version
+sudo docker compose version
+sudo docker info >/dev/null
+sudo useradd --create-home --user-group --shell /bin/bash middleground
+sudo install -d -m 0700 -o middleground -g middleground \
+  /home/middleground/data /home/middleground/data/workspaces \
+  /home/middleground/data/runtime /home/middleground/data/runtime/instances
+sudo -iu middleground bash -lc 'command -v node && codex --version'
+sudo -iu middleground codex login
+sudo -iu middleground codex login status
 ```
 
-## 测试与验收
+没有图形界面的服务器可将上面的登录命令换成 `sudo -iu middleground codex login --device-auth`，按终端提示在自己的浏览器中完成授权，再执行 `login status`。如果账号不支持设备码，请按[认证指南](https://developers.openai.com/codex/auth/)选择其他登录方式。
 
-装配助手可使用节点原生 Codex 生成并交付图片。部署依赖、版本声明、目录探测、PNG 预览下载和验收回执见[原生图像工单说明](docs/runbooks/assembled-native-image.md)。
+控制面和工单以 `middleground` 身份运行。请确认该账号能访问模型服务。若工具仅安装在部署者私有目录中，服务可能启动失败。节点管理器以 root 调用 systemd，业务程序由 `MG_NODE_WORKER_USER` 指定的普通账号执行。
 
-新建装配版本默认勾选「使用运行时原生能力」。同一版本可按本次需求直接答复、使用授权附件或交付文件。实际使用的工具由节点上的 Codex 决定，中台保留会话回执和归档证据。[原生会话、资源权限与验收](docs/runbooks/assembled-native-runtime.md)
+### 2. 构建并安装程序
 
-`corepack pnpm test` 需要将 `TEST_DATABASE_URL` 指向**专用、可清空的测试数据库**。部分集成测试会清空并重新创建表。真实 Codex、互联网和知识库的运行验证见 [smoke 测试说明](scripts/smoke/README.md)。
+在部署账号有写权限的空目录中执行。后续命令均在克隆的 `qizhi_mg` 根目录运行。Corepack 会读取仓库锁定的 pnpm 10.26.1。运行时依赖 `tsx`，请保留开发依赖。
 
-研究任务保留来源与引用。中台对照用户原话区分必需项和补充项，记录每轮核验结果；有缺项时，管理员可以接受当前答复，或携已有证据继续补查，原结果和归档文件保留。
+```bash
+umask 022
+git clone https://github.com/frogchou/qizhi_mg.git
+cd qizhi_mg
+corepack pnpm install --frozen-lockfile
+corepack pnpm run typecheck
+corepack pnpm run console:build
+test -s apps/console/dist/index.html
+test -f node_modules/tsx/dist/cli.mjs
+```
 
-## 开发与运维文档
+确认以上命令成功后，将这份干净的构建复制到 [systemd 模板](infra/systemd/)使用的路径。首次安装使用 `mkdir` 拒绝覆盖已有目录。服务代码由 root 管理，给控制面写入新智能体包的目录权限。
 
-- [智能体管理与开发总览](docs/AGENT_MANAGEMENT_AND_DEVELOPMENT_GUIDE.md) · 包生命周期、审批、调度、协议与开发原则
-- [编写、登记与编排智能体](docs/runbooks/agent-orchestration.md) · [运行时](packages/agent-runtime/README.md)
-- [任务私有附件](docs/runbooks/task-private-inputs.md) · [人工交互与恢复](docs/runbooks/task-human-interaction.md)
-- [监控与排障](docs/runbooks/task-observability.md) · [停止任务](docs/runbooks/task-intent-and-stop.md)
-- [交付验收与补查](docs/runbooks/task-delivery-acceptance.md) · [数据库设计与字段说明](apps/control-plane/src/database/README.md)
+```bash
+(
+  set -eu
+  app=/opt/qizhi-factory/current
+  sudo install -d -m 0755 /opt/qizhi-factory
+  sudo mkdir -m 0755 "$app"
+  sudo cp -R agents apps docs infra packages scripts node_modules \
+    package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig*.json "$app/"
+  sudo chown middleground:middleground "$app/agents"
+  sudo -u middleground test -r "$app/apps/console/dist/index.html"
+  sudo -u middleground test -x "$app/node_modules/.bin/tsx"
+)
+```
+
+### 3. 初始化私有配置
+
+用密码管理器生成并保存一个 **32 到 128 位**的随机管理员 Token，只用英文字母、数字、下划线和短横线。下面的命令会请你输入两次。控制面仅保存管理员 Token 的 SHA-256 摘要，登录时需要原文。
+
+配置从[控制面模板](infra/env/control-plane.env.example)和[节点模板](infra/env/node-manager.env.example)生成。数据库密码和内部通信令牌分别随机生成，配置文件仅 root 可读，已有文件会阻止初始化。请在交互式终端中执行。
+
+```bash
+sudo install -d -m 0700 /etc/qizhi-factory
+sudo python3 -I - <<'PY'
+from getpass import getpass
+from hashlib import sha256
+from pathlib import Path
+from secrets import token_hex
+import os, re
+
+os.umask(0o077)
+dest = Path("/etc/qizhi-factory")
+files = ["control-plane.env", "node-manager.env", "postgres.env"]
+if any((dest / name).exists() for name in files):
+    raise SystemExit("配置已存在。请保留原值并按升级说明处理。")
+
+admin = getpass("输入新管理员 Token（不回显） ")
+if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", admin) or admin != getpass("再输入一次 "):
+    raise SystemExit("Token 格式有误或两次输入不同。")
+db, internal = token_hex(32), token_hex(32)
+
+def digest(value):
+    return sha256(value.encode()).hexdigest()
+
+def render(name, values):
+    text = Path("infra/env", name + ".example").read_text(encoding="utf-8")
+    for key, value in values.items():
+        text, count = re.subn("^" + key + "=.*$", key + "=" + value, text, flags=re.M)
+        if count != 1:
+            raise SystemExit("请核对模板字段 " + key)
+    return text
+
+control = render(files[0], {
+    "DATABASE_URL": f"postgresql://middleground:{db}@127.0.0.1:5433/middleground",
+    "MG_ADMIN_TOKEN_HASH": digest(admin),
+    "MG_NODE_INTERNAL_TOKEN": internal,
+})
+node = render(files[1], {"MG_NODE_INTERNAL_TOKEN_HASH": digest(internal)})
+for name, content in zip(files, [control, node, f"MG_POSTGRES_PASSWORD={db}\n"]):
+    with (dest / name).open("x", encoding="utf-8") as f:
+        f.write(content)
+print("配置已创建")
+PY
+```
+
+- `postgres.env` 给 Compose 提供初始密码，`control-plane.env` 的 `DATABASE_URL` 使用同一密码。已有数据库改密码需要同步修改数据库角色。
+- `MG_NODE_INTERNAL_TOKEN` 原文只放在控制面，节点读取 `MG_NODE_INTERNAL_TOKEN_HASH`。两端的 `MG_WORKSPACE_ROOT`、`MG_INSTANCE_RUNTIME_ROOT` 必须指向同一实际路径。
+- 首次部署可以让 `RAGFLOW_BASE_URL`、`RAGFLOW_API_KEY`、`RAGFLOW_DATASET_IDS` 全部留空。配置其中一项后，地址和密钥都要填写。
+
+### 4. 启动数据库和服务
+
+先用 [Compose 文件](infra/compose/postgres.compose.yaml)启动 PostgreSQL。请使用支持 `--wait` 的 Compose 插件。等待 `ps` 显示 `healthy` 再启动控制面，首次启动会自动执行数据库迁移并发现 `agents/` 下的包。
+
+```bash
+sudo docker compose --env-file /etc/qizhi-factory/postgres.env \
+  -f infra/compose/postgres.compose.yaml up -d --wait
+sudo docker compose --env-file /etc/qizhi-factory/postgres.env \
+  -f infra/compose/postgres.compose.yaml ps
+```
+
+下面将五份服务定义安装到系统目录，并替换 Node 路径。默认只启动节点管理器和控制面，三个网关可独立启用。要求 `command -v node` 指向系统级安装，避免服务引用个人目录。
+
+```bash
+(
+  set -euo pipefail
+  node_bin=$(command -v node)
+  case "$node_bin" in
+    /usr/local/bin/node|/usr/bin/node) ;;
+    *) echo "请先将 Node 安装到 /usr/local/bin 或 /usr/bin"; exit 1 ;;
+  esac
+  for unit in infra/systemd/mg-*.service
+  do
+    sed "s|^ExecStart=/usr/local/bin/node |ExecStart=$node_bin |" "$unit" \
+      | sudo tee "/etc/systemd/system/$(basename "$unit")" >/dev/null
+  done
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now mg-node-manager
+  sudo systemctl enable --now mg-control-plane
+)
+```
+
+### 5. 检查服务并打开控制台
+
+```bash
+sudo systemctl is-active mg-node-manager mg-control-plane
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 \
+  -o /dev/null -w 'console %{http_code}\n' http://127.0.0.1:3010/console/
+curl -sS -o /dev/null -w 'session %{http_code}\n' http://127.0.0.1:3010/v1/session
+```
+
+正常时依次看到两个 `active`、`console 200`、`session 401`。最后一次请求故意不带 Token，用于验证身份检查。若连接失败，请先看[排查问题](#排查问题)。
+
+从自己的电脑访问远端服务器时，在**本机**运行下列命令，把 `deploy@server.example.com` 改成实际 SSH 用户和主机。保持这个终端打开。
+
+```bash
+ssh -N -L 127.0.0.1:3010:127.0.0.1:3010 deploy@server.example.com
+```
+
+打开 [http://127.0.0.1:3010/console/](http://127.0.0.1:3010/console/)，输入第 3 步保存的管理员 Token 原文。团队长期使用时，可用 HTTPS 反向代理向受信任的用户提供 `/console/` 和所需 `/v1/` 路由，保留认证请求头、上传大小和 SSE 长连接，关闭事件流缓冲。请保持数据库、节点服务和内部回调仅供服务端访问。
+
+## 跑通第一张工单
+
+建议分两步验证。查询能力只验证登录、目录和工单流程，实际执行还需要可用的模型和智能体。
+
+1. **准备能力。** 管理员在控制台左侧「待审批智能体」核对包名和版本。可先选择[文件内容分析](agents/document-analysis/README.md)和[质量管理与验收](agents/quality-management/README.md)，点击「批准」。节点完成自检且版本进入 `ready` 后才可调度。工作区需要其他能力时再逐项审核。
+2. **分配个人身份。** 在「Token 管理」新建一个普通用户，填写用途、有效期和可访问的知识库。新令牌原文只在创建时展示一次。将它交给对应用户，不要共享管理员令牌。
+3. **检查目录。** 用普通用户登录，点「新建任务」，输入“你能帮我做什么？”。核对返回的能力是否包含刚批准的版本。知识库页只列出此 Token 可访问的库。
+4. **验证真实交付。** 创建一份无敏感信息的 `周报.md`，写入几条进展。新建任务，附上文件，勾选「完成后由人工确认验收」，提交“请根据附件整理三条进展和一个待确认事项，交付 Markdown 报告”。在执行记录确认实际智能体、心跳与结果。如果出现待补充问题，回答后继续。检查待验收正文和附件，确认后下载交付物。
+5. **接入桌面。** [安装栖知桌面](https://github.com/frogchou/qizhi#readme)，打开「设置 → 智能工厂 → 实时工厂」。使用隧道时输入 `http://127.0.0.1:3010`，使用代理时输入 HTTPS 根地址。填同一普通用户 Token，依次「测试工厂连接」「保存工厂设置」，在「我的工单」核对刚才的工单。地址不要包含 `/console/`。
+
+## 按需接入
+
+### 第三方 API
+
+在第 4 步安装过服务定义的主机上运行。下面的配置沿用 `3010` 控制面和 `3014` 网关端口。
+
+```bash
+sudo install -m 0600 infra/env/api-gateway.env.example /etc/qizhi-factory/api-gateway.env
+sudo systemctl enable --now mg-api-gateway
+curl -fsS --retry 15 --retry-connrefused --retry-delay 1 \
+  -H 'Accept: text/markdown' http://127.0.0.1:3014/info
+```
+
+`GET /info` 和 `GET /api/v1/info` 均可匿名读取。业务接口复用中台 Token，无需单独的 API Key。`POST /api/v1/orders` 返回 `202` 和 `orderId`，客户端按工单号查状态，成功后取正文与文件。建议为同一请求复用 `Idempotency-Key`。对外只转发网关所需路径并使用 HTTPS。
+
+自动应答由控制面后台处理，调用方可以断开连接。网关工单最多自动回答 5 次，无法确定必填内容或需要额外授权时会停止并给出失败原因。进入待验收的版本会被自动接收，质检记录仍保留。**自动接收不代表成果已经通过人工核实。**
+
+[接口说明、示例和错误码](docs/api-gateway.md) · [运行与恢复](docs/runbooks/api-gateway.md)
+
+### 飞书和邮件
+
+两个网关都需要在控制面配置对应服务凭据的 SHA-256 摘要，网关保存原文。服务凭据与个人 Token 分开保管。配置文件放在 `/etc/qizhi-factory/`，由 root 管理，权限 `0600`。修改控制面配置后，在合适的维护时间重启 `mg-control-plane`。
+
+| 入口 | 首次准备 | 启用与验证 |
+| --- | --- | --- |
+| [飞书部署](docs/runbooks/feishu-intake.md) | 创建专用系统账号 `middleground-intake`，给网关分配独立 PostgreSQL 库、角色和 `intake_gateway` schema。配置应用、租户、事件和卡片回调，将[模板](infra/env/intake-gateway.env.example)填入 `intake-gateway.env` | `sudo systemctl enable --now mg-intake-gateway`。用户在控制台生成配对码，私聊机器人发送，再回控制台核对确认。先试私聊，再试群聊 |
+| [邮件部署](docs/runbooks/email-intake.md) | 用专用邮箱开通 IMAP 和 SMTP。控制面 `MG_EMAIL_ACCOUNT` 与网关 `EMAIL_ACCOUNT` 一致。按[模板](infra/env/email-gateway.env.example)填写 `email-gateway.env` | `sudo systemctl enable --now mg-email-gateway`。由管理员登记工单邮箱，或用户在「绑定邮箱」完成验证。用已登记邮箱发送一封带附件的需求 |
+
+### 知识库与智能体装配
+
+- **企业知识库**　可在 `control-plane.env` 设置 RAGFlow 服务根地址、API 密钥和逗号分隔的数据集 ID。重启控制面后核对可用目录，再向普通用户分配具体知识库。工单还可进一步限制本次范围。自定义 `MG_KNOWLEDGE_FILE` 时，两端配置同一路径。[知识库接口](docs/runbooks/knowledge-query-api.md)
+- **制作新智能体**　独立部署 [qizhi_agentsmaker](https://github.com/frogchou/qizhi_agentsmaker#readme)。单套中台启用 `MG_ASSEMBLY_PLATFORM_ROLE=unified`，`MG_ASSEMBLY_PLATFORM_TOKEN_SHA256` 保存装配服务所持 `STUDIO_MIDDLE_KEY` 的 SHA-256 摘要。另设至少 32 字节的私有 `MG_ASSEMBLY_PLATFORM_PROMOTION_KEY` 用于签发回执。桌面连接装配服务使用 `STUDIO_API_KEY`。试跑和封存包还需核对 Docker 镜像及运行权限。[装配协议](docs/runbooks/assembly-platform-http-v1.md) · [运行时说明](docs/runbooks/assembled-native-runtime.md)
+
+## 排查问题
+
+```bash
+sudo journalctl -u mg-node-manager -u mg-control-plane -n 100 --no-pager
+sudo systemctl show mg-control-plane mg-node-manager -p WorkingDirectory -p User
+sudo -iu middleground codex login status
+```
+
+| 现象 | 检查顺序 |
+| --- | --- |
+| 控制面反复启动 | 先看数据库健康和连接串，再核对两端内部令牌、端口、环境文件路径以及知识库配置。模板使用 3010，未设置 `MG_PORT` 时程序回退到 3000 |
+| `/console/` 返回 404 | 检查结尾斜杠和实际工作目录中的 `apps/console/dist/index.html`，完成构建和部署后重启控制面 |
+| 桌面登录失败 | 检查 SSH 隧道、HTTPS 证书和中台根地址，再核对 Token 原文、启用状态、有效期和权限 |
+| 能登录但没有就绪能力 | 核对 `MG_AGENT_PACKAGE_ROOT`、包声明和待审批版本。检查 `middleground` 的 Node、Codex、登录状态和所需业务依赖 |
+| 工单停在执行中或读不到附件 | 查看工单执行时间线、节点日志、两个服务的工作区和实例目录、执行账号读写权限。升级时先更新节点管理器 |
+| 网关说明能打开但下单失败 | `/info` 可在控制面离线时返回。再检查 `MG_API_CONTROL_PLANE_URL`、普通用户 Token 和控制面服务 |
+
+## 升级与数据
+
+- 本指南的 `/opt/qizhi-factory/current` 和 `/etc/qizhi-factory/` 用于新部署。旧模板可能使用 `/home/middleground/.worktrees/`、`.secrets/` 或 `/etc/qizhi/`。升级时先检查现有单元和覆盖配置，保留实际路径、Token、知识库及网关凭据，按差异补字段。
+- PostgreSQL 数据默认在 `/home/middleground/data/postgres`。还要保留 `/home/middleground/data/` 下的事务、工单工作区、知识库连接和装配状态、已登记的智能体包及其原路径。使用邮件时保留 `/var/lib/qizhi-email-gateway/`，使用飞书时保留独立网关数据库。
+- 更新前确认有可恢复的数据副本，停止接收新任务，处理在途工单。在新目录构建并验证同一提交的组件，先更新节点管理器，再更新控制面和网关。控制面会自动迁移数据库，回退代码前需核对数据兼容性。不要用新包覆盖已审核的同版本目录。
+
+## 开发与运维
+
+`corepack pnpm run test:config` 可检查环境变量解析。完整的 `corepack pnpm test` 需要把 `TEST_DATABASE_URL` 指向**独立且允许清空的测试库**。部分用例会删除并重建数据库对象，禁止使用业务库。
+
+- [控制面](apps/control-plane/README.md) · [节点管理器](apps/node-manager/README.md) · [控制台](apps/console/README.md) · [数据库](apps/control-plane/src/database/README.md)
+- [智能体管理与开发](docs/AGENT_MANAGEMENT_AND_DEVELOPMENT_GUIDE.md) · [注册与编排](docs/runbooks/agent-orchestration.md) · [协议](packages/agent-protocol/README.md) · [运行时](packages/agent-runtime/README.md)
+- [知识检索](agents/ragflow-knowledge-v1.1.0/README.md) · [互联网研究](agents/web-research-v2/README.md) · [PPT 制作](agents/ppt-maker/README.md) · [能力调用](docs/runbooks/task-capability-calls.md)
+- [资料授权](docs/runbooks/task-private-inputs.md) · [人工交互](docs/runbooks/task-human-interaction.md) · [停止工单](docs/runbooks/task-intent-and-stop.md) · [验收与补查](docs/runbooks/task-delivery-acceptance.md) · [运行监控](docs/runbooks/task-observability.md)
+- [原生图像工单](docs/runbooks/assembled-native-image.md) · [真实运行验证](scripts/smoke/README.md)
