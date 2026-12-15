@@ -25,7 +25,7 @@ export type FailedNodeRetryReceipt = {
 type Decision = Omit<FailedNodeRetryReceipt,'replayed'> & {
   planId:string; planVersion:number; revisionNumber:number; nodeKey:string; frozenVersion:string; pinnedVersion:string|null; assemblyTrial?:TrialSeal;
 };
-type Task = { id:string; state:string; revision_number:number; current_plan_version:number|null;
+type Task = { id:string; execution_mode:string; state:string; revision_number:number; current_plan_version:number|null;
   workspace_path:string; authorized_capabilities:string[]|null; capability_versions:Record<string,string> };
 type Definition = Record<string,unknown> & { id:string; type:string; agentId?:string; agentVersion?:string; capability?:string };
 type Plan = { id:string; version:number; definitions:Definition[]; revision:number };
@@ -53,7 +53,7 @@ function parseRequest(data:unknown): RetryRequest {
 }
 
 async function lockTask(manager:EntityManager,taskId:string):Promise<Task> {
-  const [task] = await manager.query<Task[]>(`SELECT id,state,workspace_path,revision_number,current_plan_version,authorized_capabilities,capability_versions
+  const [task] = await manager.query<Task[]>(`SELECT id,state,execution_mode,workspace_path,revision_number,current_plan_version,authorized_capabilities,capability_versions
     FROM tasks WHERE id=$1 FOR UPDATE`,[taskId]);
   if (!task) throw new NotFoundException('未找到工单。');
   return task;
@@ -145,7 +145,7 @@ async function existingWorkspace(task:Task,node:Node):Promise<boolean> {
 }
 
 async function retryContext(manager:EntityManager,task:Task,plan:Plan):Promise<RetryContext|null> {
-  if (task.state!=='failed') return null;
+  if (task.state!=='failed'||task.execution_mode==='fully_autonomous') return null;
   const nodes = await manager.query<Node[]>(`SELECT n.id,n.node_key,n.state,n.node_type,n.agent_id,n.agent_version,n.capability,
     n.workspace_path,n.input,n.definition,n.depends_on,EXISTS(SELECT 1 FROM task_capability_calls c WHERE c.child_node_id=n.id) AS child,
     EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_node_id=n.id) AS attempted

@@ -41,9 +41,11 @@ export class PlanningService {
     const pinned=task.capabilityVersions??{};
     const available=async()=>{
       const versionIds=Object.values(pinned);
+      const autonomousRevision=task.executionMode==='fully_autonomous' && task.revisionNumber>0;
+      if (autonomousRevision && !versionIds.length) throw new Error('原版工单没有可复用的能力。');
       if (!versionIds.length) return planningCatalog(await this.catalog.listReady(), task.authorizedCapabilities);
       const frozen=(await this.catalog.listReady(versionIds)).filter(c=>pinned[c.capability]===c.agentId+'@'+c.version);
-      if (task.authorizedCapabilities) return planningCatalog(frozen,task.authorizedCapabilities);
+      if (autonomousRevision || task.authorizedCapabilities) return planningCatalog(frozen,task.authorizedCapabilities);
       const others=(await this.catalog.listReady()).filter(c=>!Object.hasOwn(pinned,c.capability));
       return planningCatalog([...frozen,...others]);
     };
@@ -73,6 +75,7 @@ export class PlanningService {
         const compiled = validateTaskPlan(planned.plan, capabilities);
         if(task.reviewContext && materials.some(i=>i.previousArtifact)) ensureRevisionSources(compiled,materials,capabilities);
         if (compiled.nodes.every((node) => node.type === 'end')) {
+          if (task.executionMode==='fully_autonomous' && task.revisionNumber>0) throw new Error('自主返工需要重新执行原制作能力。');
           if (task.inputs?.length || planned.deliverables.some((item) => /\.(pptx?|pdf|docx?|xlsx?|zip|html?|css|[cm]?jsx?|tsx?|py|png|jpe?g|svg)\b/i.test(item))) throw new Error('文件交付或附件处理需要实际执行节点。');
           // A model-authored answer is a delivery and must pass the same review gate.
           await this.persistCompiledPlan(task, planned, compiled);
@@ -127,7 +130,7 @@ export class PlanningService {
 
   private async loadTask(taskId: string): Promise<StoredTask> {
     const rows = await this.dataSource.query<StoredTask[]>(`
-      SELECT id, source_system AS "sourceSystem", owner_token_id AS "ownerTokenId", transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
+      SELECT id, execution_mode AS "executionMode", source_system AS "sourceSystem", owner_token_id AS "ownerTokenId", transaction_id AS "transactionId", coalesce(effective_goal,goal) AS goal, acceptance_mode AS "acceptanceMode", workspace_path AS "workspacePath",
         authorized_capabilities AS "authorizedCapabilities",delegated_capabilities AS "delegatedCapabilities",capability_versions AS "capabilityVersions",
         coalesce(current_plan_version,(SELECT max(version) FROM task_plans p WHERE p.task_id=tasks.id)) AS "currentPlanVersion",revision_number AS "revisionNumber",
         EXISTS(SELECT 1 FROM assembly_runs r WHERE r.task_id=tasks.id) AS "assemblyTrial"

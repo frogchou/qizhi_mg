@@ -1,7 +1,7 @@
 import { ForbiddenException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 
-type WorkLease={taskId:string;nodeId:string;nodeKey:string;transactionId:string|null;revisionNumber:number;workFiles:boolean;personalArchive:boolean};
+type WorkLease={taskId:string;attemptId:string;autonomous:boolean;nodeId:string;nodeKey:string;transactionId:string|null;revisionNumber:number;workFiles:boolean;personalArchive:boolean};
 const active=`FROM tasks t JOIN task_plans p ON p.task_id=t.id JOIN task_nodes n ON n.plan_id=p.id JOIN task_attempts a ON a.task_node_id=n.id
   LEFT JOIN factory_transactions project ON project.id=t.transaction_id
   WHERE a.instance_id=$1 AND a.lease_token=$2 AND a.state='leased' AND a.lease_expires_at>clock_timestamp()
@@ -23,7 +23,7 @@ export async function activeTaskLease(db:EntityManager,instanceId:string,leaseTo
     const locked=await db.query('SELECT t.id '+active+' FOR UPDATE OF t',args);
     if(!locked.length)throw denied();
   }
-  const [row]=await db.query<WorkLease[]>(`SELECT t.id AS "taskId",CASE WHEN t.source_system='feishu' THEN NULL ELSE t.transaction_id END AS "transactionId",
+  const [row]=await db.query<WorkLease[]>(`SELECT t.id AS "taskId",a.id AS "attemptId",t.execution_mode='fully_autonomous' AS autonomous,CASE WHEN t.source_system='feishu' THEN NULL ELSE t.transaction_id END AS "transactionId",
     (project.owner_kind='personal' AND NOT project.ever_shared) IS TRUE AS "personalArchive",
     t.revision_number AS "revisionNumber",n.id AS "nodeId",n.node_key AS "nodeKey",a.transaction_work_files AS "workFiles" `+active+(mode==='write'?' FOR SHARE OF a,n':''),args);
   if(!row)throw denied();

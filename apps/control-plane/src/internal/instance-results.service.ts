@@ -17,7 +17,7 @@ import { TaskInteractionService } from '../tasks/task-interaction.service.js';
 import { TaskWorkspaceService } from '../tasks/task-workspace.service.js';
 import { recordCapabilityCall } from '../tasks/task-capability-calls.js';
 
-type AttemptRow = { revisionNumber:number; attemptId: string; attemptState: string; previousResult?:AgentResult; leaseToken: string; taskId: string; planId: string; nodeId: string; nodeKey: string; nodeWorkspace: string; attemptNumber: number; leaseExpiresAt: Date | string };
+type AttemptRow = { autonomous?:boolean; revisionNumber:number; attemptId: string; attemptState: string; previousResult?:AgentResult; leaseToken: string; taskId: string; planId: string; nodeId: string; nodeKey: string; nodeWorkspace: string; attemptNumber: number; leaseExpiresAt: Date | string };
 type YieldedAgentResult = Extract<AgentResult, { status: 'needs_user_input' }>;
 
 @Injectable()
@@ -77,7 +77,8 @@ export class InstanceResultsService {
 
   private async attempt(instanceId: string): Promise<AttemptRow | undefined> {
     const rows = await this.dataSource.query<AttemptRow[]>(`
-      SELECT coalesce((p.plan->>'revisionNumber')::integer,0) AS "revisionNumber",a.id AS "attemptId", a.state AS "attemptState", a.result AS "previousResult", a.lease_token AS "leaseToken", a.lease_expires_at AS "leaseExpiresAt", a.attempt_number AS "attemptNumber", p.id AS "planId", p.task_id AS "taskId", n.id AS "nodeId", n.node_key AS "nodeKey", n.workspace_path AS "nodeWorkspace"
+      SELECT (SELECT execution_mode='fully_autonomous' FROM tasks WHERE id=p.task_id) AS autonomous,
+        coalesce((p.plan->>'revisionNumber')::integer,0) AS "revisionNumber",a.id AS "attemptId", a.state AS "attemptState", a.result AS "previousResult", a.lease_token AS "leaseToken", a.lease_expires_at AS "leaseExpiresAt", a.attempt_number AS "attemptNumber", p.id AS "planId", p.task_id AS "taskId", n.id AS "nodeId", n.node_key AS "nodeKey", n.workspace_path AS "nodeWorkspace"
       FROM task_attempts a JOIN task_nodes n ON n.id=a.task_node_id JOIN task_plans p ON p.id=n.plan_id WHERE a.instance_id=$1
     `, [instanceId]);
     return rows[0];
@@ -113,7 +114,7 @@ export class InstanceResultsService {
     await writeFile(join(row.nodeWorkspace, 'result.json'), `${JSON.stringify(persistedResult, null, 2)}\n`, 'utf8');
     const interaction = await this.interactions.requestAgentInteraction({
       taskId: row.taskId, taskPlanId: row.planId, taskNodeId: row.nodeId, planNodeKey: row.nodeKey,
-      request: result.interaction, checkpoint, requestedByAttemptId: row.attemptId, resumeRound: row.attemptNumber,
+      autonomous:row.autonomous, request: result.interaction, checkpoint, requestedByAttemptId: row.attemptId, resumeRound: row.attemptNumber,
       beforePublish: async manager => {
         if(!result.artifacts?.length)return;
         const leased=await manager.query("SELECT id FROM task_attempts WHERE id=$1 AND state='leased' FOR UPDATE",[row.attemptId]);
@@ -131,8 +132,9 @@ export class InstanceResultsService {
       return true;
     });
     if (!updated) throw new ConflictException('Result was already accepted or the attempt is no longer active.');
-    await this.sessions.append(row.taskId, { kind: 'agent_requested_user_input', message: `智能体正在等待用户输入：${interaction.title}。`, detail: { nodeId: row.nodeId, nodeKey: row.nodeKey, interactionId: interaction.id } });
-    await this.activities.append({ taskId: row.taskId, kind: 'agent_requested_user_input', state: 'awaiting_user_input', message: `智能体正在等待用户输入：${interaction.title}。`, detail: { nodeId: row.nodeId, nodeKey: row.nodeKey, interactionId: interaction.id }, source: 'agent' });
+    const message=row.autonomous?`智能体已暂停，等待中台自主处理：${interaction.title}。`:`智能体正在等待用户输入：${interaction.title}。`;
+    await this.sessions.append(row.taskId, { kind: 'agent_requested_user_input', message, detail: { nodeId: row.nodeId, nodeKey: row.nodeKey, interactionId: interaction.id } });
+    await this.activities.append({ taskId: row.taskId, kind: 'agent_requested_user_input', state: 'awaiting_user_input', message, detail: { nodeId: row.nodeId, nodeKey: row.nodeKey, interactionId: interaction.id }, source: 'agent' });
     this.logger.info('instance_result', 'yielded_for_user_input', { taskId: row.taskId, nodeId: row.nodeId, instanceId: result.instanceId, detail: { interactionId: interaction.id } });
     return { accepted: true, taskId: row.taskId };
   }

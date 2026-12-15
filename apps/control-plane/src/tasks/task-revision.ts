@@ -34,7 +34,7 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
   if (body.decision==='amend' && !message && !uploadIds.length) throw invalid('补充需求至少需要文字说明或一份附件。');
 
   const { receipt, enqueue } = await inputs.withFrozenUploads(taskId,ids,fence?.uploadSubject??TASK_INPUT_OWNER,async(manager,freeze)=>{
-    const [task] = await manager.query(`SELECT id,state,goal,source_system,owner_token_id,revision_number,effective_goal,planner_summary,current_plan_version
+    const [task] = await manager.query(`SELECT id,state,goal,source_system,execution_mode,owner_token_id,revision_number,effective_goal,planner_summary,current_plan_version
       FROM tasks WHERE id=$1 FOR UPDATE`,[taskId]);
     if (!task) throw new NotFoundException('未找到工单。');
     const claim = await claimChannelReview(manager,task,body.decision,reviewId,fence);
@@ -79,19 +79,32 @@ export async function requestRevision(taskId: string, body: RevisionRequest, key
     const previousDelivery = {planVersion:task.current_plan_version,planner:task.planner_summary,answers:previousAnswer,artifacts,
       assessment:current?.assessment??null,criteria:current?.criteria??[]};
     const requested = message || (body.decision==='revise'?'重新制作本次交付，修正上一轮核验所指出的问题。':'结合本次新提交的附件完善交付。');
-    const effectiveGoal = [task.effective_goal??task.goal,`第 ${revisionNumber} 次人工${title}：${requested}`,
+    const autonomous=fence?.source==='autonomy';
+    if (autonomous) {
+      // A retry may only reuse previously executed capabilities at their original versions.
+      // Tighten delegated calls as well, so a private workflow cannot acquire a web route.
+      const versions=await manager.query<Array<{capability:string;pin:string|null}>>(`SELECT DISTINCT n.capability,
+        n.agent_id||'@'||n.agent_version AS pin FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
+        WHERE p.task_id=$1 AND p.version=$2 AND n.capability IS NOT NULL`,[taskId,task.current_plan_version]);
+      const pins=Object.fromEntries(versions.map(v=>[v.capability,v.pin]));
+      if (!versions.length || versions.some(v=>!v.pin) || Object.keys(pins).length!==versions.length)
+        throw new ConflictException('缺少可复用的原版执行能力。');
+      await manager.query(`UPDATE tasks SET capability_versions=$2::jsonb,delegated_capabilities=ARRAY(
+        SELECT name FROM unnest(delegated_capabilities) name WHERE $2::jsonb ? name) WHERE id=$1`,[taskId,JSON.stringify(pins)]);
+    }
+    const effectiveGoal = autonomous?task.goal:[task.effective_goal??task.goal,`第 ${revisionNumber} 次人工${title}：${requested}`,
       ...frozen.map(f=>`本轮新增资料：${f.displayName}`)].join('\n');
     const inputIds = frozen.map(f=>f.id);
     await manager.query(`INSERT INTO task_revisions(id,task_id,revision_number,review_id,decision,message,upload_ids,input_ids,idempotency_key,effective_goal,previous_delivery)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,[revisionId,taskId,revisionNumber,reviewId,body.decision,message,uploadIds,inputIds,key,effectiveGoal,JSON.stringify(previousDelivery)]);
     if (current) await manager.query('UPDATE task_acceptance_rounds SET decision=$2,decided_at=now() WHERE id=$1',[reviewId,body.decision]);
     await manager.query("UPDATE tasks SET state='planning',revision_number=$2,effective_goal=$3,updated_at=now() WHERE id=$1",[taskId,revisionNumber,effectiveGoal]);
-    const kind = body.decision==='revise'?'human_revision_requested':'human_amendment_requested';
+    const kind = autonomous?'autonomy_revision_requested':body.decision==='revise'?'human_revision_requested':'human_amendment_requested';
     const detail = {revisionId,revisionNumber,reviewId,attachmentCount:frozen.length,inputIds};
     await manager.query(`INSERT INTO task_activity_events(task_id,kind,state,message,detail,source)
-      VALUES($1,$2,'planning',$3,$4::jsonb,'control_plane')`,[taskId,kind,`已收到第 ${revisionNumber} 次${title}，正在重新编排。`,JSON.stringify(detail)]);
+      VALUES($1,$2,'planning',$3,$4::jsonb,'control_plane')`,[taskId,kind,autonomous?'中台根据核验缺项自动返工，正在重新编排。':`已收到第 ${revisionNumber} 次${title}，正在重新编排。`,JSON.stringify(detail)]);
     await manager.query('INSERT INTO audit_events(actor,action,payload) VALUES($1,$2,$3::jsonb)',
-      [task.source_system==='feishu' || task.source_system==='email'?task.owner_token_id:'administrator','task.'+kind,JSON.stringify({taskId,...detail})]);
+      [autonomous?'autonomy':task.source_system==='feishu' || task.source_system==='email'?task.owner_token_id:'administrator','task.'+kind,JSON.stringify({taskId,...detail})]);
     if (claim==='claimed') await fence?.committed?.(manager);
     const receipt: RevisionReceipt = {taskId,state:'planning',decision:body.decision,revisionNumber,revisionId,reviewId,inputIds};
     return {receipt,enqueue:true};

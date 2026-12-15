@@ -1,4 +1,6 @@
 import { Client, EventDispatcher, WSClient, LoggerLevel } from '@larksuiteoapi/node-sdk';
+import { pollScheduled } from './scheduled.js';
+import { HttpChannelApi } from './control-plane.js';
 import { createGateway } from './gateway.js';
 import { FeishuApi } from './feishu.js';
 import { normalizeMessage, normalizeCallback, normalizeMembership, normalizeRecall, type Application } from './feishu-events.js';
@@ -77,6 +79,8 @@ async function main() {
   const gateway = createGateway(options,new FeishuApi(client,app));
   await gateway.init();
   let groupMode: 'unverified' | 'available' | 'mention_only' = process.env.MG_FEISHU_GROUP_MESSAGES === 'mention_only' ? 'mention_only' : 'unverified';
+  const stopScheduled=pollScheduled(new HttpChannelApi(options.controlPlaneUrl,options.serviceToken),client,
+    {appId:options.appId,tenantKey:options.tenantKey});
   let stopping = false;
   let transitions = Promise.resolve();
   function change(fn: () => Promise<void>) {
@@ -93,6 +97,7 @@ async function main() {
   async function close(exitCode: number) {
     if (stopping) return;
     stopping = true;
+    stopScheduled();
     ws.close({force:true});
     try { await transitions; await gateway.disconnected(); }
     finally { await gateway.stop(); process.exitCode = exitCode; }

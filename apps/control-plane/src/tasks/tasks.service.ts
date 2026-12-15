@@ -26,6 +26,7 @@ import { CapabilityCatalogService } from '../planning/capability-catalog.service
 import { authorizeIntake, lockAuthorizedPins, type TaskAuthorization } from './capability-scope.js';
 
 export const TASK_RUNTIME_CONFIG = Symbol('TASK_RUNTIME_CONFIG');
+export type ExecutionMode = 'standard' | 'fully_autonomous';
 export type IntakeSource = 'api' | 'console' | 'qizhi_desktop';
 type TaskReceipt = {taskId:string;state:string};
 export type ChannelTaskIntake = {
@@ -73,23 +74,27 @@ export class TaskService {
   }
 
   public async createTask(goal: string, acceptanceMode = 'platform_auto', inputIds: readonly string[] = [], sourceSystem: IntakeSource = 'api',
-    scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string, accessVersion?:unknown): Promise<TaskReceipt> {
+    scope: TaskAuthorization = {}, transactionId?: string, requestKey?:string, ownerTokenId?:string, accessVersion?:unknown, executionMode:ExecutionMode='standard'): Promise<TaskReceipt> {
     if (!['api','console','qizhi_desktop'].includes(sourceSystem)) throw new BadRequestException('Unsupported intake channel.');
-    return this.createOrder(goal,acceptanceMode,inputIds,sourceSystem,scope,transactionId,requestKey,ownerTokenId,undefined,accessVersion);
+    if (executionMode==='fully_autonomous' && (sourceSystem!=='qizhi_desktop'||!ownerTokenId||acceptanceMode!=='platform_auto'))
+      throw new BadRequestException('完全自主需要已登录的桌面用户和平台验收。');
+    return this.createOrder(goal,acceptanceMode,inputIds,sourceSystem,scope,transactionId,requestKey,ownerTokenId,undefined,accessVersion,executionMode);
   }
 
   public createFeishuTask(submission: ChannelTaskIntake): Promise<TaskReceipt> {
     return this.createChannelTask('feishu',submission);
   }
 
-  public createChannelTask(source: 'feishu'|'email'|'api', submission: ChannelTaskIntake): Promise<TaskReceipt> {
+  public createChannelTask(source: 'feishu'|'email'|'api'|'scheduled', submission: ChannelTaskIntake): Promise<TaskReceipt> {
     if (!submission.uploadSubject || submission.uploadSubject===TASK_INPUT_OWNER) throw new BadRequestException('渠道暂存引用须绑定会话及操作。');
-    return this.createOrder(submission.goal,source==='api'?'platform_auto':'human_review',submission.inputIds??[],source,{},undefined,undefined,undefined,submission);
+    const mode = source==='api' || source==='scheduled' ? 'platform_auto' : 'human_review';
+    return this.createOrder(submission.goal,mode,submission.inputIds??[],source,{},undefined,undefined,undefined,submission,undefined,
+      source==='scheduled'?'fully_autonomous':'standard');
   }
 
-  private async createOrder(goal: string, acceptanceMode: string, inputIds: readonly string[], sourceSystem: IntakeSource|'feishu'|'email',
+  private async createOrder(goal: string, acceptanceMode: string, inputIds: readonly string[], sourceSystem: IntakeSource|'feishu'|'email'|'scheduled',
     scope: TaskAuthorization, transactionId?: string, requestKey?:string, ownerTokenId?:string, submission?: ChannelTaskIntake,
-    accessVersion?:unknown): Promise<TaskReceipt> {
+    accessVersion?:unknown, executionMode:ExecutionMode='standard'): Promise<TaskReceipt> {
     if (!['platform_auto', 'human_review'].includes(acceptanceMode)) throw new Error('acceptanceMode must be platform_auto or human_review.');
     const taskId = randomUUID();
     if (requestKey !== undefined && (!transactionId || !/^[A-Za-z0-9._-]{1,160}$/.test(requestKey))) {
@@ -98,6 +103,7 @@ export class TaskService {
     const requestHash = requestKey ? createHash('sha256').update(JSON.stringify([
       goal,acceptanceMode,inputIds,sourceSystem,scope.authorizedCapabilities?.slice().sort() ?? null,
       scope.authorizedDatasetIds?.slice().sort() ?? null,(scope.authorizedMcpTools ?? []).slice().sort(),
+      ...(executionMode==='standard'?[]:[executionMode]), // Preserve legacy idempotency hashes.
     ])).digest('hex') : null;
     let preparingWorkspace = false;
     let frozenInputs: Awaited<ReturnType<TaskInputService['freezeForTask']>>;
@@ -143,8 +149,8 @@ export class TaskService {
         await lockAuthorizedPins(manager,versions,scope.authorizedMcpTools);
         const workspace = await this.workspaces.create({ id: taskId, goal, acceptanceMode, transactionId:submission?undefined:transactionId });
         preparingWorkspace = true;
-        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash,owner_token_id)
-          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash,taskOwner??null]);
+        await manager.query(`INSERT INTO tasks (id, goal, acceptance_mode, state, workspace_path, source_system, authorized_capabilities,delegated_capabilities,authorized_dataset_ids,capability_versions,authorized_mcp_tools,transaction_id,transaction_request_key,transaction_request_hash,owner_token_id,execution_mode)
+          VALUES ($1,$2,$3,'received',$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15)`, [taskId, goal, acceptanceMode, workspace.root, sourceSystem,scope.authorizedCapabilities??null,grants,scope.authorizedDatasetIds??null,JSON.stringify(versions),scope.authorizedMcpTools??[],transactionId??null,requestKey??null,requestHash,taskOwner??null,executionMode]);
         const inputs = await freeze();
         if (submission) {
           await submission.commit(manager,taskId,inputs);
@@ -165,7 +171,7 @@ export class TaskService {
       throw error;
     }
     await this.sessions.append(taskId, { kind: 'requirement_received', message: '已接收需求信号，正在由中台分析可用能力并编排任务。' });
-    await this.activities.append({ taskId, kind: 'task_received', state: 'received', message: '已接收需求信号，任务工作目录已创建。', source: 'control_plane', detail:{sourceSystem} });
+    await this.activities.append({ taskId, kind: 'task_received', state: 'received', message: '已接收需求信号，任务工作目录已创建。', source: 'control_plane', detail:{sourceSystem,...(executionMode==='fully_autonomous'?{executionMode}:{})} });
     if (frozenInputs.length > 0) {
       await this.sessions.append(taskId, { kind: 'task_inputs_frozen', message: `已冻结 ${frozenInputs.length} 项任务私有资料，后续智能体仅可按编排授权读取。`, detail: { inputCount: frozenInputs.length, inputIds: frozenInputs.map((input) => input.id) } });
       await this.activities.append({ taskId, kind: 'task_inputs_frozen', state: 'received', message: `已冻结 ${frozenInputs.length} 项任务私有资料。`, detail: { inputCount: frozenInputs.length, inputs: frozenInputs.map((input) => ({ id: input.id, displayName: input.displayName, sha256: input.sha256 })) }, source: 'control_plane' });
@@ -176,7 +182,7 @@ export class TaskService {
     return { taskId, state: 'planning' };
   }
 
-  private readonly stops = new Map<string, Promise<{ state: 'cancelled' }>>();
+  private readonly stops = new Map<string, Promise<{ state: 'cancelled'|'failed' }>>();
 
   public retryOptions(taskId:string) {
     return getFailedNodeRetryOptions(this.dataSource,taskId);
@@ -194,7 +200,7 @@ export class TaskService {
     return decision;
   }
 
-  public async stopTask(taskId: string, authorize?: (manager: EntityManager) => Promise<void>): Promise<{ state: 'cancelled' }> {
+  public async stopTask(taskId: string, authorize?: (manager: EntityManager) => Promise<void>): Promise<{ state: 'cancelled'|'failed' }> {
     const previous = await this.dataSource.transaction(async manager => {
       const [task] = await manager.query<{state:string}[]>('SELECT state FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
       if (!task) throw new NotFoundException('Task not found.');
@@ -218,7 +224,7 @@ export class TaskService {
     return operation;
   }
 
-  private async finishStop(taskId: string): Promise<{ state: 'cancelled' }> {
+  private async finishStop(taskId: string): Promise<{ state: 'cancelled'|'failed' }> {
     this.scheduler.abortAcceptance(taskId);
     const draining=this.orchestration.abort(taskId);
     try {
@@ -229,25 +235,28 @@ export class TaskService {
       throw new ConflictException({ code: 'task_stop_pending', message });
     }
     const finished = await this.dataSource.transaction(async (manager) => {
-      const [task] = await manager.query("SELECT id FROM tasks WHERE id=$1 AND state='stopping' FOR UPDATE",[taskId]);
-      if (!task) return false;
+      const [task] = await manager.query("SELECT autonomy_failure_message FROM tasks WHERE id=$1 AND state='stopping' FOR UPDATE",[taskId]);
+      if (!task) return null;
       await manager.query("UPDATE task_nodes SET state='cancelled', updated_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state IN ('pending','leasing','running','awaiting_user_input','awaiting_capability','interrupted')", [taskId]);
       await manager.query("UPDATE task_capability_calls SET state='cancelled',settled_at=now() WHERE plan_id IN (SELECT id FROM task_plans WHERE task_id=$1) AND state='waiting'",[taskId]);
       await manager.query("UPDATE task_interactions SET state='cancelled' WHERE task_id=$1 AND state IN ('pending','answered')", [taskId]);
       await manager.query("UPDATE assembly_operations SET state='cancelled',message='用户已停止试跑',updated_at=now() WHERE kind='trial' AND snapshot->>'taskId'=$1 AND state IN ('queued','running')",[taskId]);
-      await manager.query("UPDATE tasks SET state='cancelled', updated_at=now() WHERE id=$1 AND state='stopping'", [taskId]);
-      return true;
+      // A failed unattended run drains active instances just like a user stop, but never publishes a cancellation.
+      const state=task.autonomy_failure_message ? 'failed' as const : 'cancelled' as const;
+      await manager.query("UPDATE tasks SET state=$2, updated_at=now() WHERE id=$1 AND state='stopping'", [taskId,state]);
+      return {state,message:task.autonomy_failure_message ?? '工单已停止。'};
     });
-    if (!finished) return { state: 'cancelled' };
-    const message = '工单已停止。';
-    await this.sessions.append(taskId, { kind: 'task_cancelled', message });
-    await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'cancelled', message });
-    await this.activities.append({ taskId, kind: 'task_cancelled', state: 'cancelled', message, source: 'control_plane' });
-    return { state: 'cancelled' };
+    if (!finished) return {state:(await this.getTask(taskId)).state==='failed'?'failed':'cancelled'};
+    const {state,message}=finished;
+    const kind=state==='failed'?'autonomy_failed':'task_cancelled';
+    await this.sessions.append(taskId, { kind, message });
+    await this.sessions.writeStateSnapshot(taskId, { taskId, state, message });
+    await this.activities.append({ taskId, kind, state, message, source: 'control_plane' });
+    return {state};
   }
 
   public async listTasks(viewer: TaskViewer): Promise<unknown[]> {
-    return this.dataSource.query(`SELECT id, goal, state, source_system AS "sourceSystem", transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks t
+    return this.dataSource.query(`SELECT id, goal, state, execution_mode AS "executionMode", source_system AS "sourceSystem", transaction_id AS "transactionId", acceptance_mode AS "acceptanceMode", created_at AS "createdAt", updated_at AS "updatedAt" FROM tasks t
       WHERE ${taskVisibility(viewer,'$1')} ORDER BY created_at DESC LIMIT 50`, [viewer.id]);
   }
 
@@ -297,8 +306,8 @@ export class TaskService {
     return this.interactions.get(taskId, interactionId);
   }
 
-  public async respondToInteraction(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string }, actorSubject='administrator'): Promise<{ interactionId: string; state: 'resuming' }> {
-    const accepted = await this.interactions.respond({ ...input, actorSubject });
+  public async respondToInteraction(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string }, actorSubject='administrator', authorize?:(db:EntityManager)=>Promise<void>): Promise<{ interactionId: string; state: 'resuming' }> {
+    const accepted = await this.interactions.respond({ ...input, actorSubject, authorize });
     await this.scheduler.resumeInteraction(input.taskId, input.interactionId);
     return { interactionId: accepted.interaction.id, state: 'resuming' };
   }
@@ -319,6 +328,7 @@ export class TaskService {
 
   public async consoleUploadSubject(taskId:string,owner:string) {
     const task = await this.getTask(taskId);
+    if (task.execution_mode==='fully_autonomous') throw new ConflictException('完全自主工单由中台处理交互。');
     if (task.source_system!=='feishu' && task.source_system!=='email') return consoleInputOwner(owner);
     if (task.owner_token_id!==owner) throw new NotFoundException('工单不存在。');
     return task.source_system==='email' ? 'console-email:'+owner+':'+taskId : feishuConsoleUploadSubject(owner,taskId);
@@ -340,15 +350,17 @@ export class TaskService {
   public async reviewTask(taskId: string, decision: 'accept' | 'rework' | 'supplement', reviewId?:string, fence?: ChannelReviewFence): Promise<{ state: 'accepted' | 'running' | 'planning'; decision: 'accept' | 'rework' | 'supplement' }> {
     if (decision!=='accept') {
       const task = await this.getTask(taskId);
+      if (task.execution_mode==='fully_autonomous' && fence?.source!=='autonomy')
+        throw new ConflictException('完全自主工单由中台处理验收。');
       if (task.source_system==='feishu' || task.source_system==='email') {
         await this.requestRevision(taskId,{decision:decision==='rework'?'revise':'amend',reviewId,
           message:decision==='supplement'?'请补充本轮验收中列出的待完善项。':undefined},fence?.key,fence);
         return {state:'planning',decision};
       }
-      return decision==='supplement' ? this.supplementTask(taskId,reviewId) : this.reworkTask(taskId,reviewId);
+      return decision==='supplement' ? this.supplementTask(taskId,reviewId,fence) : this.reworkTask(taskId,reviewId);
     }
     const applied = await this.dataSource.transaction(async manager=>{
-      const [task] = await manager.query('SELECT id,state,source_system,owner_token_id,transaction_id,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      const [task] = await manager.query('SELECT id,state,source_system,execution_mode,owner_token_id,transaction_id,revision_number FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
       if (!task) throw new NotFoundException('工单不存在。');
       const claim = await claimChannelReview(manager,task,decision,reviewId,fence);
       if (claim==='replay') return false;
@@ -364,33 +376,46 @@ export class TaskService {
       return true;
     });
     if (!applied) return {state:'accepted',decision:'accept'};
-    const automatic=fence?.source==='api';
-    const kind=automatic?'api_auto_accepted':'human_accepted';
-    const message=automatic?'API 网关已自动接收当前交付。':'管理员已确认验收结果。';
+    const autonomous=fence?.source==='autonomy';
+    const automatic=fence?.source==='api'||autonomous;
+    const kind=autonomous?'autonomy_accepted':automatic?'api_auto_accepted':'human_accepted';
+    const message=autonomous?'中台已完成自主验收。'+(fence.note??''):automatic?'API 网关已自动接收当前交付。':'管理员已确认验收结果。';
     await this.sessions.append(taskId, { kind, message });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'accepted', message });
     await this.activities.append({ taskId, kind, state: 'accepted', message: automatic?message:'管理员已确认当前交付。', source: 'control_plane' });
     return { state: 'accepted', decision: 'accept' };
   }
 
-  private async supplementTask(taskId:string,reviewId?:string):Promise<{state:'running';decision:'supplement'}> {
+  private async supplementTask(taskId:string,reviewId?:string,fence?:ChannelReviewFence):Promise<{state:'running';decision:'supplement'}> {
     const round=await this.dataSource.transaction(async manager=>{
-      const [task]=await manager.query('SELECT coalesce(effective_goal,goal) AS goal,state,planner_summary FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      const [task]=await manager.query('SELECT id,execution_mode,source_system,owner_token_id,revision_number,coalesce(effective_goal,goal) AS goal,state,planner_summary FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
       if(!task) throw new NotFoundException('Task not found.');
       const [latest]=await manager.query('SELECT * FROM task_acceptance_rounds WHERE task_id=$1 AND revision_number=(SELECT revision_number FROM tasks WHERE id=$1) ORDER BY round DESC LIMIT 1',[taskId]);
       if(task.state!=='awaiting_review' || !latest || latest.id!==reviewId || latest.decision) throw new ConflictException('验收轮次已变化，请刷新页面。');
+      if (task.execution_mode==='fully_autonomous')
+        await claimChannelReview(manager,task,'supplement',reviewId,fence);
       // Keep internal evidence and task-private materials on the knowledge-base route.
       const [scope]=await manager.query(`SELECT
         EXISTS(SELECT 1 FROM task_inputs WHERE task_id=$1) OR
         EXISTS(SELECT 1 FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND n.capability IS NOT NULL AND n.capability <> 'research.web')
         AS internal`,[taskId]);
       const capability = scope.internal ? 'knowledge.retrieve' : 'research.web';
+      let autonomousPin:string|undefined;
+      if (fence?.source==='autonomy') {
+        const [other]=await manager.query(`SELECT 1 FROM task_nodes n JOIN task_plans p ON p.id=n.plan_id
+          WHERE p.task_id=$1 AND n.capability IS NOT NULL AND n.capability<>$2 LIMIT 1`,[taskId,capability]);
+        if (other) throw new ConflictException('自动补查不能改变原检索范围。');
+        const versions=await manager.query(`SELECT DISTINCT n.agent_id||'@'||n.agent_version AS pin FROM task_nodes n
+          JOIN task_plans p ON p.id=n.plan_id WHERE p.task_id=$1 AND n.capability=$2`,[taskId,capability]);
+        if (versions.length!==1 || !versions[0].pin) throw new ConflictException('无法确定原检索版本。');
+        autonomousPin=versions[0].pin;
+      }
       const [grant] = await manager.query('SELECT authorized_capabilities,capability_versions FROM tasks WHERE id=$1',[taskId]);
       if(grant.authorized_capabilities && !grant.authorized_capabilities.includes(capability)) throw new ConflictException('补查能力超出本任务授权范围。');
       const [agent]=await manager.query(`SELECT agent_id,version FROM agent_versions
         WHERE status='ready' AND manifest->'capabilities' @> $1::jsonb
         AND ($2::boolean OR manifest->'inputSchema'->'properties' ? 'requirements') AND ($3::text IS NULL OR id=$3)
-        ORDER BY approved_at DESC NULLS LAST,created_at DESC LIMIT 1 FOR SHARE`,[JSON.stringify([{name:capability}]),scope.internal,grant.capability_versions[capability]??null]);
+        ORDER BY approved_at DESC NULLS LAST,created_at DESC LIMIT 1 FOR SHARE`,[JSON.stringify([{name:capability}]),scope.internal,autonomousPin??grant.capability_versions[capability]??null]);
       if(!agent) throw new ConflictException('本任务所需资料范围内没有可用的补查能力。');
       const assessment=latest.assessment;
       const criteria=latest.criteria as Array<{id:string;requirement:string;priority:string}>;
@@ -413,7 +438,7 @@ export class TaskService {
       await manager.query("UPDATE tasks SET state='planned',updated_at=now() WHERE id=$1",[taskId]);
       return latest.round;
     });
-    const message='管理员要求继续补查，已将原需求、前次答复、证据及缺项交给新的研究节点。';
+    const message=fence?.source==='autonomy'?'中台已针对缺项发起自动补查。':'管理员要求继续补查，已将原需求、前次答复、证据及缺项交给新的研究节点。';
     await this.sessions.append(taskId,{kind:'supplement_requested',message,detail:{round}});
     await this.activities.append({taskId,kind:'supplement_requested',state:'planned',message,detail:{round},source:'control_plane'});
     await this.scheduler.advance(taskId);

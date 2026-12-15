@@ -20,6 +20,7 @@ export const currentLineAttempt = `${currentPlan} AND t.state IN ('planned','run
 export const sourceRegistry = [
   { id: 'qizhi_desktop', displayName: '栖知桌面', status: 'available' },
   { id: 'console', displayName: '中台控制台', status: 'available' },
+  { id: 'scheduled', displayName: '定时任务', status: 'available' },
   { id: 'api', displayName: '任务 API', status: 'available' },
   { id: 'unknown', displayName: '历史来源未记录', status: 'unknown' },
   { id: 'wechat', displayName: '微信', status: 'not_connected' },
@@ -73,7 +74,7 @@ export function tasks(db: EntityManager, query: FactoryQuery, paging: Page, view
     if (version) conditions.push('n.agent_version=' + c.bind(version));
     c.terms.push('EXISTS(SELECT 1 FROM task_plans p JOIN task_nodes n ON n.plan_id=p.id WHERE ' + conditions.join(' AND ') + ')');
   }
-  return readPage(db, `t.id,t.id AS "taskId",t.goal,t.state,t.acceptance_mode AS "acceptanceMode",coalesce(t.source_system,'unknown') AS "sourceSystem",
+  return readPage(db, `t.id,t.id AS "taskId",t.goal,t.state,t.execution_mode AS "executionMode",t.acceptance_mode AS "acceptanceMode",coalesce(t.source_system,'unknown') AS "sourceSystem",
     t.current_plan_version AS "planVersion",t.revision_number AS "revisionNumber",t.planner_summary->>'mode' AS "planMode",t.planner_summary->>'summary' AS "planSummary",
     t.created_at AS "createdAt",t.updated_at AS "updatedAt"`, 'FROM tasks t', 't.created_at DESC,t.id DESC', c, paging);
 }

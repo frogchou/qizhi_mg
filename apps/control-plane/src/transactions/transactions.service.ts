@@ -25,7 +25,7 @@ const memoryProjection=(notes:string)=>`transaction_memory.id,task_id AS "taskId
 const memoryFields = `id,task_id AS "taskId",kind,summary,transaction_status AS "transactionStatus",results,created_at AS "createdAt",snapshot->'workNotes' AS notes`;
 const historyPageSize = 50;
 type HistoryRows = {
-  tasks: {id:string;goal:string;state:string;createdAt:string};
+  tasks: {id:string;goal:string;state:string;executionMode:string;createdAt:string};
   memory: TransactionMemory;
 };
 const stateLabels: Record<string,string> = {task_failed:'执行失败', task_planning_failed:'规划失败', task_cancelled:'已停止'};
@@ -181,7 +181,7 @@ export class TransactionsService implements OnApplicationBootstrap, OnModuleDest
   private async historyPage<K extends keyof HistoryRows>(db:EntityManager,id:string,kind:K,actor:string,cursor?:string) {
     const table = kind === 'tasks' ? 'tasks' : 'transaction_memory';
     // The original task goal and state are common progress. Only a deliberate release makes its answer visible.
-    const columns = kind === 'tasks' ? `id,goal,state,created_at AS "createdAt",revision_number AS revision,
+    const columns = kind === 'tasks' ? `id,goal,state,execution_mode AS "executionMode",created_at AS "createdAt",revision_number AS revision,
       ${person('owner_token_id')} AS requester, coalesce(owner_token_id=$2,false) AS mine,
       EXISTS (SELECT 1 FROM transaction_memory m WHERE m.task_id=tasks.id AND m.kind='task_accepted'
         AND m.published AND m.shared AND m.snapshot->>'revision_number'=tasks.revision_number::text) AS shared`

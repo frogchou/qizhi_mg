@@ -18,7 +18,7 @@ export class TokensController {
 export class AccessController {
   constructor(@Inject(TASK_RUNTIME_CONFIG) private config: TaskRuntimeConfig) {}
   @Get('session') @Header('Cache-Control','no-store')
-  session(@CurrentToken() token: ConsoleToken) { return token; }
+  session(@CurrentToken() token: ConsoleToken) { return {...token,supportsFullyAutonomous:true}; }
 
   @Post('knowledge/:tool') @HttpCode(200)
   query(@CurrentToken() token: ConsoleToken, @Param('tool') tool: string, @Body() args: unknown) {

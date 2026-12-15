@@ -1,5 +1,6 @@
 import type { DataSource } from 'typeorm';
 
+import { blocked } from '../autonomy/access.js';
 import { OperationalLogger } from '../observability/operational-logger.js';
 import type { TaskActivityService } from '../observability/task-activity.service.js';
 import { reconcileLostAttempts } from './task-liveness.service.js';
@@ -37,7 +38,9 @@ export class TaskRecoveryService {
       if (task.interactionId) await this.scheduler.resumeInteraction(task.id,task.interactionId);
       else await this.scheduler.advance(task.id);
     }
-    const planning = await this.dataSource.query<{ id: string }[]>(`SELECT id FROM tasks WHERE state IN ('received','planning') ORDER BY created_at`);
+    const planning = await this.dataSource.query<{ id: string }[]>(`SELECT t.id FROM tasks t LEFT JOIN console_tokens c ON c.id=t.owner_token_id
+      WHERE t.state IN ('received','planning') AND (t.execution_mode='standard' OR (c.id IS NOT NULL AND (${blocked}) IS NULL))
+      ORDER BY t.created_at`);
     for (const task of planning) this.orchestration?.enqueue(task.id);
   }
 }

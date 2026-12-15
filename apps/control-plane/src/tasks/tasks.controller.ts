@@ -6,18 +6,22 @@ import { TaskService, type IntakeSource } from './tasks.service.js';
 import { parseAuthorization } from './capability-scope.js';
 import { consoleInputOwner, TaskInputService } from './task-input.service.js';
 import { receiveTaskUpload } from './task-inputs.controller.js';
-type TaskIntakeBody = { goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown; version?:unknown };
+type TaskIntakeBody = { executionMode?:unknown; goal?: string; acceptanceMode?: string; inputIds?: unknown; sourceSystem?: IntakeSource; authorizedCapabilities?:unknown; authorizedDatasetIds?:unknown; authorizedMcpTools?:unknown; version?:unknown };
 
 export function createTaskFromBody(tasks: TaskService, body: TaskIntakeBody, transactionId?: string, requestKey?:string, token?: ConsoleToken) {
   if (!body || typeof body.goal !== 'string' || !body.goal.trim()) throw new BadRequestException('goal is required.');
   if (body.acceptanceMode !== undefined && !['platform_auto','human_review'].includes(body.acceptanceMode)) throw new BadRequestException('Unknown acceptanceMode.');
   if (body.sourceSystem !== undefined && !['api','console','qizhi_desktop'].includes(body.sourceSystem)) throw new BadRequestException('Unsupported intake channel.');
+  if (body.executionMode!==undefined && body.executionMode!=='standard' && body.executionMode!=='fully_autonomous')
+    throw new BadRequestException('未知的工单执行模式。');
+  if (body.executionMode==='fully_autonomous' && (body.sourceSystem!=='qizhi_desktop' || !token || body.acceptanceMode==='human_review'))
+    throw new BadRequestException('完全自主仅适用于桌面工单，不能同时要求人工验收。');
   if (body.inputIds !== undefined && (!Array.isArray(body.inputIds) || body.inputIds.some((id) => typeof id !== 'string'))) throw new BadRequestException('inputIds must be an array of strings.');
   const scope = parseAuthorization(body);
   if (token?.role === 'user' && scope.authorizedDatasetIds?.some(id => !token.datasetIds.includes(id)))
     throw new ForbiddenException('所选知识库超出令牌的直接访问范围。');
   return tasks.createTask(body.goal.trim(), body.acceptanceMode, body.inputIds ?? [], body.sourceSystem ?? 'api', scope,
-    transactionId, requestKey, token?.id, transactionId ? body.version : undefined);
+    transactionId, requestKey, token?.id, transactionId ? body.version : undefined, body.executionMode);
 }
 
 @Controller('/v1/tasks') @UseGuards(TokenAuthGuard, TaskAccessGuard)

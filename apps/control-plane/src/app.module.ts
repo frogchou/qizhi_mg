@@ -1,3 +1,7 @@
+import { AutonomyWorker } from './autonomy/worker.js';
+import { ScheduleController } from './schedules/controller.js';
+import { ScheduledFeishuController } from './schedules/feishu.js';
+import { ScheduleWorker } from './schedules/worker.js';
 import { ApiOrderWorker } from './api-gateway/worker.js';
 import { ApiOrdersController } from './api-gateway/orders.controller.js';
 import {KnowledgeAdminController,KnowledgeController} from './knowledge/controllers.js';
@@ -75,11 +79,11 @@ export class AppModule {
   public static register(options: AppModuleOptions): DynamicModule {
     return {
       module: AppModule,
-      controllers: [ApiOrdersController, EmailBindingController, EmailGatewayController, FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
+      controllers: [ScheduleController, ScheduledFeishuController, ApiOrdersController, EmailBindingController, EmailGatewayController, FeishuBindingController, FeishuGatewayController, FeishuLeaseKnowledgeController, TokensController, AccessController, KnowledgeAdminController,KnowledgeController,AssemblyPlatformController,AssemblyPlatformTrialsController,TransactionFilesController,TransactionWorkFilesController,TaskWorkNotesController,
         TransactionsController,AssemblyController,AssemblyResourcesController,AssemblyResourceBrokerController,RegistryController, FactoryReleaseController, FactoryReadController, FactoryController, InstanceEventsController, InstanceResultsController, TasksController, TaskInputsController, TaskEventStreamController],
       providers: [
         ApiOrderWorker,
-        EmailBindings, EmailServiceGuard, EmailInbox, EmailOutbox, EmailOrders, FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
+        AutonomyWorker, ScheduleWorker, EmailBindings, EmailServiceGuard, EmailInbox, EmailOutbox, EmailOrders, FeishuServiceGuard, FeishuIdentity, FeishuOrders, FeishuMaterials, FeishuDelivery, FeishuOperations,
         AssemblyPlatformAuthGuard,
         PlatformReleases,
         FactoryService,

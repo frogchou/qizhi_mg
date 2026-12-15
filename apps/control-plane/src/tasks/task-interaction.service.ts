@@ -48,11 +48,11 @@ export class TaskInteractionService {
     private readonly inputs?: TaskInputService,
   ) {}
 
-  public async requestPlanInteraction(input: { taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; resumeRound?: number }): Promise<TaskInteraction> {
+  public async requestPlanInteraction(input: { autonomous?:boolean; taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; resumeRound?: number }): Promise<TaskInteraction> {
     return this.request({ ...input, source: 'control_plane' });
   }
 
-  public async requestAgentInteraction(input: { taskId: string; taskPlanId?: string; taskNodeId: string; planNodeKey: string; request: InteractionRequest; checkpoint: InteractionCheckpoint; requestedByAttemptId: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
+  public async requestAgentInteraction(input: { autonomous?:boolean; taskId: string; taskPlanId?: string; taskNodeId: string; planNodeKey: string; request: InteractionRequest; checkpoint: InteractionCheckpoint; requestedByAttemptId: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
     return this.request({ ...input, source: 'agent' });
   }
 
@@ -72,7 +72,7 @@ export class TaskInteractionService {
     return mapInteraction(rows[0]);
   }
 
-  public async respond(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string; actorSubject?: string }): Promise<{ accepted: true; state: 'answered'; interaction: TaskInteraction; attachments: TaskInputSummary[] }> {
+  public async respond(input: { taskId: string; interactionId: string; response: Record<string, unknown>; message?: string; inputIds?: readonly string[]; idempotencyKey: string; actorSubject?: string; authorize?:(db:EntityManager)=>Promise<void> }): Promise<{ accepted: true; state: 'answered'; interaction: TaskInteraction; attachments: TaskInputSummary[] }> {
     if (!isIdempotencyKey(input.idempotencyKey)) throw new BadRequestException('Idempotency-Key is invalid.');
     if (input.message !== undefined && (input.message.length > 4_000 || /[\u0000]/.test(input.message))) throw new BadRequestException('Interaction message is invalid.');
     const interaction = await this.get(input.taskId, input.interactionId);
@@ -94,6 +94,7 @@ export class TaskInteractionService {
         : [];
       await this.workspaces.writeInteractionAnswer(input.taskId, interaction.id, { response: input.response, message: input.message ?? null, inputIds: attachments.map((attachment) => attachment.id), answeredAt: new Date().toISOString() });
       const changed = await this.dataSource.transaction(async (manager) => {
+        await input.authorize?.(manager);
         const result = rowsOf(await manager.query(`UPDATE task_interactions SET state='answered', answer=$3::jsonb, answer_message=$4, answered_by_subject=$5, answered_at=now() WHERE id=$1 AND task_id=$2 AND state='pending' AND idempotency_key=$6 RETURNING *`, [interaction.id, input.taskId, JSON.stringify(input.response), input.message ?? null, input.actorSubject ?? 'administrator', input.idempotencyKey]));
         if (!result[0]) return false;
         await manager.query(`INSERT INTO task_interaction_messages (interaction_id, sequence, role, content, structured_content, attachments) VALUES ($1,2,'user',$2,$3::jsonb,$4::jsonb)`, [interaction.id, input.message ?? null, JSON.stringify(input.response), JSON.stringify(attachments.map((attachment) => ({ id: attachment.id, displayName: attachment.displayName, mediaType: attachment.mediaType, sizeBytes: attachment.sizeBytes, sha256: attachment.sha256 })))]);
@@ -107,11 +108,12 @@ export class TaskInteractionService {
     }
     const answered = await this.get(input.taskId, interaction.id);
     await this.workspaces.appendInteractionMessage(input.taskId, interaction.id, { role: 'user', content: input.message ?? null, response: input.response, inputIds: attachments.map((attachment) => attachment.id), occurredAt: answered.answeredAt });
+    const autonomous=input.actorSubject==='autonomy';
     const automatic=input.actorSubject==='api-gateway';
-    const kind=automatic?'api_interaction_answered':'human_interaction_answered';
+    const kind=autonomous?'autonomy_answered':automatic?'api_interaction_answered':'human_interaction_answered';
     const detail={ interactionId: answered.id, planNodeKey: answered.planNodeKey, source: answered.source, attachmentCount: attachments.length };
-    await this.sessions.append(input.taskId, { kind, message: `${automatic?'API 网关':'管理员'}已回答交互问题：${answered.title}。`, detail });
-    await this.activities.append({ taskId: input.taskId, kind, state: 'awaiting_user_input', message: `已收到${automatic?'API 网关自动':'用户'}回答，等待恢复节点：${answered.planNodeKey}。`, detail, source: 'control_plane' });
+    await this.sessions.append(input.taskId, { kind, message: `${autonomous?'中台自主模式':automatic?'API 网关':'管理员'}已回答交互问题：${answered.title}。`, detail });
+    await this.activities.append({ taskId: input.taskId, kind, state: 'awaiting_user_input', message: `已收到${autonomous?'中台自主':automatic?'API 网关自动':'用户'}回答，等待恢复节点：${answered.planNodeKey}。`, detail, source: 'control_plane' });
     return { accepted: true, state: 'answered', interaction: answered, attachments };
   }
 
@@ -176,7 +178,7 @@ export class TaskInteractionService {
     };
   }
 
-  private async request(input: { taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; source: Source; checkpoint?: InteractionCheckpoint; requestedByAttemptId?: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
+  private async request(input: { autonomous?:boolean; taskId: string; taskPlanId?: string; taskNodeId?: string; planNodeKey: string; request: InteractionRequest; source: Source; checkpoint?: InteractionCheckpoint; requestedByAttemptId?: string; beforePublish?: (manager:EntityManager)=>Promise<void>; resumeRound?: number }): Promise<TaskInteraction> {
     const existing = await this.dataSource.query<Row[]>(`SELECT * FROM task_interactions WHERE task_id=$1 AND plan_node_key=$2 AND resume_round=$3 AND state='pending'`, [input.taskId, input.planNodeKey, input.resumeRound ?? 0]);
     if (existing[0]) return mapInteraction(existing[0]);
     const id = randomUUID();
@@ -192,8 +194,10 @@ export class TaskInteractionService {
     });
     const interaction = mapInteraction(rows[0]);
     await this.workspaces.appendInteractionMessage(input.taskId, interaction.id, { role: input.source === 'agent' ? 'agent' : 'control_plane', content: input.request.prompt, occurredAt: interaction.requestedAt });
-    await this.sessions.append(input.taskId, { kind: 'human_interaction_requested', message: `${input.source === 'agent' ? '智能体' : '中台'}正在等待用户输入：${interaction.title}。`, detail: { interactionId: interaction.id, planNodeKey: interaction.planNodeKey, source: interaction.source } });
-    await this.activities.append({ taskId: input.taskId, kind: 'human_interaction_requested', state: 'awaiting_user_input', message: `${input.source === 'agent' ? '智能体' : '中台'}正在等待用户输入：${interaction.title}。`, detail: { interactionId: interaction.id, planNodeKey: interaction.planNodeKey, source: interaction.source }, source: input.source === 'agent' ? 'agent' : 'control_plane' });
+    const message=input.autonomous?`中台将自主处理问题：${interaction.title}。`:
+      `${input.source === 'agent' ? '智能体' : '中台'}正在等待用户输入：${interaction.title}。`;
+    await this.sessions.append(input.taskId, { kind: 'human_interaction_requested', message, detail: { interactionId: interaction.id, planNodeKey: interaction.planNodeKey, source: interaction.source } });
+    await this.activities.append({ taskId: input.taskId, kind: 'human_interaction_requested', state: 'awaiting_user_input', message, detail: { interactionId: interaction.id, planNodeKey: interaction.planNodeKey, source: interaction.source }, source: input.source === 'agent' ? 'agent' : 'control_plane' });
     return interaction;
   }
 

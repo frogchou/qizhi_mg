@@ -11,7 +11,8 @@
 | 入口 | 用户怎么用 | 补充资料与验收 |
 | --- | --- | --- |
 | Web 控制台 | 用浏览器登录，创建工单、管理事务。管理员还可分配 Token、授权知识库、批准智能体 | 可选择人工验收，查看过程、要求修改和下载文件 |
-| [栖知桌面](https://github.com/frogchou/qizhi) | 在 Windows 或 macOS 收集本地和知识库资料，从智能工厂下单、查看编排与成果 | 在同一工单里补充资料、查看 Markdown 成果并验收 |
+| [定时任务](docs/runbooks/scheduled-orders.md) | 在控制台设置北京时间的五段式 crontab、工单内容和反馈方式 | 固定为[完全自主](docs/runbooks/autonomous-orders.md)，邮件和飞书私聊推送答复或失败原因。在执行记录中查看工单和下载文件 |
+| [栖知桌面](https://github.com/frogchou/qizhi) | 在 Windows 或 macOS 收集本地和知识库资料，从智能工厂下单、查看编排与成果 | 普通和事务工单可选人工验收、平台自动验收或[完全自主](docs/runbooks/autonomous-orders.md)，默认人工验收 |
 | [飞书](docs/runbooks/feishu-intake.md) | 绑定身份后私聊或在群里 @ 机器人，群成员可以协助补资料 | 群内待验收正文和附件对全群可见。发起人验收后原卡更新，避免重复发送 |
 | [电子邮件](docs/runbooks/email-intake.md) | 从登记邮箱发送正文和附件，回复通知邮件继续办理 | 通过邮件补充与验收，接收排版后的正文和交付附件 |
 | [第三方系统](docs/api-gateway.md) | 用现有中台 Token 提交、查询、停止或下载结果，`GET /info` 免认证 | 仅此网关登记的工单按固定规则代答，进入待验收后自动接收。需要额外授权或无法代答时可能失败 |

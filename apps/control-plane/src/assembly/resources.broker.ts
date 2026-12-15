@@ -107,7 +107,7 @@ export async function dispatchTool(db:DataSource,op:BrokerInvocation,workspaces?
       const image=payload.image?await quoteImage(db,manager,op,workspaces!,payload.image):undefined;
       quote=buildQuotePreview(payload,image,op.trial || decision.mode==='simulated');
       const [answer]=await manager.query<{answer:{answer?:string}}[]>(`SELECT answer FROM task_interactions WHERE task_id=$1 AND task_node_id=$2 AND prompt=$3
-        AND title=$4 AND state IN ('answered','resumed') AND answered_by_subject IS NOT NULL ORDER BY requested_at DESC LIMIT 1`,
+        AND title=$4 AND state IN ('answered','resumed') AND answered_by_subject IS NOT NULL AND answered_by_subject<>'autonomy' ORDER BY requested_at DESC LIMIT 1`,
         [op.taskId,op.callerId,quote.question,'确认发布语录']);
       if(answer?.answer?.answer?.trim()!==confirmationWord){
         const pending:ToolReceipt={resource:op.token,effect:'external_write',mode:'unverified',provider:quoteToolId};

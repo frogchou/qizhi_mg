@@ -2,6 +2,7 @@ import {ConflictException,Inject,Injectable,NotFoundException} from '@nestjs/com
 import {randomUUID} from 'node:crypto';
 import type {DataSource} from 'typeorm';
 import {CONTROL_PLANE_DATA_SOURCE} from '../registry/registry.service.js';
+import {canDeliverScheduled} from '../schedules/delivery-access.js';
 import {EmailBindings,resolveEmailBinding} from './bindings.js';
 import {EmailOrders} from './orders.js';
 import {envelopeHash,mailHash,noticeParts,queueMail,replySubject,type MailEnvelope,type QueueRow} from './mail-queue.js';
@@ -59,7 +60,10 @@ export class EmailOutbox {
         '\n\n如果这是你的需求，请在 24 小时内直接回复本邮件，首行填写「确认」。原邮件的正文和附件会一并提交。若非本人发送，可忽略本邮件。';
       return {mail};
     }
-    if(r.kind==='note')return {mail:{...mail,subject:r.data.subject!,markdown:r.data.markdown!}};
+    if(r.kind==='note'){
+      if(r.event_key.startsWith('schedule:') && !await canDeliverScheduled(this.db,r.event_key.slice(9),'email',r.binding_id)) return null;
+      return {mail:{...mail,subject:r.data.subject!,markdown:r.data.markdown!}};
+    }
     const n=await this.currentNotice(r);
     if(!n)return null;
     const currentFiles=new Set(n.files.map(f=>f.id));

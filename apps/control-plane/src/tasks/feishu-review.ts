@@ -2,18 +2,25 @@ import { BadRequestException, ConflictException, NotFoundException } from '@nest
 import type { EntityManager } from 'typeorm';
 
 export type ChannelReviewFence = {
-  source?: 'email'|'feishu'|'api';
+  source?: 'email'|'feishu'|'api'|'autonomy'; note?:string;
   revisionNumber?: unknown; key?: string; ownerTokenId?: string; uploadSubject?: string; releaseToGroup?: boolean;
   authorize?: (manager: EntityManager) => Promise<void>;
   committed?: (manager: EntityManager) => Promise<void>;
 };
-type LockedTask = {id:string;source_system:string|null;owner_token_id:string|null;revision_number:number};
+type LockedTask = {id:string;execution_mode?:string;source_system:string|null;owner_token_id:string|null;revision_number:number};
 export type FeishuReviewFence = ChannelReviewFence;
 export {claimChannelReview as claimFeishuReview};
 
 /** Called with the task locked. Authenticate the current actor even when replaying a committed decision. */
 export async function claimChannelReview(manager: EntityManager, task: LockedTask, decision: string,
   round: string | null | undefined, fence?: ChannelReviewFence): Promise<'legacy'|'claimed'|'replay'> {
+  if(task.execution_mode==='fully_autonomous' || fence?.source==='autonomy'){
+    if(task.execution_mode!=='fully_autonomous' || fence?.source!=='autonomy' || !fence.authorize ||
+       task.owner_token_id!==fence.ownerTokenId || task.revision_number!==fence.revisionNumber ||
+       !['accept','supplement','revise'].includes(decision)) throw new ConflictException('完全自主工单由中台处理验收。');
+    await fence.authorize(manager);
+    return 'legacy';
+  }
   if(fence?.source==='api'){
     if(task.source_system!=='api' || !fence.authorize || task.owner_token_id!==fence.ownerTokenId ||
        task.revision_number!==fence.revisionNumber || decision!=='accept')throw new ConflictException('API 工单验收轮次已变化。');

@@ -103,6 +103,34 @@ export function primaryArtifactPaths(node: DeliveryResultNode): string[] {
   return declared.filter(p => !(quality(node) && ['acceptance-criteria.json', 'quality-assessment.json'].includes(p.replaceAll('\\', '/').split('/').at(-1)!)));
 }
 
+/** Attach only a separately requested public research answer, never intermediate source files. */
+export function researchBriefs(nodes:DeliveryResultNode[],goal:string,criteria:{basis:string;artifactKind?:string}[]){
+  const brief=/简报|摘要|总结|综述|快报|报告|\b(?:briefing|digest|summary)\b/i;
+  const fileOnly=/(?:只|仅)(?:需|要|用|交付|发送|提供|输出|给我|一个|一份|生成|保存|成|为|\s){0,6}[^，。；\n]{0,24}pdf|不(?:需要|要|用)(?:另行|另|单独)?(?:发送|提供|生成)?(?:简报|摘要|正文)|\bpdf\s+only\b/i;
+  if(!brief.test(goal)||fileOnly.test(goal))return [];
+  const standalone=criteria.some(c=>c.artifactKind==='none' && brief.test(c.basis) && !/pdf/i.test(c.basis));
+  const explicit=goal.split(/[，,。；;\n]|并且?|同时|以及|另外|\band\b/i).some(part=>brief.test(part)&&!/pdf/i.test(part));
+  if(!standalone && !explicit)return [];
+  const parents=new Set(selectDeliveryNodes(nodes).filter(n=>primaryArtifactPaths(n).some(p=>/\.pdf$/i.test(p)))
+    .flatMap(n=>n.dependsOn??[]));
+  return nodes.filter(n=>parents.has(n.nodeKey)).flatMap(n=>{
+    const answer=webBrief(n);
+    return answer?[{node:n.nodeKey,answer,files:[] as string[],kind:'research_brief' as const}]:[];
+  });
+}
+
+function webBrief(node:DeliveryResultNode){
+  if(node.capability!=='research.web'||node.output?.status!=='succeeded'||!rows(node.output.evidence).length)return '';
+  const body=nodeAnswer(node);
+  if(!body)return '';
+  const sources=rows(object(node.output.output).sources).flatMap(s=>{
+    const url=text(s.url);
+    if(!/^https?:\/\/[^\s]+$/i.test(url))return [];
+    return ['['+text(s.id)+'] '+text(s.title)+' '+url];
+  });
+  return ['## 检索简报',body,...(sources.length?['### 来源',sources.join('\n')]:[])].join('\n\n');
+}
+
 export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]; artifacts: Row[]; revisions?: Row[]; acceptanceRounds?: Row[]; interactions?: {state:string;title:string;prompt:string;previewArtifactIds?:string[]}[] }): TaskDelivery {
   const { task } = input;
   const revisionNumber = Number(task.revision_number ?? task.revisionNumber ?? 0);
@@ -139,6 +167,17 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
     }
   }
   const selected = selectDeliveryNodes(normalized);
+  // Replay only the exact answer included in the current assessment. Old orders stay unchanged.
+  const round = input.acceptanceRounds?.filter(r => Number(r.revision_number ?? r.revisionNumber ?? 0) === revisionNumber)
+    .sort((a,b)=>Number(a.round)-Number(b.round)).at(-1);
+  for(const entry of rows(object(round?.assessment).deliveries)){
+    if(entry.kind!=='research_brief')continue;
+    const source=normalized.find(n=>n.nodeKey===entry.node);
+    if(!source || selected.includes(source))continue;
+    const body=webBrief(source);
+    if(body && body===entry.answer)
+      delivery.answers.push({nodeKey:source.nodeKey,title:'检索简报',body,format:'markdown'});
+  }
   const titles: Record<string, string> = { 'document.analyze': '文件分析与用途说明', 'quality.define_and_verify': '文档分析与审阅结论',
     'presentation.create': '演示文稿', 'web.research': '资料研究', 'knowledge.retrieve': '知识检索结果' };
   for (const node of selected) {
@@ -179,8 +218,6 @@ export function buildTaskDelivery(input: { task: Row; plans: Row[]; nodes: Row[]
   // Compatibility for old direct deliveries with only a persisted acceptance
   // snapshot. Current node results always take precedence over this snapshot.
   if (!delivery.answers.length && !normalized.length && ['accepted', 'awaiting_review'].includes(text(task.state))) {
-    const round = input.acceptanceRounds?.filter(r => Number(r.revision_number ?? r.revisionNumber ?? 0) === revisionNumber)
-      .sort((a, b) => Number(a.round) - Number(b.round)).at(-1);
     for (const item of rows(object(round?.assessment).deliveries)) if (text(item.answer))
       delivery.answers.push({ nodeKey: text(item.node) || 'answer', title: '任务成果', body: text(item.answer), format: 'markdown' });
   }

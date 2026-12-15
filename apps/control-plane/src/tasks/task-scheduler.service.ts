@@ -6,6 +6,7 @@ import type { DataSource } from 'typeorm';
 
 import type { CompiledTaskPlan, TaskEnvelope } from '../../../../packages/agent-protocol/src/index.js';
 import type { TaskActivityInput } from '../observability/task-activity.service.js';
+import { autonomousAccess } from '../autonomy/access.js';
 import { TaskInteractionService } from './task-interaction.service.js';
 import { CodexCliRunner, type CodexRunner } from '../../../../packages/codex-runtime/src/index.js';
 import { assessDelivery, type Criterion, type DeliveryNode } from './delivery-acceptance.js';
@@ -15,6 +16,9 @@ import { TaskWorkspaceService } from './task-workspace.service.js';
 import { capabilityResumeForNode, delegationForNode, settleCapabilityCalls } from './task-capability-calls.js';
 import { assemblyScopes, nativeScope, runtimeNativeScope } from '../assembly/scopes.js';
 import { nativeImageEnabled, nativeRuntimeEnabled } from '../assembly/native-skills.js';
+import { knowledgeProofs } from '../knowledge/receipts.js';
+import { archivedDocumentProofs } from './archived-document-evidence.js';
+import { boundDelivery } from './bound-delivery.js';
 import { taskDatasetScope } from '../knowledge/task-dataset-scope.js';
 import { intersectDatasets, trialAgent } from '../assembly/rules.js';
 import { assemblyEvidence } from '../assembly/trial-evidence.js';
@@ -40,7 +44,7 @@ export type SchedulerConfig = {
 
 type TaskActivityAppender = { append(input: TaskActivityInput): Promise<unknown> };
 
-type TaskRow = { id: string; sourceSystem?:string; ownerTokenId?:string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
+type TaskRow = { id: string; executionMode?:string; sourceSystem?:string; ownerTokenId?:string; goal: string; directAnswer?:string; createdAt: Date; acceptanceMode: string; state: string; workspacePath: string; revisionNumber:number; grants:string[]; authorized:string[]|null; datasetIds:string[]|null; pins:Record<string,string>; transactionId?:string; workOrderKind:WorkOrderContext['kind']; isAssemblyTrial:boolean };
 type PlanRow = { id: string; plan: CompiledTaskPlan & { nodeReasons?: Record<string, string>; transaction?:ReturnType<typeof transactionBrief> } };
 type NodeRow = {
   parentId:string|null; definition?:AgentNode; callFiles?:TaskEnvelope['artifactInputs'];
@@ -124,6 +128,7 @@ export class TaskSchedulerService {
   private async advanceOnce(taskId: string): Promise<void> {
     const task = await this.loadTask(taskId);
     if (!['planned', 'running'].includes(task.state)) return;
+    if (task.executionMode==='fully_autonomous' && !await autonomousAccess(this.dataSource,taskId)) return;
     const plan = await this.currentPlan(taskId);
     await this.ensurePlanNodes(task, plan);
     const returned = await settleCapabilityCalls(this.dataSource,plan.id);
@@ -216,6 +221,10 @@ export class TaskSchedulerService {
     signal.throwIfAborted();
     const trial=await assemblyEvidence(this.dataSource,this.workspaces,task.id,material);
     if(trial) executionProofs.push(...trial.proofs);
+    if(task.executionMode==='fully_autonomous'){
+      executionProofs.push(...await archivedDocumentProofs(this.dataSource,this.workspaces,task.id,material));
+      executionProofs.push(...await knowledgeProofs(this.dataSource,task.id));
+    }
     const {criteria,assessment}=await assessDelivery(this.evaluator,task.workspacePath,task.goal,new Date(task.createdAt).toISOString(),material,(previous?.criteria ?? []) as Criterion[],signal,async (stage,status) => {
       if (signal.aborted) return;
       const action = stage === 'criteria' ? '提取验收标准' : '核对交付证据';
@@ -223,9 +232,11 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical,!!task.transactionId || task.sourceSystem==='feishu' || task.sourceSystem==='email');
-    const state=assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
-    const message=state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待验收。';
+    },executionProofs,trial?.reviewImages,trial?.physical,!!task.transactionId || task.sourceSystem==='feishu' || task.sourceSystem==='email',task.executionMode==='fully_autonomous');
+    // Autonomous orders always pass the durable assessment to the worker, including revisions.
+    const autonomous=task.executionMode==='fully_autonomous';
+    const state=autonomous || assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
+    const message=autonomous?'已完成逐项核验，中台正在自主处理结果。':state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待验收。';
     signal.throwIfAborted();
     const saved=await this.dataSource.transaction(async manager=>{
       // A fast provider can finish while the dispatcher that observed "planned" is still closing the launch.
@@ -279,7 +290,9 @@ export class TaskSchedulerService {
     const interactions = this.interactions;
     if (!interactions) throw new Error('Task interaction service is not configured.');
     const claimed = await this.dataSource.transaction(async db => {
-      const [task] = await db.query('SELECT state,source_system FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      const [task] = await db.query('SELECT state,source_system,execution_mode FROM tasks WHERE id=$1 FOR UPDATE',[taskId]);
+      const autonomous=task?.execution_mode==='fully_autonomous';
+      if (autonomous && !await autonomousAccess(db,taskId)) return;
       const claim = await interactions.claimResume({taskId,interactionId},db);
       if (!claim.claimed) return;
       if (!task || !['awaiting_user_input','planned','running'].includes(task.state)) throw new Error('Task is no longer resumable.');
@@ -296,14 +309,14 @@ export class TaskSchedulerService {
         WHERE id=$1 AND state='awaiting_user_input'`,[requiredNodeId(answer),answer.source==='agent'?'pending':'completed',output===null?null:JSON.stringify(output)]);
       if (count!==1) throw new Error('Waiting interaction node is no longer resumable.');
       await db.query("UPDATE tasks SET state='planned',updated_at=now() WHERE id=$1 AND state='awaiting_user_input'",[taskId]);
-      return claim;
+      return {...claim,autonomous};
     });
     if (!claimed) return;
     const isAgentInteraction = claimed.interaction.source === 'agent';
-    const resumeMessage = isAgentInteraction ? `已根据用户回答重新调度智能体：${claimed.interaction.title}。` : `已根据用户回答恢复执行：${claimed.interaction.title}。`;
+    const resumeMessage = claimed.autonomous ? `已根据中台自主回答恢复执行：${claimed.interaction.title}。` : isAgentInteraction ? `已根据用户回答重新调度智能体：${claimed.interaction.title}。` : `已根据用户回答恢复执行：${claimed.interaction.title}。`;
     await this.sessions.append(taskId, { kind: 'human_interaction_resumed', message: resumeMessage, detail: { interactionId, planNodeKey: claimed.interaction.planNodeKey, source: claimed.interaction.source } });
     await this.sessions.writeStateSnapshot(taskId, { taskId, state: 'planned', message: resumeMessage, interactionId });
-    await this.activities?.append({ taskId, kind: 'human_interaction_resumed', state: 'planned', message: `已根据用户回答恢复节点：${claimed.interaction.planNodeKey}。`, detail: { interactionId, planNodeKey: claimed.interaction.planNodeKey, source: claimed.interaction.source }, source: 'control_plane' });
+    await this.activities?.append({ taskId, kind: 'human_interaction_resumed', state: 'planned', message: claimed.autonomous ? resumeMessage : `已根据用户回答恢复节点：${claimed.interaction.planNodeKey}。`, detail: { interactionId, planNodeKey: claimed.interaction.planNodeKey, source: claimed.interaction.source }, source: 'control_plane' });
     await this.advance(taskId);
   }
 
@@ -314,12 +327,14 @@ export class TaskSchedulerService {
     const changed = await this.dataSource.query(`UPDATE task_nodes SET state='awaiting_user_input', updated_at=now() WHERE id=$1 AND state='pending'`, [node.id]);
     if (Array.isArray(changed) && Number(changed[1] ?? 0) !== 1) return;
     try {
-      const interaction = await this.interactions.requestPlanInteraction({ taskId: task.id, taskPlanId: plan.id, taskNodeId: node.id, planNodeKey: node.nodeKey, request: definition.interaction });
-      const [, changed] = await this.dataSource.query(`UPDATE tasks SET state='awaiting_user_input', updated_at=now() WHERE id=$1 AND state IN ('planned','running','awaiting_user_input')`, [task.id]);
+      const interaction = await this.interactions.requestPlanInteraction({ autonomous:task.executionMode==='fully_autonomous', taskId: task.id, taskPlanId: plan.id, taskNodeId: node.id, planNodeKey: node.nodeKey, request: definition.interaction });
+      const [, changed] = await this.dataSource.query(`UPDATE tasks SET state='awaiting_user_input', updated_at=now() WHERE id=$1 AND state IN ('planned','running','awaiting_user_input')
+        AND EXISTS (SELECT 1 FROM task_interactions WHERE id=$2 AND state='pending')`, [task.id,interaction.id]);
       if (!changed) return;
-      await this.sessions.writeStateSnapshot(task.id, { taskId: task.id, state: 'awaiting_user_input', message: `正在等待用户输入：${interaction.title}。`, interactionId: interaction.id, planNodeKey: node.nodeKey });
-      await this.sessions.append(task.id, { kind: 'human_interaction_waiting', message: `任务已暂停，等待用户输入：${interaction.title}。`, detail: { interactionId: interaction.id, planNodeKey: node.nodeKey, source: 'control_plane' } });
-      await this.activities?.append({ taskId: task.id, kind: 'human_interaction_waiting', state: 'awaiting_user_input', message: `任务已暂停，等待用户输入：${interaction.title}。`, detail: { interactionId: interaction.id, planNodeKey: node.nodeKey, source: 'control_plane' }, source: 'control_plane' });
+      const waiting=task.executionMode==='fully_autonomous'?`中台正在自主处理问题：${interaction.title}。`:`任务已暂停，等待用户输入：${interaction.title}。`;
+      await this.sessions.writeStateSnapshot(task.id, { taskId: task.id, state: 'awaiting_user_input', message: waiting, interactionId: interaction.id, planNodeKey: node.nodeKey });
+      await this.sessions.append(task.id, { kind: 'human_interaction_waiting', message: waiting, detail: { interactionId: interaction.id, planNodeKey: node.nodeKey, source: 'control_plane' } });
+      await this.activities?.append({ taskId: task.id, kind: 'human_interaction_waiting', state: 'awaiting_user_input', message: waiting, detail: { interactionId: interaction.id, planNodeKey: node.nodeKey, source: 'control_plane' }, source: 'control_plane' });
     } catch (error) {
       await this.dataSource.query(`UPDATE task_nodes SET state='pending', updated_at=now() WHERE id=$1 AND state='awaiting_user_input'`, [node.id]);
       throw error;
@@ -459,7 +474,9 @@ export class TaskSchedulerService {
       if (binding.source === 'evidence') {
         const evidence = array(source.output.evidence);
         const path = join(inputDirectory, `${safeFile(binding.target)}-from-${safeFile(source.nodeKey)}.md`);
-        const content = evidenceMarkdown(evidence);
+        const fallback = !evidence.length && task.executionMode==='fully_autonomous'
+          ? await boundDelivery(this.dataSource,this.workspaces,task.id,source) : undefined;
+        const content = fallback ?? evidenceMarkdown(evidence);
         await writeFile(path, content, 'utf8');
         artifactInputs.push({target:binding.target,path:relative(node.workspacePath,path),sha256:createHash('sha256').update(content).digest('hex')});
         appendInput(input, binding.target, relative(node.workspacePath, path));
@@ -536,6 +553,13 @@ export class TaskSchedulerService {
   }
 
   private async finishTask(task: TaskRow, state: 'accepted' | 'failed' | 'awaiting_review', message: string): Promise<void> {
+    if (state==='failed' && task.executionMode==='fully_autonomous') {
+      // The worker drains sibling attempts outside this scheduler call before announcing failure.
+      await this.dataSource.query(`UPDATE tasks SET state='stopping',updated_at=now(),autonomy_check_at=NULL,
+        autonomy_failure_code='NODE_FAILED',autonomy_failure_message=$2
+        WHERE id=$1 AND state IN ('planned','running','awaiting_user_input')`,[task.id,message]);
+      return;
+    }
     const [, changed] = await this.dataSource.query(`UPDATE tasks SET state=$2, updated_at=now() WHERE id=$1 AND state IN ('planned','running','awaiting_user_input')`, [task.id, state]);
     if (!changed) return;
     await this.sessions.append(task.id, { kind: `task_${state}`, message });
@@ -547,7 +571,7 @@ export class TaskSchedulerService {
     const rows = await this.dataSource.query<TaskRow[]>(`SELECT id, coalesce(effective_goal,goal) AS goal, revision_number AS "revisionNumber",
       delegated_capabilities AS grants,authorized_capabilities AS authorized,authorized_dataset_ids AS "datasetIds",capability_versions AS pins,
       source_system AS "sourceSystem",owner_token_id AS "ownerTokenId",transaction_id AS "transactionId",${workOrderKindSql} AS "workOrderKind",${isAssemblyTrialSql} AS "isAssemblyTrial",
-      CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
+      CASE WHEN planner_summary->>'mode'='direct_answer' THEN planner_summary->>'summary' END AS "directAnswer", created_at AS "createdAt", execution_mode AS "executionMode", acceptance_mode AS "acceptanceMode", state, workspace_path AS "workspacePath" FROM tasks WHERE id=$1`, [taskId]);
     if (!rows[0]) throw new Error('Task not found.');
     return rows[0];
   }

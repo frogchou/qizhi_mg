@@ -140,6 +140,12 @@ export class HttpChannelApi implements ChannelApi {
     return response.json() as Promise<T>;
   }
 
+  scheduledNext(account:{appId:string;tenantKey:string}) {
+    return this.json<{message:import('./scheduled.js').ScheduledMessage|null}>('scheduled/next',account);
+  }
+  scheduledFinish(result:{appId:string;tenantKey:string;id:string;outcome:string;receipt?:string}) {
+    return this.json<{recorded:boolean}>('scheduled/finish',result);
+  }
   identity(actor: Actor, occurredAt?: string) { return this.json<{ bound: boolean; bindingId?: string }>('identity', { ...actor, occurredAt }); }
   async bind(actor: Actor, codeDigest: string) { await this.json('bind', { ...actor, codeDigest }); }
   async group(actor: Actor, event: 'seen' | 'join' | 'leave', occurredAt: string, displayName?: string) {

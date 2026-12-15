@@ -2,7 +2,7 @@
 // or quality-agent finding are not quality findings.
 export const qualityProjection = `
   WITH facts AS (
-    SELECT t.id,t.goal,t.state,t.acceptance_mode,t.updated_at,r.id AS review_id,r.round,r.decision,
+    SELECT t.id,t.goal,t.state,t.execution_mode,t.acceptance_mode,t.updated_at,r.id AS review_id,r.round,r.decision,
       r.assessment, result_counts.*, node.currently_checking, node.quality_passed,
       latest.kind AS last_action, latest.event_state, latest.occurred_at AS last_action_at, r.created_at AS reviewed_at
     FROM tasks t
@@ -45,13 +45,14 @@ export const qualityProjection = `
         ELSE 'assessed' END AS status,
       CASE
         WHEN state <> 'accepted' THEN NULL
+        WHEN execution_mode='fully_autonomous' THEN 'automatic'
         WHEN decision='accept' OR last_action='human_accepted' OR acceptance_mode='human_review' THEN 'human'
         WHEN acceptance_mode='platform_auto' AND (review_id IS NOT NULL OR
           (last_action IN ('direct_answer','task_accepted') AND event_state='accepted')) THEN 'automatic'
         ELSE NULL END AS accepted_by
     FROM facts
   )
-  SELECT id,id AS "taskId",goal,state,status,acceptance_mode AS "acceptanceMode",review_id AS "reviewId",round,decision,
+  SELECT id,id AS "taskId",goal,state,status,execution_mode AS "executionMode",acceptance_mode AS "acceptanceMode",review_id AS "reviewId",round,decision,
     accepted_by AS "acceptedBy", state='awaiting_review' AS "reviewRequired", missing AS "missingCount",uncertain AS "uncertainCount",
     CASE WHEN jsonb_typeof(assessment->'reportedGaps')='array' THEN assessment->'reportedGaps' ELSE '[]'::jsonb END AS "reportedGaps",
     CASE WHEN missing>0 OR quality_passed=FALSE THEN 'failed'

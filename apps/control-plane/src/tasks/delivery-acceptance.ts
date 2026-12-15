@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CodexRunner, CodexRuntimeStatus } from '../../../../packages/codex-runtime/src/index.js';
-import { nodeAnswer, primaryArtifactPaths, selectDeliveryNodes, type DeliveryResultNode } from './delivery-content.js';
+import { nodeAnswer, researchBriefs, primaryArtifactPaths, selectDeliveryNodes, type DeliveryResultNode } from './delivery-content.js';
 import type { CriterionPolicy, TrialStage } from '../../../../packages/assembled-agent/src/acceptance-policy.js';
 
 type ArtifactKind='none'|'file'|'image'|'native_image';
@@ -27,10 +27,10 @@ export function verifiedUntriggered(condition:{source?:string;when?:string;stage
   return condition.source==='candidate' && (!!condition.when||condition.stage==='preview'||condition.stage==='submit') && finding?.status==='not_applicable'
     && !!finding.evidenceIds?.some(id=>!orderEvidence || orderEvidence.includes(id));
 }
-export function deliveryMaterial(nodes: DeliveryNode[], executionProofs:ExecutionProof[] = []) {
+export function deliveryMaterial(nodes: DeliveryNode[], executionProofs:ExecutionProof[] = [],briefs:ReturnType<typeof researchBriefs>=[]) {
   const evidence:Proof[]=[];
   const gaps:string[]=[];
-  const deliveries = selectDeliveryNodes(nodes).map(n => ({node:n.nodeKey,answer:nodeAnswer(n),files:primaryArtifactPaths(n)}));
+  const deliveries = [...briefs,...selectDeliveryNodes(nodes).map(n => ({node:n.nodeKey,answer:nodeAnswer(n),files:primaryArtifactPaths(n)}))];
   const latestSupplement=nodes.filter(n=>n.nodeKey.startsWith('supplement-')).at(-1);
   const add=(node:string,source:string,description:string)=>{
     if(description && evidence.length<110) evidence.push({id:'E'+(evidence.length+1),node,source,text:description.slice(0,700)});
@@ -62,8 +62,8 @@ export function deliveryMaterial(nodes: DeliveryNode[], executionProofs:Executio
 
 export async function assessDelivery(runner:CodexRunner, root:string, goal:string, at:string, nodes:DeliveryNode[], frozen:Criterion[], signal?:AbortSignal,
   onProgress?:(stage:'criteria'|'assessment',status:CodexRuntimeStatus)=>Promise<void>, executionProofs:ExecutionProof[] = [],images:ReviewImage[] = [],
-  physical?:PhysicalDelivery, privateOrder=false) {
-  const material=deliveryMaterial(nodes,executionProofs);
+  physical?:PhysicalDelivery, privateOrder=false, autonomous=false) {
+  let material=deliveryMaterial(nodes,executionProofs);
   // A supplement can follow an old review containing both order and package rules.
   // Keep the order rules. Historical reviews themselves are immutable.
   const criteria=frozen.filter(rule=>rule.source!=='candidate' && rule.id!=='S1');
@@ -116,7 +116,9 @@ export async function assessDelivery(runner:CodexRunner, root:string, goal:strin
       }
       if (!criteria.length) throw new Error('Missing order criteria');
     }
-    const instructions='用中文对照本次用户原话逐项评估实际交付。答复正文、文件、操作结果和工具回执都可以作为证据。交付文件的存在只能证明有文件。对外部事实或外部操作，需有对应来源或实际执行依据。内部自检意见只供核对，单独的过程报告不能扩大工单要求。仅因缺少用户确实要求的内容判 missing，证据不足判 uncertain。每项恰好返回一次，met 须引用有效的 E 编号。';
+    const briefs=autonomous?researchBriefs(nodes,goal,criteria):[];
+    if(briefs.length)material=deliveryMaterial(nodes,executionProofs,briefs);
+    const instructions=(briefs.length?'检索简报与附件均会交付。请对照实际归档文件，区分上游检索阶段记录的缺口和最终仍未解决的缺口。':'')+'用中文对照本次用户原话逐项评估实际交付。答复正文、文件、操作结果和工具回执都可以作为证据。交付文件的存在只能证明有文件。对外部事实或外部操作，需有对应来源或实际执行依据。内部自检意见只供核对，单独的过程报告不能扩大工单要求。仅因缺少用户确实要求的内容判 missing，证据不足判 uncertain。每项恰好返回一次，met 须引用有效的 E 编号。';
     const items:Finding[]=[];
     for(let start=0;start<criteria.length;start+=reviewBatchSize) {
       const batch=criteria.slice(start,start+reviewBatchSize);

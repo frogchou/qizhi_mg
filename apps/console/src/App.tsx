@@ -6,6 +6,7 @@ import './task-delivery.css';
 import { TokenManagement, type AccessToken } from './TokenManagement';
 import { FeishuBinding } from './FeishuBinding';
 import { EmailBinding } from './EmailBinding';
+import { Schedules, executionStateName } from './Schedules';
 import { Transactions } from './Transactions';
 import { KnowledgeAccess } from './KnowledgeAccess';
 import { DeliveryBody } from './DeliveryBody';
@@ -14,10 +15,10 @@ import { RetryFailedNode, type TaskApi } from './RetryFailedNode';
 import { CapabilityHistory, TaskScope, DatasetScope, type CapabilityCall, type CapabilityOption } from './TaskCapabilities';
 import type { TaskDelivery } from './lib/delivery-presenter';
 import { createTaskEventStream, type TaskStreamStatus } from './lib/task-event-stream';
-import { presentTask, stateName, stateTone, type TaskPresentation } from './lib/task-presenter';
+import { presentTask, stateTone, type TaskPresentation } from './lib/task-presenter';
 import { buildApiHeaders, taskReviewRequest, type WorkflowStage } from './lib/workflow';
 
-type Task = { id: string; goal: string; state: string; sourceSystem?: string; acceptanceMode?: string; createdAt: string; updatedAt: string };
+type Task = { id: string; goal: string; state: string; sourceSystem?: string; acceptanceMode?: string; executionMode?: string; createdAt: string; updatedAt: string };
 type Agent = { agentId: string; displayName: string; version: string; status: string };
 type RespondToInteraction = (interactionId: string, response: Record<string, unknown>, message?: string, files?: File[]) => Promise<void> | void;
 type ReviewRound = {
@@ -31,7 +32,7 @@ type TaskDetail = {
   currentReviewId?: string | null;
   capabilityCalls?:CapabilityCall[];
   acceptanceRounds?:ReviewRound[];
-  task: Task & Record<string, unknown>;
+  task: Task & Record<string, unknown> & {execution_mode?: string; autonomy_failure_message?: string | null};
   planSummary?: unknown;
   delivery?: TaskDelivery;
   revisions?: Array<Record<string, unknown>>;
@@ -70,7 +71,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
   const admin = identity?.role === 'admin';
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [page,setPage] = useState<'tasks'|'transactions'|'assembly'|'tokens'|'knowledge'|'feishu'|'email'>('tasks');
+  const [page,setPage] = useState<'tasks'|'transactions'|'schedules'|'assembly'|'tokens'|'knowledge'|'feishu'|'email'>('tasks');
   const [transactionId, setTransactionId] = useState('');
   const [options,setOptions] = useState<CapabilityOption[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
@@ -106,6 +107,7 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     setDetail((current) => select || current?.task.id === taskId ? next : current);
     setTasks((current) => current.map((task) => task.id === taskId ? {
       ...task,
+      executionMode: next.task.execution_mode ?? task.executionMode,
       state: typeof next.task.state === 'string' ? next.task.state : task.state,
       updatedAt: typeof next.task.updated_at === 'string' ? next.task.updated_at : task.updatedAt,
     } : task));
@@ -310,37 +312,43 @@ function SignedInConsole({token,logout}: {token:string;logout:(token:string,mess
     return () => window.clearTimeout(timer);
   },[identity,api]);
 
-  return <main className={page === 'knowledge' || page === 'feishu' || page === 'email' ? 'console-shell account-view' : page === 'transactions' ? 'console-shell tx-view' : 'console-shell'}>
+  return <main className={page === 'schedules' ? 'console-shell schedule-view' : page === 'knowledge' || page === 'feishu' || page === 'email' ? 'console-shell account-view' : page === 'transactions' ? 'console-shell tx-view' : 'console-shell'}>
     <header className="console-topbar">
       <div className="brand"><span className="brand-mark">◇</span><span>企业级 AI 智能体编排控制台</span></div>
-      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button disabled={!identity} className={page==='transactions'?'active':''} onClick={()=>setPage('transactions')}>事务</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <>
+      <nav aria-label="主导航"><button className={page==='tasks'?'active':''} onClick={()=>setPage('tasks')}>任务执行</button><button disabled={!identity} className={page==='schedules'?'active':''} onClick={()=>setPage('schedules')}>定时任务</button><button disabled={!identity} className={page==='transactions'?'active':''} onClick={()=>setPage('transactions')}>事务</button><button className={page==='knowledge'?'active':''} onClick={()=>setPage('knowledge')}>知识库</button>{identity?.role === 'user' && <>
         <button className={page === 'feishu' ? 'active' : ''} onClick={() => setPage('feishu')}>绑定飞书</button>
         <button className={page === 'email' ? 'active' : ''} onClick={() => setPage('email')}>绑定邮箱</button>
       </>}{admin && <><button className={page==='assembly'?'active':''} onClick={()=>setPage('assembly')}>智能体组装</button><button className={page==='tokens'?'active':''} onClick={()=>setPage('tokens')}>Token 管理</button></>}</nav>
       <div className="top-actions"><span className="online"><i />{identity?.name ?? '连接中'}</span><button className="text-button" onClick={() => logout(token)}>退出</button></div>
     </header>
 
+    {page === 'schedules' && identity && <Schedules api={api} admin={admin} onBind={setPage}
+      onOpenTask={async id=>{
+        const [,recent]=await Promise.all([loadDetail(id),api<Task[]>('/v1/tasks')]);
+        setTasks(recent);setPage('tasks');
+        requestAnimationFrame(()=>document.querySelector('.execution-panel')?.scrollIntoView({block:'start'}));
+      }}/>}
     {page === 'transactions' && identity && <Transactions api={api} me={identity.id} selectedId={transactionId}
       onSelect={setTransactionId} onDownload={downloadShared}
       onOpenTask={async id => { await loadDetail(id); setPage('tasks'); }}
       renderComposer={(id, version) => <TaskComposer key={id} api={api} options={options} transactionId={id}
         version={version} onCreated={taskCreated}/>}/>}
-    <aside className="task-sidebar" hidden={page==='transactions'}>
+    <aside className="task-sidebar" hidden={page==='transactions'||page==='schedules'}>
       <div className="sidebar-heading"><h1>任务列表</h1><button className="primary-button compact" onClick={() => {setPage('tasks');requestAnimationFrame(()=>document.getElementById('goal')?.focus());}}>＋ 新建任务</button></div>
       <label className="search-placeholder"><span>⌕</span><input aria-label="筛选任务" placeholder="搜索任务（名称/编号/关键词）" /></label>
       <div className="task-filter"><span>{admin ? '全部任务' : '我的工单'}</span><span>最近更新</span></div>
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className="task-list">{tasks.map((task) => <button key={task.id} className={`task-card ${selectedId === task.id ? 'selected' : ''}`} onClick={() => {setPage('tasks');void loadDetail(task.id);}}>
-        <strong title={task.goal}>{task.goal}</strong><small><Status state={task.state} />{stateName(task.state)} · {task.sourceSystem === 'email' && '邮件工单 · '}{formatTime(task.updatedAt)}</small>
+        <strong title={task.goal}>{task.goal}</strong><small><Status state={task.state} />{executionStateName(task.state, task.executionMode)} · {task.executionMode === 'fully_autonomous' && '完全自主 · '}{task.sourceSystem === 'scheduled' && '定时工单 · '}{task.sourceSystem === 'email' && '邮件工单 · '}{formatTime(task.updatedAt)}</small>
       </button>)}{!tasks.length && <p className="empty-copy">尚无任务。提交第一条需求信号后将在此显示。</p>}</div>
       {admin && <section className="agent-review"><div className="list-label">待审批智能体</div>{pendingAgents.map((agent) => <div className="agent-card" key={`${agent.agentId}-${agent.version}`}><div><strong>{agent.displayName}</strong><small>{agent.agentId} · {agent.version}</small></div><button className="outline-button" onClick={() => void approveAgent(agent)}>批准</button></div>)}{!pendingAgents.length && <p className="empty-copy">没有待审批的智能体版本。</p>}</section>}
     </aside>
 
-    <section className="execution-main" hidden={page==='transactions'}>
+    <section className="execution-main" hidden={page==='transactions'||page==='schedules'}>
       <Activity mode={page==='tasks' ? 'visible' : 'hidden'}>
         <TaskComposer api={api} options={options} onCreated={taskCreated}/>
       </Activity>
-      {page==='transactions' ? null :
+      {page==='transactions'||page==='schedules' ? null :
       page==='email' && identity?.role === 'user' ? <EmailBinding api={api}/> : page==='feishu' && identity?.role === 'user' ? <FeishuBinding api={api}/> : page==='knowledge' ? <KnowledgeAccess api={api}/> : page==='tokens' && admin ? <TokenManagement api={api}/> : page==='assembly' && admin ? <AgentAssembly api={api} onPublished={()=>void refresh()} /> : <>
       {!detail?.isAssemblyTrial && !detail?.intakeChatType && typeof detail?.task.transaction_id === 'string' && <button className="outline-button tx-back" onClick={()=>{
         setTransactionId(String(detail.task.transaction_id));
@@ -446,13 +454,17 @@ export function TaskComposer({ api, options, transactionId, version, onCreated }
 export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onStop, stopping, streamStatus = 'disconnected', currentTime = Date.now(), onApprove, onRework = () => undefined, onRespondInteraction = () => undefined, onDownload = () => undefined, onPreview = () => undefined, onDownloadInput = () => undefined }: { detail: TaskDetail; retryApi?: TaskApi; onRetried?: (taskId: string) => void; onSupplement?: () => void; onStop?: () => void; stopping?: boolean; streamStatus?: TaskStreamStatus; currentTime?: number; onApprove: () => void; onRework?: () => void; onRespondInteraction?: RespondToInteraction; onDownload?: (artifact: TaskPresentation['artifacts'][number]) => void; onPreview?: (artifact: TaskPresentation['artifacts'][number]) => void; onDownloadInput?: (input: TaskPresentation['inputs'][number]) => void }) {
   const [consoleOpen, setConsoleOpen] = useState(false);
   const presentation = presentTask(detail, currentTime);
+  const mode = detail.task.execution_mode ?? detail.task.executionMode;
+  const autonomous = mode === 'fully_autonomous';
+  const failure = autonomous && detail.task.autonomy_failure_message;
+  const summary = (message: string) => autonomous && message === '质量验收未通过，正在等待返工或人工决定。' ? '质量验收未通过。' : message;
   const sharedFiles = !!detail.task.transaction_id && !detail.isAssemblyTrial && !detail.intakeChatType &&
     !['email', 'feishu'].includes(String(detail.task.source_system));
   const directAnswer = (detail.planSummary as { mode?: string } | undefined)?.mode === 'direct_answer';
   const canStop = ['received','planning','planned','running','awaiting_user_input','awaiting_review','stopping'].includes(presentation.state);
   const revisionNumber = Number(detail.task.revision_number ?? detail.task.revisionNumber ?? 1);
   const review = detail.acceptanceRounds?.filter(round => Number(round.revision_number ?? 1) === revisionNumber).at(-1);
-  const canApprove = presentation.state === 'awaiting_review';
+  const canApprove = !autonomous && presentation.state === 'awaiting_review';
   const hasGaps = review && (review.assessment.error || review.assessment.reportedGaps.length || review.assessment.items.some(i=>i.status!=='met'));
   const canRework = canApprove && presentation.quality?.passed === false;
   return <section className="execution-panel">
@@ -460,14 +472,15 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
       <div className="execution-heading">
         <div className="eyebrow">{detail.intakeChatType === 'group'
           ? <span title="同群已绑定用户可发起工单，共享群资料和已交付结果。个人资料和工单详情不随群共享。">飞书群事务 · 群内共享</span>
-          : detail.task.source_system === 'email' ? '邮件工单' : '任务执行'}</div>
+          : detail.task.source_system === 'email' ? '邮件工单' : detail.task.source_system === 'scheduled' ? '定时工单' : '任务执行'}{autonomous && ' · 完全自主'}</div>
         <h2 title={presentation.title}>{presentation.title}</h2>
         <p>任务编号：{detail.task.id.slice(0, 8)} · 创建于 {formatDate(detail.task.createdAt ?? detail.task.created_at)}</p>
       </div>
-      <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{presentation.stateLabel}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{detail.intakeChatType === 'group' ? '验收并交付到本群' : (review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
+      <div className="header-actions"><span className={`status-pill ${stateTone(presentation.state)}`}><Status state={presentation.state} />{executionStateName(presentation.state, mode)}</span>{canStop && <button className="outline-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : presentation.state === 'stopping' ? '重试停止' : '停止任务'}</button>}{canApprove && <button className="primary-button" onClick={onApprove}>{detail.intakeChatType === 'group' ? '验收并交付到本群' : (review || canRework) ? '接受当前答复' : '确认验收'}</button>}{canApprove && hasGaps ? <button className="outline-button" onClick={onSupplement}>带证据和缺项继续补查</button> : null}{canRework && <button className="outline-button" onClick={onRework}>根据质检意见返工</button>}</div>
     </header>
 
-    {presentation.state === 'failed' && retryApi && onRetried && <RetryFailedNode key={detail.task.id} taskId={detail.task.id}
+    {failure && <p className="notice" role="status"><strong>执行失败 · {failure}</strong></p>}
+    {!autonomous && presentation.state === 'failed' && retryApi && onRetried && <RetryFailedNode key={detail.task.id} taskId={detail.task.id}
       nodes={detail.nodes} attempts={detail.attempts} api={retryApi} onRetried={onRetried} />}
 
     <section className="requirement-panel"><div className="section-title"><span>▣</span><h3>任务需求</h3><span className={`stream-status ${streamStatus}`}><i />实时连接 · {streamStatusName(streamStatus)}</span></div><p>{presentation.title}</p>{!directAnswer && <div className="intent-summary"><strong>中台理解</strong>{presentation.intent}<span style={{ whiteSpace: 'pre-line' }}>{presentation.summary}</span></div>}</section>
@@ -490,24 +503,26 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
         {item?.evidenceIds.map(id=>{const proof=review.assessment.evidence.find(e=>e.id===id);return proof && <details key={id}><summary>查看证据 {id}</summary><p>{proof.source}</p><p>{proof.text}</p></details>})}</div>;
       })}
       {!!review.assessment.reportedGaps.length && <details open><summary>智能体报告的资料缺项</summary><ul>{review.assessment.reportedGaps.map((g,i)=><li key={i}>{g}</li>)}</ul></details>}
-      {review.decision && <p>{review.decision==='accept'?'管理员已接受本轮交付。':'管理员已要求带着本轮证据继续补查。'}</p>}
+      {review.decision && <p>{autonomous
+        ? (review.decision==='accept'?'中台已自动验收本轮交付。':'中台已根据本轮证据继续补查。')
+        : (review.decision==='accept'?'管理员已接受本轮交付。':'管理员已要求带着本轮证据继续补查。')}</p>}
     </section>}
 
     <CapabilityHistory calls={(detail.capabilityCalls??[]).filter(call=>!detail.plans?.length || detail.plans.some(plan=>plan.id===call.planId && Number(plan.version)===Number(detail.task.current_plan_version??plan.version)))}/>
-    {presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} allowFiles={Boolean(detail.intakeChatType) || detail.task.source_system === 'email'} onRespond={onRespondInteraction} />)}
+    {!autonomous && presentation.state === 'awaiting_user_input' && presentation.interactions.filter((interaction) => interaction.state === 'pending').map((interaction) => <InteractionCard key={interaction.id} interaction={interaction} allowFiles={Boolean(detail.intakeChatType) || detail.task.source_system === 'email'} onRespond={onRespondInteraction} />)}
 
     <section className="flow-section"><div className="section-title"><span>⌘</span><h3>编排执行流程</h3><span className="task-runtime">{presentation.nodes.filter((node) => node.runtime === 'Codex 运行时').length ? '包含 Codex 运行时节点' : '原生运行时'}</span></div><div className="phase-flow">{presentation.stages.map((stage, index) => <PhaseStage key={stage.key} stage={stage} terminal={index === presentation.stages.length - 1} currentTime={currentTime} />)}</div></section>
 
-    {!directAnswer && <section className="nodes-section"><div className="section-title"><span>♧</span><h3>智能体执行详情 <small>（{presentation.nodes.length} 个节点）</small></h3><button className="outline-button console-button" onClick={() => setConsoleOpen(true)}>打开实时控制台</button></div>{presentation.nodes.length ? <div className="nodes-table" role="table"><div className="node-head" role="row"><span>节点 / 智能体</span><span>能力</span><span>状态</span><span>执行时长</span><span>运行摘要</span></div>{presentation.nodes.map((node, index) => <NodeRow key={node.id || node.key} node={node} index={index} />)}</div> : <p className="empty-copy wide">{presentation.state === 'planning' ? '正在分析需求。' : '本任务没有已启动的智能体节点。'}</p>}</section>}
+    {!directAnswer && <section className="nodes-section"><div className="section-title"><span>♧</span><h3>智能体执行详情 <small>（{presentation.nodes.length} 个节点）</small></h3><button className="outline-button console-button" onClick={() => setConsoleOpen(true)}>打开实时控制台</button></div>{presentation.nodes.length ? <div className="nodes-table" role="table"><div className="node-head" role="row"><span>节点 / 智能体</span><span>能力</span><span>状态</span><span>执行时长</span><span>运行摘要</span></div>{presentation.nodes.map((node, index) => <NodeRow key={node.id || node.key} node={node} index={index} mode={mode} summary={summary(node.summary)} />)}</div> : <p className="empty-copy wide">{presentation.state === 'planning' ? '正在分析需求。' : '本任务没有已启动的智能体节点。'}</p>}</section>}
 
-    <ActivityTimeline key={detail.task.id} activities={presentation.activities} />
+    <ActivityTimeline key={detail.task.id} activities={presentation.activities} mode={mode} />
 
     {!directAnswer && <section className="outcomes-section"><div className="section-title"><span>▱</span><h3>资料、产物与质量结果</h3></div><div className="outcome-grid">
       <article><h4>任务资料</h4>{presentation.inputs.length ? <ul className="artifact-list">{presentation.inputs.map((input) => <li key={input.id}><span>▤</span><div><strong>{input.displayName}</strong><small>{sharedFiles ? '事务共享' : '任务私有'} · {input.sourceType === 'uploaded_file' ? '本地附件' : input.sourceType} · {formatBytes(input.sizeBytes)}</small></div><button className="outline-button" onClick={() => onDownloadInput(input)}>下载</button></li>)}</ul> : <p>本任务未附加资料。</p>}</article>
       <article><h4>交付产物</h4>{sharedFiles && <p className="tx-hint">生成文件自动共享给事务参与人。</p>}{presentation.artifacts.length ? <ArtifactList artifacts={presentation.artifacts} onDownload={onDownload} onPreview={onPreview} /> : <p>{presentation.answers.length || ['completed', 'accepted', 'awaiting_review'].includes(presentation.state) ? '本轮没有可下载的交付文件。' : `交付文件将在相应智能体完成后出现。${presentation.deliverables.length ? ` 预期交付：${presentation.deliverables.join('、')}。` : ''}`}</p>}
         {!!presentation.supportingArtifacts.length && <details className="supporting-artifacts"><summary>过程报告与参考文件（{presentation.supportingArtifacts.length}）</summary><p>执行与核验过程留档，可按需查看或下载。</p><ArtifactList artifacts={presentation.supportingArtifacts} onDownload={onDownload} onPreview={onPreview} /></details>}
       </article>
-      <article><h4>质量验收</h4>{presentation.quality ? <p><Status state={presentation.quality.passed === true ? 'accepted' : presentation.quality.passed === false ? 'failed' : presentation.quality.state} />{presentation.quality.summary}</p> : <p>质量智能体会在交付物生成后，依据本任务的验收标准进行检查。</p>}{canRework && <p>质检未通过，支持保留当前版本或带着质检意见返工。</p>}{presentation.risks.length > 0 && <ul className="risk-list">{presentation.risks.map((risk) => <li key={risk}>注意：{risk}</li>)}</ul>}</article>
+      <article><h4>质量验收</h4>{presentation.quality ? <p><Status state={presentation.quality.passed === true ? 'accepted' : presentation.quality.passed === false ? 'failed' : presentation.quality.state} />{summary(presentation.quality.summary)}</p> : <p>质量智能体会在交付物生成后，依据本任务的验收标准进行检查。</p>}{canRework && <p>质检未通过，支持保留当前版本或带着质检意见返工。</p>}{presentation.risks.length > 0 && <ul className="risk-list">{presentation.risks.map((risk) => <li key={risk}>注意：{risk}</li>)}</ul>}</article>
     </div></section>}
 
     <details className="debug-panel"><summary><span>〈/〉</span>开发者调试信息 <small>统一执行事件、协议事件、无敏感令牌的尝试记录和结构化结果</small></summary><div className="debug-grid"><DebugBlock title="统一执行事件" value={presentation.debug.activities} /><DebugBlock title="智能体协议事件" value={presentation.debug.events} /><DebugBlock title="执行尝试" value={presentation.debug.attempts} /><DebugBlock title="节点结果" value={presentation.debug.nodeResults} /></div></details>
@@ -554,7 +569,7 @@ function PhaseStage({ stage, terminal, currentTime }: { stage: WorkflowStage; te
   return <div className={`phase ${tone}`}><div className="phase-box"><span className="phase-icon">{tone === 'success' ? '✓' : tone === 'active' ? '◌' : tone === 'danger' ? '!' : tone === 'warning' ? '◷' : '○'}</span><div><strong>{stage.label}</strong><small>{stage.durationMs === undefined ? (stage.state === 'running' ? formatDuration(liveDuration ?? 0) : '等待中') : formatDuration(stage.durationMs)}</small></div></div>{!terminal && <span className="flow-arrow">→</span>}</div>;
 }
 
-function ActivityTimeline({ activities }: { activities: TaskPresentation['activities'] }) {
+function ActivityTimeline({ activities, mode }: { activities: TaskPresentation['activities']; mode?: string }) {
   // The presenter and live console keep chronological order.
   const newestFirst = activities.slice().reverse();
   return <section className="activity-section">
@@ -571,7 +586,7 @@ function ActivityTimeline({ activities }: { activities: TaskPresentation['activi
             </div>
             <div className="activity-content">
               <strong>{activity.message}</strong>
-              <span>{sourceName(activity.source)} · {stateName(activity.state)}{detail && ` · ${detail}`}</span>
+              <span>{sourceName(activity.source)} · {executionStateName(activity.state, mode)}{detail && ` · ${detail}`}</span>
             </div>
           </li>;
         })}
@@ -580,7 +595,7 @@ function ActivityTimeline({ activities }: { activities: TaskPresentation['activi
   </section>;
 }
 
-function NodeRow({ node, index }: { node: TaskPresentation['nodes'][number]; index: number }) {
+function NodeRow({ node, index, mode, summary }: { node: TaskPresentation['nodes'][number]; index: number; mode?: string; summary: string }) {
   const evidence = node.evidence.join('、');
   return <article className="node-row" role="row">
     <span className="node-name">
@@ -591,10 +606,10 @@ function NodeRow({ node, index }: { node: TaskPresentation['nodes'][number]; ind
       </span>
     </span>
     <span className="capability" title={node.capability}>{capabilityName(node.capability)}</span>
-    <span className={`node-status ${stateTone(node.state)}`}><Status state={node.state} />{node.stateLabel}</span>
+    <span className={`node-status ${stateTone(node.state)}`}><Status state={node.state} />{executionStateName(node.state, mode)}</span>
     <span className="node-runtime"><strong>{node.duration}</strong><small>{node.health}</small></span>
     <span className="node-summary">
-      <strong>{node.reason}</strong><small title={node.summary}>{node.summary}</small>
+      <strong>{node.reason}</strong><small title={summary}>{summary}</small>
       {evidence && <small className="evidence" title={evidence}>证据：{evidence}</small>}
     </span>
   </article>;
