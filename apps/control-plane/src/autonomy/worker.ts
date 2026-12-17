@@ -159,7 +159,8 @@ export class AutonomyWorker implements OnModuleDestroy {
       authorize:async db=>{if (await check(db,o)!=='awaiting_review') throw new ConflictException();}};
     if (result==='error') return this.fail(o,'ASSESSMENT_ERROR');
     if (!r.qualityFailed && (result==='accept'||result==='subjective')) {
-      if (result==='subjective') fence.note='仅独立审美偏好未能客观核实，已保留评价意见。';
+      const notes=[r.assessment.warning,result==='subjective'?'审美偏好未能客观核实。':''].filter(Boolean);
+      if (notes.length) fence.note='通过但有提醒。'+notes.join(' ');
       await this.tasks.approveTask(o.id,r.id,fence);
       return;
     }

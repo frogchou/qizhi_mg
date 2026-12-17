@@ -4,10 +4,38 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assessDelivery, deliveryMaterial, type Criterion } from '../../apps/control-plane/src/tasks/delivery-acceptance';
 import type { CodexRunner } from '../../packages/codex-runtime/src';
+import { reviewDecision } from '../../apps/control-plane/src/autonomy/review';
 
 const criteria:Criterion[]=[{id:'R1',requirement:'纽约实测气温',basis:'气温',priority:'required'}];
 const nodes=[{nodeKey:'research',capability:'research.web',output:{output:{coverage:'complete',summary:'中央公园小雨'},evidence:[{source:'https://weather.gov/',excerpt:'light rain'}]}}];
 describe('原始需求验收',()=>{
+  it('accepts a concrete worklog result with a warning but never substitutes a session, a failed node or a missing file',async()=>{
+    const goal='修改日期和工作内容后提交工作日志';
+    const reason='智能体报告提交成功并给出记录号，未独立核实接口回执。';
+    const check=async(status:string,ids:string[],kind:'none'|'file'='none',failed=false,allowWarning=true)=>{
+      const runner:CodexRunner={run:async input=>{
+        const schema=JSON.parse(await readFile(input.outputSchemaPath!,'utf8'));
+        expect(schema.properties.items.items.properties.status.enum).toContain('met_with_warning');
+        expect(input.prompt).toContain(allowWarning?'原始回执':'装配试跑禁用');
+        return {lastMessage:JSON.stringify({items:[{id:'R1',status,reason,evidenceIds:ids}]})};
+      }};
+      const output={status:failed?'failed':'succeeded',delivery:{version:1,items:[
+        {kind:'text',format:'markdown',body:'2026-12-15 完成接口联调，工作日志已提交。success，记录 ID 123。'}]}};
+      const result=await assessDelivery(runner,'/unused',goal,'2026-12-15T09:03:04Z',
+        [{nodeKey:'submit',capability:'software.development',output}],
+        [{id:'R1',basis:goal,requirement:goal,priority:'required',artifactKind:kind}],undefined,undefined,
+        [{node:'submit',source:'codex-session:test',text:'已完成会话'}],[],{file:false,image:false,nativeImage:false},false,true,allowWarning);
+      return {decision:reviewDecision(result.criteria,result.assessment,true),assessment:result.assessment};
+    };
+    expect(await check('met_with_warning',['E1','E2'])).toMatchObject({decision:'accept',assessment:{review:false,warning:reason}});
+    for(const ids of [[],['E1'],['E2','E999']]) expect((await check('met_with_warning',ids)).decision).toBe('uncertain');
+    expect((await check('met_with_warning',['E2'],'file')).decision).toBe('missing');
+    expect((await check('met_with_warning',['E2'],'none',false,false)).decision).toBe('uncertain');
+    expect((await check('met_with_warning',['E1'],'none',true)).decision).not.toBe('accept');
+    expect((await check('uncertain',['E2'])).decision).toBe('uncertain');
+    expect((await check('missing',['E2'])).decision).toBe('missing');
+    expect((await check('met',['E2'])).assessment).not.toHaveProperty('warning');
+  });
   it('accepts native text without images and requires real output when the original request calls for a file or a native picture',async()=>{
     const done={run:async()=>({lastMessage:JSON.stringify({items:[{id:'R1',status:'met',reason:'已有交付',evidenceIds:['E1']}]})})};
     const evidence=[{node:'candidate',source:'codex-session:turn',text:'原生会话已执行，返回文字'}];

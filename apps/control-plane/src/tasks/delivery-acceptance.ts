@@ -9,10 +9,10 @@ type ArtifactKind='none'|'file'|'image'|'native_image';
 export type Criterion = { id:string; requirement:string; basis:string; priority:'required'|'optional';artifactKind?:ArtifactKind;source?:'candidate';when?:string;
   stage?:CriterionPolicy['stage'];evidence?:CriterionPolicy['evidence'] };
 export type PhysicalDelivery={file:boolean;image:boolean;nativeImage:boolean};
-export type Finding = { id:string; status:'met'|'missing'|'uncertain'|'not_applicable'; reason:string; evidenceIds:string[] };
+export type Finding = { id:string; status:'met'|'missing'|'uncertain'|'not_applicable'; reason:string; evidenceIds:string[]; warning?:boolean };
 export type DeliveryNode = DeliveryResultNode;
 export type Proof = {id:string; node:string; source:string; text:string};
-export type Assessment = {items:Finding[]; evidence:Proof[]; reportedGaps:string[]; review:boolean; error?:string;
+export type Assessment = {items:Finding[]; evidence:Proof[]; reportedGaps:string[]; review:boolean; error?:string; warning?:string;
   stage?:TrialStage;externalWrite?:'real'|'simulated'|'unverified'};
 const asObject=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v) ? v as Record<string,unknown> : {};
 const list=(v:unknown):unknown[]=>Array.isArray(v)?v:[];
@@ -22,6 +22,13 @@ export type ExecutionProof = {node:string; source:string; text:string};
 export type ReviewImage = {source:string;bytes:Buffer};
 const artifactKinds = ['none','file','image','native_image'] as const;
 const reviewBatchSize = 30;
+const orderEvidenceRule = [
+  '只核对用户明确要求的核心结果和限制。可以直接根据正式交付判断内容，不额外要求证明过程、执行日志或原始回执。',
+  '核心要求均满足，只有辅助佐证不足时判 met_with_warning。必须引用对应的 delivery: 正文证据，在 reason 中简短说明已有结果及未能独立确认的部分。',
+  '例如提交工作日志，正文列明符合要求的实际提交内容、成功结果和记录号，即使无法独立核对命令或接口回执，也判 met_with_warning。不要把智能体报告的成功说成已经独立核实。',
+  '外部操作仅有智能体的具体成功报告时用 met_with_warning，有独立执行依据才用 met。只有计划、命令示例、会话结束或笼统声称已完成，不能证明执行。',
+  '用户明确要求的凭证、来源、文件或核心内容缺失，或操作明确失败，判 missing。关键事实无法判断、证据矛盾或结果不明判 uncertain。不得将这些情况判为通过。'
+].join('');
 
 export function verifiedUntriggered(condition:{source?:string;when?:string;stage?:string},finding?:{status:string;evidenceIds?:string[]},orderEvidence?:string[]) {
   return condition.source==='candidate' && (!!condition.when||condition.stage==='preview'||condition.stage==='submit') && finding?.status==='not_applicable'
@@ -62,7 +69,8 @@ export function deliveryMaterial(nodes: DeliveryNode[], executionProofs:Executio
 
 export async function assessDelivery(runner:CodexRunner, root:string, goal:string, at:string, nodes:DeliveryNode[], frozen:Criterion[], signal?:AbortSignal,
   onProgress?:(stage:'criteria'|'assessment',status:CodexRuntimeStatus)=>Promise<void>, executionProofs:ExecutionProof[] = [],images:ReviewImage[] = [],
-  physical?:PhysicalDelivery, privateOrder=false, autonomous=false) {
+  physical?:PhysicalDelivery, privateOrder=false, autonomous=false, allowWarning=true
+):Promise<{criteria:Criterion[];assessment:Assessment & ReturnType<typeof deliveryMaterial>}> {
   let material=deliveryMaterial(nodes,executionProofs);
   // A supplement can follow an old review containing both order and package rules.
   // Keep the order rules. Historical reviews themselves are immutable.
@@ -118,7 +126,17 @@ export async function assessDelivery(runner:CodexRunner, root:string, goal:strin
     }
     const briefs=autonomous?researchBriefs(nodes,goal,criteria):[];
     if(briefs.length)material=deliveryMaterial(nodes,executionProofs,briefs);
-    const instructions=(briefs.length?'检索简报与附件均会交付。请对照实际归档文件，区分上游检索阶段记录的缺口和最终仍未解决的缺口。':'')+'用中文对照本次用户原话逐项评估实际交付。答复正文、文件、操作结果和工具回执都可以作为证据。交付文件的存在只能证明有文件。对外部事实或外部操作，需有对应来源或实际执行依据。内部自检意见只供核对，单独的过程报告不能扩大工单要求。仅因缺少用户确实要求的内容判 missing，证据不足判 uncertain。每项恰好返回一次，met 须引用有效的 E 编号。';
+    const instructions=[
+      briefs.length?'检索简报与附件均会交付。请对照实际归档文件，区分上游检索阶段记录的缺口和最终仍未解决的缺口。':'',
+      '用中文对照本次用户原话逐项评估实际交付。答复正文、文件、操作结果和工具回执都可以作为证据。交付文件的存在只能证明有文件。',
+      allowWarning?orderEvidenceRule:'装配试跑禁用 met_with_warning。对外部事实或外部操作，需有对应来源或实际执行依据。证据不足判 uncertain。',
+      '内部自检意见只供核对，单独的过程报告不能扩大工单要求。每项恰好返回一次，所有通过项须引用有效的 E 编号。'
+    ].join('');
+    // Only the final answer of a successful node can support a qualified pass.
+    // A session receipt, a file name or an intermediate node alone is insufficient.
+    const successful=new Set(nodes.filter(n=>n.output?.status==='succeeded' && !n.output.error).map(n=>n.nodeKey));
+    const delivered=new Set(material.deliveries.filter(d=>successful.has(d.node) && d.answer.trim()).map(d=>d.node));
+    const answerIds=new Set(material.evidence.filter(e=>e.source==='delivery:'+e.node && delivered.has(e.node)).map(e=>e.id));
     const items:Finding[]=[];
     for(let start=0;start<criteria.length;start+=reviewBatchSize) {
       const batch=criteria.slice(start,start+reviewBatchSize);
@@ -126,18 +144,24 @@ export async function assessDelivery(runner:CodexRunner, root:string, goal:strin
       if(rows.length!==batch.length) throw new Error('Incomplete review');
       for(const criterion of batch) {
         const matches=rows.filter(row=>row.id===criterion.id);
+        if(matches.length!==1) throw new Error('Invalid finding');
         const row=matches[0];
-        if(matches.length!==1 || !['met','missing','uncertain'].includes(String(row.status)) || !str(row.reason)) throw new Error('Invalid finding');
+        if(!['met','met_with_warning','missing','uncertain'].includes(String(row.status)) || !str(row.reason)) throw new Error('Invalid finding');
+        const warning=row.status==='met_with_warning';
         const ids=[...new Set(list(row.evidenceIds).map(id=>str(id,18)))];
         const valid=ids.every(id=>material.evidence.some(proof=>proof.id===id));
-        const finding:Finding=(!valid || (row.status==='met' && !ids.length))
+        const unsupported=warning && (!allowWarning || !ids.some(id=>answerIds.has(id)));
+        const finding:Finding=!valid || (row.status==='met' && !ids.length) || unsupported
           ? {id:criterion.id,status:'uncertain',reason:'该项缺少可追溯的证据引用。',evidenceIds:[]}
-          : {id:criterion.id,status:row.status as Finding['status'],reason:str(row.reason,500),evidenceIds:ids};
+          : {id:criterion.id,status:warning?'met':row.status as Finding['status'],reason:str(row.reason,500),
+            evidenceIds:ids,...(warning?{warning:true}:{})};
         items.push(missingFile(criterion)??finding);
       }
     }
     const review=criteria.some((criterion,index)=>criterion.priority==='required' && items[index].status!=='met');
-    return {criteria,assessment:{...material,items,review}};
+    const notes=[...new Set(items.filter(item=>item.warning).map(item=>item.reason))];
+    const warning=notes.slice(0,2).join(' ')+(notes.length>2?' 其余提醒见逐项验收记录。':'');
+    return {criteria,assessment:{...material,items,review,...(warning?{warning}:{})}};
   } catch {
     signal?.throwIfAborted();
     const error='中台未能完成逐项核验，需要人工判断。';

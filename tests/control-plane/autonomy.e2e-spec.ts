@@ -38,8 +38,9 @@ beforeAll(async()=>{
   await db.dropDatabase();
   await db.runMigrations();
   app=await NestFactory.create<NestFastifyApplication>(AppModule.register({
-    acceptanceRunner:{run:async({outputSchemaPath})=>({lastMessage:JSON.stringify({items:
+    acceptanceRunner:{run:async({outputSchemaPath,prompt})=>({lastMessage:JSON.stringify({items:
       outputSchemaPath?.includes('criteria')?[{basis:'整理简报',priority:'required'}]:
+        prompt.includes('简报已提交，记录编号123')?[{id:'R1',status:'met_with_warning',reason:'未独立核实提交回执。',evidenceIds:['E1']}]:
         [{id:'R1',status:'met',reason:'有实际正文',evidenceIds:['E1']}]})})},
     dataSource:db,adminTokenHash:hash(randomUUID()),nodeManager:{requestSelfCheck:vi.fn(),syncReadyVersion:vi.fn()},
     taskRuntime:{workspaceRoot:join(root,'work'),datasetIds:['mine','other'],ragflowBaseUrl:'',ragflowApiKey:''}
@@ -488,6 +489,40 @@ it('permits a subjective judgement with an actual artifact but preserves uncerta
   expect((await get(user,'/v1/factory/quality?taskId='+aesthetic)).json().items[0])
     .toMatchObject({acceptedBy:'automatic',verdict:'uncertain'});
   expect(await task(mixed)).toMatchObject({state:'failed',autonomy_failure_code:'UNCERTAIN_DELIVERY'});
+});
+
+it.each([autonomous,desktop,{...desktop,acceptanceMode:'human_review'}])('keeps acceptance warnings and respects the original mode %j',async body=>{
+  const user=await owner(),current=await runningResearch(user,body);
+  await current.finish({output:{text:'简报已提交，记录编号123'}});
+  await advance(current.id);
+  await worker.runOnce();
+  const manual=body.acceptanceMode==='human_review';
+  const detail=(await get(user,'/v1/tasks/'+current.id)).json();
+  expect(detail.task.state).toBe(manual?'awaiting_review':'accepted');
+  expect(detail.acceptanceRounds).toMatchObject([{assessment:{warning:'未独立核实提交回执。',review:false}}]);
+  if(!manual) {
+    const events=await db.query("SELECT message FROM task_activity_events WHERE task_id=$1 AND state='accepted'",[current.id]);
+    expect(events.some((e:{message:string})=>e.message.includes('通过但有提醒。未独立核实提交回执。'))).toBe(true);
+  }
+});
+
+it('includes the actual warning in a scheduled delivery without mislabeling it as aesthetic',async()=>{
+  const user=await owner(),schedules=app.get(ScheduleWorker);
+  await db.query('INSERT INTO email_bindings(token_id,address) VALUES($1,$2)',[user.id,user.id+'@example.org']);
+  const created=await post(user,'/v1/schedules',{goal:'整理简报',cron:'0 10 * * *',channels:['email']});
+  const id=created.json().id;
+  await db.query("UPDATE order_schedules SET next_at=date_trunc('minute',now()) WHERE id=$1",[id]);
+  await schedules.runOnce();
+  const [run]=await db.query('SELECT * FROM schedule_runs WHERE schedule_id=$1',[id]);
+  const reviewId=await review(run.task_id,'met');
+  await db.query("UPDATE task_acceptance_rounds SET assessment=assessment||$2::jsonb WHERE id=$1",[reviewId,{warning:'未独立核实提交回执。'}]);
+  await worker.runOnce();
+  await schedules.runOnce();
+  await schedules.runOnce();
+  const rows=await db.query('SELECT data FROM email_outbox WHERE event_key=$1',['schedule:'+run.id]);
+  expect(rows).toHaveLength(1);
+  expect(rows[0].data.markdown).toContain('通过但有提醒。未独立核实提交回执。');
+  expect(rows[0].data.markdown).not.toContain('审美');
 });
 
 it('forces scheduled runs into autonomy and delivers a specific failure reason once',async()=>{

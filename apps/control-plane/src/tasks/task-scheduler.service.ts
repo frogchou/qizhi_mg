@@ -232,11 +232,14 @@ export class TaskSchedulerService {
       await this.activities?.append({taskId:task.id,kind:'acceptance_progress',state:task.state,source:'control_plane',
         message: status.state === 'started' ? `中台开始${action}。` : `中台仍在${action}，本步骤已用 ${seconds} 秒。`,
         detail:{round,stage,runtime:'codex',elapsedMs:status.elapsedMs,outputReceived:status.outputReceived}});
-    },executionProofs,trial?.reviewImages,trial?.physical,!!task.transactionId || task.sourceSystem==='feishu' || task.sourceSystem==='email',task.executionMode==='fully_autonomous');
+    },executionProofs,trial?.reviewImages,trial?.physical,!!task.transactionId || task.sourceSystem==='feishu' || task.sourceSystem==='email',
+      task.executionMode==='fully_autonomous',!task.isAssemblyTrial);
     // Autonomous orders always pass the durable assessment to the worker, including revisions.
     const autonomous=task.executionMode==='fully_autonomous';
     const state=autonomous || assessment.review || task.acceptanceMode==='human_review' || task.revisionNumber>0 ? 'awaiting_review':'accepted';
-    const message=autonomous?'已完成逐项核验，中台正在自主处理结果。':state==='accepted'?'中台已核实原始需求的必需项。':'已保留当前交付和逐项核验记录，等待验收。';
+    const message=autonomous?'已完成逐项核验，中台正在自主处理结果。':state==='accepted'
+      ? (assessment.warning?'通过但有提醒。'+assessment.warning:'中台已核实原始需求的必需项。')
+      :'已保留当前交付和逐项核验记录，等待验收。';
     signal.throwIfAborted();
     const saved=await this.dataSource.transaction(async manager=>{
       // A fast provider can finish while the dispatcher that observed "planned" is still closing the launch.

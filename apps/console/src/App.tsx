@@ -24,7 +24,7 @@ type RespondToInteraction = (interactionId: string, response: Record<string, unk
 type ReviewRound = {
   id:string; round:number; decision:string|null; revision_number?:number;
   criteria:Array<{id:string;requirement:string;priority:string;basis:string}>;
-  assessment:{items:Array<{id:string;status:string;reason:string;evidenceIds:string[]}>;reportedGaps:string[];error?:string;evidence:Array<{id:string;source:string;text:string}>};
+  assessment:{items:Array<{id:string;status:string;reason:string;evidenceIds:string[];warning?:boolean}>;warning?:string;reportedGaps:string[];error?:string;evidence:Array<{id:string;source:string;text:string}>};
 };
 type TaskDetail = {
   isAssemblyTrial?: boolean;
@@ -480,6 +480,8 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
     </header>
 
     {failure && <p className="notice" role="status"><strong>执行失败 · {failure}</strong></p>}
+    {presentation.state==='accepted' && review?.assessment.warning &&
+      <p className="notice" role="status"><strong>通过但有提醒</strong>　{review.assessment.warning}</p>}
     {!autonomous && presentation.state === 'failed' && retryApi && onRetried && <RetryFailedNode key={detail.task.id} taskId={detail.task.id}
       nodes={detail.nodes} attempts={detail.attempts} api={retryApi} onRetried={onRetried} />}
 
@@ -498,7 +500,7 @@ export function ExecutionPanel({ detail, retryApi, onRetried, onSupplement, onSt
       {review.criteria.map(c=>{
         const item=review.assessment.items.find(i=>i.id===c.id);
         return <div key={c.id}><strong>{c.priority==='required'?'必需':'补充'} · {c.requirement}</strong>
-        <p>{item?.status==='met'?'已满足':item?.status==='missing'?'缺少资料':'待核实'} — {item?.reason}</p>
+        <p>{item?.warning?'已满足（有提醒）':item?.status==='met'?'已满足':item?.status==='missing'?'缺少资料':'待核实'} — {item?.reason}</p>
         <small>需求依据：{c.basis}</small>
         {item?.evidenceIds.map(id=>{const proof=review.assessment.evidence.find(e=>e.id===id);return proof && <details key={id}><summary>查看证据 {id}</summary><p>{proof.source}</p><p>{proof.text}</p></details>})}</div>;
       })}

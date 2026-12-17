@@ -89,12 +89,13 @@ export class ScheduleWorker implements OnModuleDestroy {
   private publish(id:string) {
     return this.db.transaction(async db=>{
       const [r]=await db.query(`SELECT r.*,s.owner_id,t.state,t.autonomy_failure_message,
-          t.execution_mode='fully_autonomous' AND EXISTS (SELECT 1 FROM task_acceptance_rounds a
-            WHERE a.task_id=t.id AND a.revision_number=t.revision_number AND a.decision='accept'
-              AND a.assessment->>'review'='true') AS subjective
+          accepted.assessment->>'warning' AS warning, accepted.assessment->>'review'='true' AS subjective
         FROM schedule_runs r
         JOIN order_schedules s ON s.id=r.schedule_id
         JOIN tasks t ON t.id=r.task_id AND t.owner_token_id=s.owner_id AND t.source_system='scheduled'
+        LEFT JOIN LATERAL (SELECT a.assessment FROM task_acceptance_rounds a
+          WHERE a.task_id=t.id AND a.revision_number=t.revision_number AND a.decision='accept'
+            AND t.execution_mode='fully_autonomous' AND t.state='accepted' ORDER BY a.round DESC LIMIT 1) accepted ON true
         WHERE r.id=$1 AND r.processed_at IS NULL FOR UPDATE OF r SKIP LOCKED FOR SHARE OF t`,[id]);
       if (!r || !terminal[r.state]) return;
       const dest=await destinations(db,r.owner_id);
@@ -105,7 +106,8 @@ export class ScheduleWorker implements OnModuleDestroy {
         const subject='栖知定时工单 · '+terminal[r.state];
         const reason=r.autonomy_failure_message ?? (r.state==='failed'?'工单执行未完成，请查看工单中的节点记录。':
           r.state==='planning_failed'?'中台未能生成可执行的计划，请检查工单要求及可用能力。':'');
-        const body=[subject,'工单 '+r.task_id,reason,r.subjective?'已通过自主验收，审美偏好未能客观核实。':'',...(result?.answers.map(a=>a.body)??[]),
+        const notes=[r.warning,r.subjective?'审美偏好未能客观核实。':''].filter(Boolean);
+        const body=[subject,'工单 '+r.task_id,reason,notes.length?'通过但有提醒。'+notes.join(' '):'',...(result?.answers.map(a=>a.body)??[]),
           result?.files.length?'交付文件请在控制台下载：'+result.files.map(f=>f.filename).join('、'):'',
           '请在栖知控制台的「定时任务 → 执行记录」查看详情。此通知无需回复。'].filter(Boolean).join('\n\n');
         if (email && dest.address)
