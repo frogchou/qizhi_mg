@@ -120,6 +120,7 @@ describe('CodexPlannerService', () => {
     expect('timeoutMs' in invocation).toBe(false);
     expect(prompt).not.toContain('document.write');
     expect(prompt).toContain('绑定目标必须同时出现在 input 中并以 [] 初始化');
+    expect(prompt).toContain('省略 artifactPath 表示传递该上游节点交付的全部文件');
     expect(prompt).toContain('由它在写作中按需多轮检索');
     expect(prompt).toContain('taskInputBindings');
     expect(prompt).toContain('节点分工中的前提须有来源');

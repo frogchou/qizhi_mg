@@ -208,6 +208,8 @@ describe('Agent Protocol v1', () => {
     };
 
     expect(validateTaskPlan(plan, catalog).nodes[1]).toMatchObject({ agentId: 'quality-management', capability: 'quality.define_and_verify' });
+    plan.nodes[1].inputBindings![0].format = 'evidence_markdown';
+    expect(() => validateTaskPlan(plan, catalog)).toThrow(/artifact_paths/);
   });
 
   it('rejects malformed input bindings at the protocol boundary', () => {

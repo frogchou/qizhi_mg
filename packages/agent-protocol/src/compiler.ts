@@ -41,9 +41,14 @@ export function validateTaskPlan(input: unknown, catalog: ReadyCapability[]): Co
         throw new TaskPlanValidationError(`Input binding ${binding.target} must target an array declared in the node input.`);
       }
       if (binding.source === 'artifact') {
+        if (binding.format !== 'artifact_paths') {
+          throw new TaskPlanValidationError('File bindings must use artifact_paths. Omit artifactPath to grant all returned files.');
+        }
         if (binding.artifactPath && (isAbsolute(binding.artifactPath) || normalize(binding.artifactPath).split(/[\\/]+/).includes('..'))) {
           throw new TaskPlanValidationError('Artifact path must be a contained relative path.');
         }
+      } else if (binding.format !== 'evidence_markdown') {
+        throw new TaskPlanValidationError('Evidence bindings must use evidence_markdown.');
       } else if (binding.artifactPath) {
         throw new TaskPlanValidationError('Evidence binding must not include an artifact path.');
       }

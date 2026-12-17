@@ -1,7 +1,8 @@
+import { copyArtifact, selectArtifacts, UpstreamFileError, writeInput } from './upstream-files.js';
 import { archiveFailureMessage } from '../../../../packages/agent-protocol/src/delivery.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import type { DataSource } from 'typeorm';
 
 import type { CompiledTaskPlan, TaskEnvelope } from '../../../../packages/agent-protocol/src/index.js';
@@ -459,7 +460,7 @@ export class TaskSchedulerService {
       await this.sessions.append(task.id, { kind: 'node_launch_failed', message: `无法启动 ${node.capability}：${message}`, detail: { nodeKey: node.nodeKey } });
       await this.activities?.append({ taskId: task.id, kind: 'agent_launch_failed', state: 'failed', message: `无法启动智能体 ${node.capability}：${message}`, detail: { nodeKey: node.nodeKey, agentId: node.agentId, agentVersion: node.agentVersion }, source: 'control_plane' });
       if (node.parentId) await this.advance(task.id);
-      else await this.finishTask(task, 'failed', `智能体 ${node.capability} 未能启动，任务已停止。`);
+      else await this.finishTask(task, 'failed', error instanceof UpstreamFileError ? message : `智能体 ${node.capability} 未能启动，任务已停止。`);
     }
   }
 
@@ -469,41 +470,35 @@ export class TaskSchedulerService {
     if (!agent) throw new Error(`Node ${node.nodeKey} is missing from compiled plan.`);
     const input = structuredClone(node.input);
     const artifactInputs:NonNullable<TaskEnvelope['artifactInputs']> = [...(node.callFiles??[])];
-    for (const binding of agent.inputBindings ?? []) {
+    const upstream = agent.inputBindings ?? [];
+    const granted = new Set<string>();
+    for (const binding of upstream) {
       const source = byKey.get(binding.fromNode);
-      if (!source?.output) throw new Error(`Binding source ${binding.fromNode} has no durable result.`);
-      const inputDirectory = join(node.workspacePath, 'input');
-      await mkdir(inputDirectory, { recursive: true });
+      if (!source?.output) throw new UpstreamFileError(binding,'上游还没有可用的交付结果。');
+      const grant = (file: typeof artifactInputs[number]) => {
+        artifactInputs.push(file);
+        appendInput(input,binding.target,file.path);
+      };
+      const identity = (path:string) => JSON.stringify([binding.target,binding.fromNode,binding.source,path]);
       if (binding.source === 'evidence') {
+        if (granted.has(identity(''))) continue;
         const evidence = array(source.output.evidence);
-        const path = join(inputDirectory, `${safeFile(binding.target)}-from-${safeFile(source.nodeKey)}.md`);
         const fallback = !evidence.length && task.executionMode==='fully_autonomous'
           ? await boundDelivery(this.dataSource,this.workspaces,task.id,source) : undefined;
-        const content = fallback ?? evidenceMarkdown(evidence);
-        await writeFile(path, content, 'utf8');
-        artifactInputs.push({target:binding.target,path:relative(node.workspacePath,path),sha256:createHash('sha256').update(content).digest('hex')});
-        appendInput(input, binding.target, relative(node.workspacePath, path));
+        // A native agent can deliver files with no structured evidence. Do not
+        // attach a misleading "no evidence" note alongside those files.
+        if (!evidence.length && !fallback && upstream.some(other => other.source === 'artifact'
+          && other.fromNode === binding.fromNode && other.target === binding.target)) continue;
+        grant(await writeInput(binding,node.workspacePath,'evidence.md',fallback ?? evidenceMarkdown(evidence)));
+        granted.add(identity(''));
       } else {
-        const artifacts = array(source.output.artifacts).filter((item) => typeof object(item).path === 'string');
-        const exact = artifacts.find(item => object(item).path === binding.artifactPath);
-        const named = binding.artifactPath && basename(binding.artifactPath)===binding.artifactPath
-          ? artifacts.filter(item => basename(String(object(item).path))===binding.artifactPath) : [];
-        const artifact = binding.artifactPath ? exact ?? (named.length===1?named[0]:undefined) : artifacts.length===1 ? artifacts[0] : undefined;
-        if (!artifact || typeof object(artifact).path !== 'string') {
-          const expected = binding.artifactPath
-            ? `artifact ${binding.artifactPath}`
-            : 'exactly one artifact because no artifactPath was declared';
-          throw new Error(`Binding source ${binding.fromNode} did not return ${expected}.`);
+        if (!source.workspacePath) throw new UpstreamFileError(binding,'上游缺少工作目录。');
+        for (const file of selectArtifacts(binding,source.output.artifacts,source.output.delivery)) {
+          const key = identity(file.path);
+          if (granted.has(key)) continue;
+          grant(await copyArtifact(binding,file,source.workspacePath,node.workspacePath));
+          granted.add(key);
         }
-        if (!source.workspacePath) throw new Error(`Binding source ${binding.fromNode} has no workspace.`);
-        const sourcePath = containedPath(source.workspacePath, object(artifact).path as string);
-        const destination = join(inputDirectory, `${safeFile(binding.target)}-from-${safeFile(source.nodeKey)}-${safeFile(basename(sourcePath))}`);
-        const bytes = await readFile(sourcePath);
-        const sha256 = createHash('sha256').update(bytes).digest('hex');
-        if (sha256!==object(artifact).sha256) throw new Error('上游制品已改变，校验不通过。');
-        await writeFile(destination,bytes);
-        artifactInputs.push({target:binding.target,path:relative(node.workspacePath,destination),sha256});
-        appendInput(input, binding.target, relative(node.workspacePath, destination));
       }
     }
     const taskInputs = new Map<string, NonNullable<TaskEnvelope['taskInputs']>[number]>();
@@ -636,7 +631,6 @@ function object(value: unknown): Record<string, unknown> { return value && typeo
 function array(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
 function appendInput(input: Record<string, unknown>, target: string, value: string): void { input[target] = [...new Set([...(Array.isArray(input[target]) ? input[target] as unknown[] : []),value])]; }
 function safeFile(value: string): string { return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'value'; }
-function containedPath(root: string, child: string): string { if (!child || isAbsolute(child)) throw new Error('Agent artifact path must be relative.'); const resolved = resolve(root, child); if (relative(root, resolved).startsWith('..') || isAbsolute(relative(root, resolved))) throw new Error('Agent artifact path escapes its workspace.'); return resolved; }
 function evidenceMarkdown(evidence: unknown[]): string { return evidence.map((item, index) => { const value = object(item); return `## 证据 ${index + 1}\n来源：${String(value.source ?? 'unknown')}\n\n${String(value.excerpt ?? '')}\n`; }).join('\n') || '# 未检索到可用证据\n'; }
 function quoteEnvironment(value: string): string { return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '')}"`; }
 function publicMessage(error: unknown): string { return (error instanceof Error ? error.message : '未知错误').replace(/\s+/g, ' ').slice(0, 1_000); }

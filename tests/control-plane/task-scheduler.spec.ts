@@ -48,6 +48,45 @@ async function environment(plan: unknown = compiledPlan()) {
 }
 
 describe('TaskSchedulerService', () => {
+  it('passes all declared files, even with matching basenames, without an empty evidence placeholder', async () => {
+    const plan = compiledPlan();
+    const ppt = plan.nodes.find(n => n.id === 'create-presentation')!;
+    const artifact = { target:'referenceMaterials', fromNode:'retrieve-background', source:'artifact', format:'artifact_paths' };
+    ppt.inputBindings = [ppt.inputBindings![0], artifact, artifact];
+    const { scheduler, launcher } = await environment(plan);
+    await scheduler.advance('task-438c');
+    const root = (await nodesForTask()).find(n => n.node_key === 'retrieve-background')!.workspace_path;
+    const files = ['脚本/介绍.md', '出处/介绍.md', '原文.txt'];
+    for (const file of [...files, '未声明.txt']) {
+      await mkdir(dirname(join(root,file)),{recursive:true});
+      await writeFile(join(root,file),file);
+    }
+    await completeNode('retrieve-background',{evidence:[],artifacts:files.map(path => ({path,sha256:sha256(path)}))});
+    await completeNode('retrieve-milestones',{evidence:[],artifacts:[]});
+    await scheduler.advance('task-438c');
+    expect(launcher.startInstance).toHaveBeenCalledTimes(3);
+    const downstream = (await nodesForTask()).find(n => n.node_key === 'create-presentation')!;
+    const paths:string[] = downstream.input.referenceMaterials;
+    expect(paths).toHaveLength(4);
+    expect(await Promise.all(paths.slice(0,3).map(p => readFile(join(downstream.workspace_path,p),'utf8')))).toEqual(files);
+  });
+
+  it('does not launch a downstream agent if any selected file fails verification',async () => {
+    const plan = compiledPlan();
+    plan.nodes.find(n => n.id === 'create-presentation')!.inputBindings = [
+      {target:'referenceMaterials',fromNode:'retrieve-background',source:'artifact',format:'artifact_paths'},
+    ];
+    const { scheduler, launcher, activities } = await environment(plan);
+    await scheduler.advance('task-438c');
+    const root = (await nodesForTask()).find(n => n.node_key === 'retrieve-background')!.workspace_path;
+    await writeFile(join(root,'a.md'),'a');
+    await writeFile(join(root,'b.txt'),'changed');
+    await completeNode('retrieve-background',{evidence:[],artifacts:[{path:'a.md',sha256:sha256('a')},{path:'b.txt',sha256:sha256('b')}]});
+    await completeNode('retrieve-milestones',{evidence:[],artifacts:[]});
+    await scheduler.advance('task-438c');
+    expect(launcher.startInstance).toHaveBeenCalledTimes(2);
+    expect(activities.append).toHaveBeenCalledWith(expect.objectContaining({kind:'task_failed',message:expect.stringMatching(/资料传递.*b.txt.*校验/)}));
+  });
   it('drains outstanding starts before stopping both units and keeps later dispatches idle', async () => {
     const { scheduler, launcher } = await environment();
     let release!: () => void;
