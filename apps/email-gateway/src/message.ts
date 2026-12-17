@@ -6,6 +6,7 @@ import MarkdownIt from 'markdown-it';
 import nodemailer from 'nodemailer';
 import type { DKIMVerifyOptions } from 'mailauth/lib/types';
 import { mailboxAddress } from '../../../packages/email-address.js';
+import { isReviewReply, quotedReview, stripHistory, type ReviewQuote } from '../../../packages/email-review.js';
 
 export { mailboxAddress };
 
@@ -22,6 +23,7 @@ export interface IncomingMail {
   text: string;
   messageId: string;
   references: string[];
+  reviewQuote?: ReviewQuote;
   receivedAt: string;
   verifiedSender: boolean;
   attachments: MailAttachment[];
@@ -150,46 +152,31 @@ async function verifiedSender(raw: Buffer, mail: ParsedMail, from: string, optio
   }
 }
 
-const mobileSignature = /^(?:sent from my (?:iphone|ipad|android(?: device)?)|发自我的\s*(?:iphone|ipad|安卓手机)|从我的\s*(?:iphone|ipad)\s*发送|发自网易邮箱大师|(?:get|获取)\s*outlook\s+for\s+(?:ios|android)(?:\s*[\[<]https?:\/\/[^\s]+[\]>])?)[.。!！]?$/i;
+function htmlBody(html: string, isReply: boolean, limits: MessageLimits): string {
+  const mark = randomUUID();
+  const history = 'original-' + mark, truncated = 'truncated-' + mark;
+  const ignore = ['.gmail_quote', '.gmail_attr', '.moz-cite-prefix', '.gmail_signature', '#AppleMailSignature', '#Signature', '#signature'];
+  const quoteSelectors = isReply ? [
+    ...ignore.map(selector => ({selector, format:'skip'})),
+    {selector:'blockquote[type=cite]', format:'blockString', options:{string:'>'}},
+    ...['#divRplyFwdMsg','#x_divRplyFwdMsg'].map(selector => ({selector, format:'blockString', options:{string:history}})),
+  ] : [];
+  const converted = convert(html, {
+    wordwrap:false, limits:{maxInputLength:limits.maxMessageBytes, maxDepth:128, ellipsis:truncated},
+    selectors:[{selector:'img', format:'skip'}, ...quoteSelectors],
+  });
+  if (converted.includes(truncated)) throw new RangeError('HTML structure exceeds parsing limit');
+  return converted.split(history, 1)[0].trim();
+}
 
-function readBody(mail: ParsedMail, isReply: boolean, limits: MessageLimits): string {
-  let text = mail.text?.trim() ?? '';
-  if (!text && mail.html) {
-    const mark = randomUUID();
-    const history = 'original-' + mark, truncated = 'truncated-' + mark;
-    const ignore = ['.gmail_quote', '.gmail_attr', '.moz-cite-prefix', '.gmail_signature', '#AppleMailSignature', '#Signature', '#signature'];
-    const quoteSelectors = isReply ? [
-      ...ignore.map(selector => ({selector, format:'skip'})),
-      {selector:'blockquote[type=cite]', format:'blockString', options:{string:'>'}},
-      ...['#divRplyFwdMsg','#x_divRplyFwdMsg'].map(selector => ({selector, format:'blockString', options:{string:history}})),
-    ] : [];
-    const converted = convert(mail.html, {
-      wordwrap:false, limits:{maxInputLength:limits.maxMessageBytes, maxDepth:128, ellipsis:truncated},
-      selectors:[{selector:'img', format:'skip'}, ...quoteSelectors],
-    });
-    if (converted.includes(truncated)) throw new RangeError('HTML structure exceeds parsing limit');
-    text = converted.split(history, 1)[0].trim();
-  }
-  if (!isReply) return text;
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  const kept: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (/^--[ \u00a0]$/.test(lines[i]) || (line.length < 512 && mobileSignature.test(line))) break;
-    if (/^>/.test(line)) continue;
-    if (line.length < 2048 && /^(?:On .+ wrote:|在.+写道[：:]|.+于.+写道[：:])$/i.test(line) &&
-        /^\s*>/.test(lines.slice(i + 1, i + 4).join('\n'))) continue;
-    const labelledHistory = /^[-_]{2,}\s*(?:original message|原始邮件|邮件原文|原邮件)\s*[-_]{2,}$/i.test(line);
-    if (labelledHistory || /^[-_]{4,}$/.test(line)) {
-      const headers = lines.slice(i + 1, i + 10).map(next => next.trim()).filter(Boolean);
-      if (labelledHistory && headers.filter(next => /^(?:From|Sent|To|Subject|发件人|发送时间|收件人|主题)\s*[：:]/i.test(next)).length >= 2) break;
-      if (/^(?:From|发件人|寄件者)\s*[：:]/i.test(headers[0] ?? '') &&
-          headers.some(next => /^(?:Sent|Date|发送时间|傳送時間|寄件日期)\s*[：:]/i.test(next)) &&
-          headers.some(next => /^(?:To|Subject|收件人|收件者|主题|主旨)\s*[：:]/i.test(next))) break;
-    }
-    kept.push(lines[i]);
-  }
-  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+function readBody(mail:ParsedMail, isReply:boolean, limits:MessageLimits):Pick<IncomingMail,'text'|'reviewQuote'> {
+  const plain = mail.text?.trim();
+  const source = plain || (mail.html ? htmlBody(mail.html, isReply, limits) : '');
+  const text = isReply ? stripHistory(source) : source;
+  if (!isReviewReply(text)) return {text};
+  // Quoted text is a lookup hint only. Never take the user's decision from a hidden HTML part.
+  const reviewQuote = quotedReview(!plain && isReply && mail.html ? htmlBody(mail.html, false, limits) : source);
+  return reviewQuote ? {text:isReply ? text : stripHistory(source), reviewQuote} : {text};
 }
 
 function safeFilename(filename: string | undefined, fallback: string): string {
@@ -242,18 +229,18 @@ export async function parseIncoming(raw: Buffer, options: ParseOptions): Promise
   }
   const references = replyReferences(parsed);
   const isReply = references.length > 0 || /^\s*(?:re|回复|答复|回覆)\s*[：:]/i.test(subject);
-  let text: string;
-  try {text = readBody(parsed, isReply, limits);}
+  let body: Pick<IncomingMail,'text'|'reviewQuote'>;
+  try {body = readBody(parsed, isReply, limits);}
   catch (error) {
     await options.reject?.(error instanceof RangeError ? 'too-large' : 'invalid', identity);
     return null;
   }
-  if (text.length > 1_000_000 || /[\r\n\x00]/.test(subject) || text.includes('\x00')) {
-    await options.reject?.(text.length > 1_000_000 ? 'too-large' : 'invalid', identity);
+  if (body.text.length > 1_000_000 || /[\r\n\x00]/.test(subject) || body.text.includes('\x00')) {
+    await options.reject?.(body.text.length > 1_000_000 ? 'too-large' : 'invalid', identity);
     return null;
   }
   return {
-    from, subject, references, text, receivedAt:options.receivedAt,
+    from, subject, references, ...body, receivedAt:options.receivedAt,
     messageId:identity.messageId ?? '<' + createHash('sha256').update(raw).digest('hex') + '@inbound.invalid>',
     verifiedSender:await verifiedSender(raw, parsed, from, options),
     attachments:parsed.attachments.map((file, i) => ({

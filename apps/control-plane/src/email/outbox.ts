@@ -6,6 +6,7 @@ import {canDeliverScheduled} from '../schedules/delivery-access.js';
 import {EmailBindings,resolveEmailBinding} from './bindings.js';
 import {EmailOrders} from './orders.js';
 import {envelopeHash,mailHash,noticeParts,queueMail,replySubject,type MailEnvelope,type QueueRow} from './mail-queue.js';
+import {isApproval,stripHistory} from '../../../../packages/email-review.js';
 
 type Prepared={mail:MailEnvelope;deliveryHash?:string};
 const configuredLimit=Number(process.env.MG_EMAIL_ATTACHMENT_BUDGET_BYTES);
@@ -51,10 +52,21 @@ export class EmailOutbox {
     }
     if((await resolveEmailBinding(this.db,r.to_address))?.id!==r.binding_id)return null;
     if(r.kind==='challenge'){
-      const [p]=await this.db.query(`SELECT payload FROM email_inbox WHERE message_key=$1 AND binding_id=$2 AND state='confirmation'
+      const [p]=await this.db.query(`SELECT payload,target FROM email_inbox WHERE message_key=$1 AND binding_id=$2 AND state='confirmation'
         AND created_at>clock_timestamp()-interval '24 hours'`,[r.data.challengeKey,r.binding_id]);
       if(!p?.payload)return null;
       mail.subject=replySubject(p.payload.subject);
+      if(p.target?.kind==='review') {
+        const text=stripHistory(p.payload.text);
+        const approve=isApproval(text,p.payload.attachments);
+        const action=approve ? '验收通过' : /^要求修改/.test(text) ? '要求修改' : '验收回复';
+        mail.markdown=`工单 ${p.target.taskId}（第 ${p.target.revision} 版）的「${action}」需要确认发件人身份。\n\n`+
+          (approve ? '请在 24 小时内直接回复本邮件「通过」或「确认」，完成原工单的验收。' :
+            '**回复节选** '+plain(text.slice(0,220))+'\n\n**附件** '+p.payload.attachments.length+
+            ' 份。\n\n请在 24 小时内直接回复本邮件「确认」，提交这条验收回复。')+
+          '此操作不会新建工单。如果不是你发送的，请忽略本邮件。';
+        return {mail};
+      }
       mail.markdown='有一封使用你邮箱地址的需求需要确认。\n\n**主题** '+plain(p.payload.subject || '无主题')+
         '\n\n**正文节选** '+plain(p.payload.text.slice(0,220))+'\n\n**附件** '+p.payload.attachments.length+' 份。'+
         '\n\n如果这是你的需求，请在 24 小时内直接回复本邮件，首行填写「确认」。原邮件的正文和附件会一并提交。若非本人发送，可忽略本邮件。';

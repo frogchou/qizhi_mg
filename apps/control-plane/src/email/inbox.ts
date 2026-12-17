@@ -4,10 +4,11 @@ import {CONTROL_PLANE_DATA_SOURCE} from '../registry/registry.service.js';
 import {emailAddress,resolveEmailBinding} from './bindings.js';
 import {EmailOrders,type EmailTarget} from './orders.js';
 import {headerId,mailHash,queueMail,replySubject,serviceAccount,type QueueRow} from './mail-queue.js';
+import {isApproval,isReviewQuote,isReviewReply,stripHistory,type ReviewQuote} from '../../../../packages/email-review.js';
 
 export const emailWireLimit=42*1024*1024;
 type WireFile={filename:string;contentType:string;base64:string;inline?:boolean};
-type Input={from:string;receivedAt:string;messageId:string;references:string[];subject:string;text:string;verifiedSender:boolean;attachments:WireFile[]};
+type Input={from:string;receivedAt:string;messageId:string;references:string[];subject:string;text:string;verifiedSender:boolean;attachments:WireFile[];reviewQuote?:ReviewQuote};
 type Stored={message_key:string;binding_id:string;sender:string;original_id:string;received_at:Date;state:string;
   target:EmailTarget|null;payload:Pick<Input,'subject'|'text'|'attachments'>|null;task_id:string|null};
 function date(value:unknown) {
@@ -17,6 +18,7 @@ function date(value:unknown) {
 function message(input:Input) {
   if(typeof input.subject!=='string' || input.subject.length>1500 || /[\r\n\x00]/.test(input.subject) ||
      typeof input.text!=='string' || input.text.length>1_000_000 || typeof input.verifiedSender!=='boolean' ||
+     (input.reviewQuote!==undefined && !isReviewQuote(input.reviewQuote)) ||
      !Array.isArray(input.references) || input.references.length>100 || !Array.isArray(input.attachments) || input.attachments.length>64)
     throw new BadRequestException('邮件内容超出限制或格式有误。');
   headerId(input.messageId);input.references.forEach(headerId);
@@ -33,6 +35,17 @@ function message(input:Input) {
 @Injectable()
 export class EmailInbox {
   constructor(@Inject(CONTROL_PLANE_DATA_SOURCE) private db:DataSource,@Inject(EmailOrders) private orders:EmailOrders){}
+  private async quotedTarget(bindingId:string,from:string,subject:string,quote:ReviewQuote) {
+    // SMTP relays sometimes replace our Message-ID. Only recover the exact review we actually
+    // delivered to this binding. Multiple file parts may refer to the same acceptance round.
+    const rows=await this.db.query<Array<{target:EmailTarget;subject:string}>>(`
+      SELECT DISTINCT m.target,o.subject FROM email_outbox m
+      JOIN email_origins o ON o.task_id=m.target->>'taskId' AND o.binding_id=m.binding_id AND o.address=m.to_address
+      WHERE m.binding_id=$1 AND m.to_address=$2 AND m.kind='notice' AND m.state='sent'
+        AND m.target->>'kind'='review' AND m.target->>'taskId'=$3 AND m.target->>'revision'=$4
+      LIMIT 2`,[bindingId,from,quote.taskId,String(quote.revision)]);
+    return rows.length===1 && replySubject(rows[0].subject)===replySubject(subject) ? rows[0].target : null;
+  }
   async registered(from:string,receivedAt:string) {
     const address=emailAddress(from);
     return {registered:address!==serviceAccount() && !!await resolveEmailBinding(this.db,address,date(receivedAt))};
@@ -58,7 +71,15 @@ export class EmailInbox {
     if(parent && (parent.binding_id!==binding.id || parent.to_address!==from ||
        !['sending','sent','unknown'].includes(parent.state))) return {status:'ignored'};
     if(parent?.kind==='challenge') {
-      if(!/^(?:确认(?:提交|发起)?|确认处理)[。.!！]?$/u.test(input.text.trim().split(/\r?\n/)[0].trim())) return {status:'ignored'};
+      if(!/^(?:确认(?:提交|发起)?|确认处理)[。.!！]?$/u.test(input.text.trim().split(/\r?\n/)[0].trim())) {
+        // A second "通过" may confirm only a pending approval, never a new order or a revision.
+        if(!isApproval(input.text,input.attachments)) return {status:'ignored'};
+        const [pending]=await this.db.query<Stored[]>(
+          "SELECT target,payload FROM email_inbox WHERE message_key=$1 AND binding_id=$2 AND state IN ('confirmation','ready')",
+          [parent.data.challengeKey,binding.id]);
+        if(pending?.target?.kind!=='review' || !pending.payload ||
+           !isApproval(stripHistory(pending.payload.text),pending.payload.attachments)) return {status:'ignored'};
+      }
       await this.db.query(`UPDATE email_inbox SET state='ready' WHERE message_key=$1 AND binding_id=$2 AND state='confirmation'
         AND created_at>clock_timestamp()-interval '24 hours'`,[parent.data.challengeKey,binding.id]);
       return this.process(parent.data.challengeKey!,binding.id);
@@ -73,6 +94,17 @@ export class EmailInbox {
         JOIN tasks t ON t.id=o.task_id WHERE o.binding_id=$1 AND o.root_message_id=ANY($2::text[]) LIMIT 2`,[binding.id,input.references]);
       if(roots.length>1)return {status:'ignored'};
       if(roots.length===1)target={taskId:roots[0].task_id,kind:'task',revision:roots[0].revision_number};
+    }
+    if(isReviewReply(input.text) && target?.kind!=='question') {
+      const quote=input.reviewQuote;
+      if(!parent && quote && (!target || target.taskId===quote.taskId)) {
+        target=await this.quotedTarget(binding.id,from,input.subject,quote);
+      }
+      if(!target || (quote && (target.taskId!==quote.taskId || target.revision!==quote.revision))) {
+        await queueMail(this.db,'unlinked-review:'+key,from,binding.id,'note',null,input.messageId,
+          {subject:replySubject(input.subject),markdown:'无法确认这条回复对应的工单和版本。请直接回复最新的验收邮件并保留原文，或在栖知中验收。本次没有创建新工单。'});
+        return {status:'ignored'};
+      }
     }
     const needsProof=!input.verifiedSender;
     await this.db.transaction(async db=>{

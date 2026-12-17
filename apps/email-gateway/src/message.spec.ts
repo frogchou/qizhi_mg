@@ -12,6 +12,49 @@ const base = ['From: "Display <other@example.net>" <Ming@example.org>',
   'Subject: =?UTF-8?B?5Lu75Yqh?=', 'Content-Type: text/plain; charset=utf-8'];
 
 describe('incoming MIME', () => {
+  const reviewId = 'be40ff02-004f-44ba-9799-22045e174813';
+  const headline = '工单 ' + reviewId + '（第 0 版） 已完成制作，请审阅。';
+  const guide = '请直接回复「通过」，或回复「要求修改」并写明修改意见。';
+  it.each([
+    ['通过', '在 2026 年 12 月 17 日，栖知 <intake@163.com> 写道：', headline],
+    ['通过。', '发件人：栖知\r\n发送时间：周四\r\n收件人：用户\r\n主题：验收', headline],
+    ['要求修改：补上结论', '---- 原始邮件 ----', headline],
+    ['通过', '', '> ' + headline],
+    ['通过', '', headline],
+  ])('keeps only the new answer and the quoted review identity (%s, %s)', async (answer, attribution, start) => {
+    const body = [answer, '', attribution, start, '', start.startsWith('>') ? '> ' + guide : guide,
+      start.startsWith('>') ? '> 旧的交付正文' : '旧的交付正文'].join('\r\n');
+    const mail = await messages.parseIncoming(source([...base,'In-Reply-To: <rewritten@example.net>'],body),opts);
+    expect(mail).toMatchObject({text:answer,reviewQuote:{taskId:reviewId,revision:0}});
+  });
+  it('extracts an HTML review identity before hiding the history without dropping additional user conditions',async()=>{
+    const headers = [base[0], 'Subject: Re: 验收', 'Content-Type: text/html; charset=utf-8'];
+    const html = '<p>通过</p><p>但还有问题，请修改</p><div class="gmail_quote"><blockquote><p>'+headline+'</p><p>'+guide+'</p></blockquote></div>';
+    const mail = await messages.parseIncoming(source(headers,html),opts);
+    expect(mail).toMatchObject({text:'通过\n\n但还有问题，请修改',reviewQuote:{taskId:reviewId,revision:0}});
+  });
+  it('never promotes a quoted approval to an answer or discards inline objections',async()=>{
+    const headers=[...base,'In-Reply-To: <review@example.net>'];
+    const quoted=['> 通过','> '+headline,'> '+guide].join('\r\n');
+    expect((await messages.parseIncoming(source(headers,quoted),opts))?.text).toBe('');
+    const body=['通过','> '+headline,'> '+guide,'但要先改完'].join('\r\n');
+    expect((await messages.parseIncoming(source(headers,body),opts))?.text).toContain('但要先改完');
+  });
+  it.each([
+    '有一封使用你邮箱地址的需求需要确认。',
+    '工单 '+reviewId+'（第 0 版）的「验收通过」需要确认发件人身份。',
+  ])('keeps a second approval separate from the original identity challenge (%s)',async notice=>{
+    const headers=[...base,'In-Reply-To: <proof@example.net>'];
+    const body=['通过','','栖知在周四 10:30 写道：','',notice,'','请确认。'].join('\r\n');
+    expect((await messages.parseIncoming(source(headers,body),opts))?.text).toBe('通过');
+  });
+  it('does not infer a review from conflicting quoted versions or from an unrelated HTML alternative',async()=>{
+    const headers=[base[0],'Subject: Re: review','Content-Type: multipart/alternative; boundary=reply'];
+    const raw=source(headers,['--reply','Content-Type: text/plain; charset=utf-8','','通过','> '+headline,
+      '> '+headline.replace('0 版','1 版'),'--reply','Content-Type: text/html; charset=utf-8','',
+      '<p>通过</p><div class="gmail_quote">'+headline+'</div>','--reply--'].join('\r\n'));
+    expect((await messages.parseIncoming(raw,opts))?.reviewQuote).toBeUndefined();
+  });
   it.each([
     '通过\r\n\r\n-- \r\n张三\r\n示例公司',
     '通过\r\n\r\n发自我的 iPhone',

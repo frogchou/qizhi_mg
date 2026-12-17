@@ -11,6 +11,7 @@ import { emailAddress } from './bindings.js';
 import { readEmailAnswer } from './orders-form.js';
 import { currentNotice, noticesForOrder, orderOrigin, orderPage, type EmailNotice, type EmailTarget, type NoticeRef } from './orders-notices.js';
 import { boundSender, OrderCommand, type EmailActionReceipt, type EmailAttachment, type EmailContext } from './orders-receipts.js';
+import { isApproval, stripHistory } from '../../../../packages/email-review.js';
 
 export type {EmailNotice,EmailTarget,EmailContext,EmailAttachment};
 const closed='这封邮件对应的待办已经处理或发生变化。请回复本工单最新的问题或验收邮件。';
@@ -22,9 +23,9 @@ async function replyOrigin(db:EntityManager,c:EmailContext,target:EmailTarget){
   return origin;
 }
 function reviewDecision(text:string,files:EmailAttachment[]) {
-  const body=text.trim();
-  // Mail clients can append a CID logo even to a text-only acceptance. Explicit file attachments still require revision.
-  if (/^通过[。.!！]?$/.test(body) && files.every(f=>f.inline && /^image\//i.test(f.contentType))) return {accept:true,message:''};
+  // Unconfirmed messages already in the inbox may have been parsed by an older gateway.
+  const body=stripHistory(text);
+  if (isApproval(body,files)) return {accept:true,message:''};
   const revise=body.match(/^要求修改[\s：:，,。]*(.*)$/s);
   if (revise && (revise[1].trim() || files.length)) return {accept:false,message:revise[1].trim()};
   throw new BadRequestException('请回复「通过」，或回复「要求修改」并写明修改意见或附上修改资料。');
